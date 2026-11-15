@@ -1,0 +1,2768 @@
+{
+  "schema_version": 3,
+  "git_commit": "fccc36d02a80f490d1d16c9d7256b3c3e4b65b00",
+  "primary_checkpoint_sha256": "54f653270e7a8260a6bbe91964962da46ca23d452d84537979350c8781742d8d",
+  "primary_model_preset": "sota_local",
+  "main_evaluation": {
+    "seeds": [
+      3000,
+      3001,
+      3002,
+      3003,
+      3004,
+      3005,
+      3006,
+      3007,
+      3008,
+      3009,
+      3010,
+      3011,
+      3012,
+      3013,
+      3014
+    ],
+    "num_episodes": 1410,
+    "total_teleports": 0,
+    "scenarios": {
+      "cambridge_harvard_mixed_rain": {
+        "regime": "mixed_human_av_peds",
+        "mode": "regulated",
+        "delay_s": {
+          "actuated_signal": 145.8,
+          "fcfs_reservation": 281.14,
+          "fixed_signal": 157.63,
+          "heuristic_radius_dbn": 284.36,
+          "independent_belief": 285.48,
+          "max_pressure_signal": 74.42,
+          "neural_dbn": 280.34,
+          "online_bic_dbn": 283.85
+        },
+        "spillback_cs": {
+          "actuated_signal": 3609.4,
+          "fcfs_reservation": 6125.4,
+          "fixed_signal": 4082.4,
+          "heuristic_radius_dbn": 5395.5,
+          "independent_belief": 5157.5,
+          "max_pressure_signal": 2133.2,
+          "neural_dbn": 6261.5,
+          "online_bic_dbn": 5320.5
+        },
+        "nonstop_weave": {
+          "actuated_signal": 0.7517,
+          "fcfs_reservation": 0.7289,
+          "fixed_signal": 0.7705,
+          "heuristic_radius_dbn": 0.7257,
+          "independent_belief": 0.7345,
+          "max_pressure_signal": 0.8102,
+          "neural_dbn": 0.7142,
+          "online_bic_dbn": 0.732
+        },
+        "collisions": {
+          "actuated_signal": 123.27,
+          "fcfs_reservation": 86.73,
+          "fixed_signal": 115.87,
+          "heuristic_radius_dbn": 237.87,
+          "independent_belief": 194.13,
+          "max_pressure_signal": 77.07,
+          "neural_dbn": 132.87,
+          "online_bic_dbn": 229.2
+        },
+        "ped_collisions": {
+          "actuated_signal": 30.07,
+          "fcfs_reservation": 15.67,
+          "fixed_signal": 24.6,
+          "heuristic_radius_dbn": 12.73,
+          "independent_belief": 13.0,
+          "max_pressure_signal": 20.53,
+          "neural_dbn": 15.53,
+          "online_bic_dbn": 14.07
+        },
+        "ped_wait_s": {
+          "actuated_signal": 13.43,
+          "fcfs_reservation": 97.08,
+          "fixed_signal": 16.81,
+          "heuristic_radius_dbn": 97.0,
+          "independent_belief": 96.96,
+          "max_pressure_signal": 100.7,
+          "neural_dbn": 96.6,
+          "online_bic_dbn": 97.22
+        },
+        "paired_vs_neural_dbn": {
+          "actuated_signal": {
+            "ci95_high": 142.1603,
+            "ci95_low": 125.8972,
+            "mean_diff_s": 134.5373,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 92.28,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation": {
+            "ci95_high": 2.2373,
+            "ci95_low": -4.3578,
+            "mean_diff_s": -0.8044,
+            "p_value_holm": 0.97796630859375,
+            "relative_change_pct": -0.29,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "fixed_signal": {
+            "ci95_high": 128.9549,
+            "ci95_low": 115.3732,
+            "mean_diff_s": 122.7057,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 77.84,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -0.9086,
+            "ci95_low": -7.8891,
+            "mean_diff_s": -4.027,
+            "p_value_holm": 0.218994140625,
+            "relative_change_pct": -1.42,
+            "stars": "ns",
+            "wtl": "10/0/5"
+          },
+          "independent_belief": {
+            "ci95_high": -1.3745,
+            "ci95_low": -8.74,
+            "mean_diff_s": -5.1385,
+            "p_value_holm": 0.102294921875,
+            "relative_change_pct": -1.8,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          },
+          "max_pressure_signal": {
+            "ci95_high": 213.612,
+            "ci95_low": 197.0859,
+            "mean_diff_s": 205.9137,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 276.68,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "online_bic_dbn": {
+            "ci95_high": -0.2875,
+            "ci95_low": -6.8463,
+            "mean_diff_s": -3.5161,
+            "p_value_holm": 0.218994140625,
+            "relative_change_pct": -1.24,
+            "stars": "ns",
+            "wtl": "10/0/5"
+          }
+        }
+      },
+      "cambridge_harvard_unregulated_peds": {
+        "regime": "pure_av_with_peds",
+        "mode": "unregulated",
+        "delay_s": {
+          "fcfs_reservation": 218.14,
+          "heuristic_radius_dbn": 228.91,
+          "independent_belief": 231.51,
+          "neural_dbn": 221.83,
+          "online_bic_dbn": 228.07,
+          "unregulated_unsignalized": 11.97
+        },
+        "spillback_cs": {
+          "fcfs_reservation": 4108.8,
+          "heuristic_radius_dbn": 3280.2,
+          "independent_belief": 3223.4,
+          "neural_dbn": 3452.5,
+          "online_bic_dbn": 3261.5,
+          "unregulated_unsignalized": 207.1
+        },
+        "nonstop_weave": {
+          "fcfs_reservation": 0.5821,
+          "heuristic_radius_dbn": 0.6157,
+          "independent_belief": 0.6167,
+          "neural_dbn": 0.5843,
+          "online_bic_dbn": 0.6151,
+          "unregulated_unsignalized": 0.9769
+        },
+        "collisions": {
+          "fcfs_reservation": 257.27,
+          "heuristic_radius_dbn": 174.93,
+          "independent_belief": 113.33,
+          "neural_dbn": 69.8,
+          "online_bic_dbn": 216.07,
+          "unregulated_unsignalized": 217.53
+        },
+        "ped_collisions": {
+          "fcfs_reservation": 38.53,
+          "heuristic_radius_dbn": 33.53,
+          "independent_belief": 33.4,
+          "neural_dbn": 32.47,
+          "online_bic_dbn": 33.93,
+          "unregulated_unsignalized": 75.53
+        },
+        "ped_wait_s": {
+          "fcfs_reservation": 0.26,
+          "heuristic_radius_dbn": 0.26,
+          "independent_belief": 0.26,
+          "neural_dbn": 0.26,
+          "online_bic_dbn": 0.26,
+          "unregulated_unsignalized": 0.26
+        },
+        "paired_vs_neural_dbn": {
+          "fcfs_reservation": {
+            "ci95_high": 6.1241,
+            "ci95_low": 1.291,
+            "mean_diff_s": 3.6916,
+            "p_value_holm": 0.01507568359375,
+            "relative_change_pct": 1.69,
+            "stars": "*",
+            "wtl": "4/0/11"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -5.0383,
+            "ci95_low": -9.1197,
+            "mean_diff_s": -7.0736,
+            "p_value_holm": 0.0006103515625,
+            "relative_change_pct": -3.09,
+            "stars": "***",
+            "wtl": "13/0/2"
+          },
+          "independent_belief": {
+            "ci95_high": -7.5105,
+            "ci95_low": -11.8081,
+            "mean_diff_s": -9.6777,
+            "p_value_holm": 0.00030517578125,
+            "relative_change_pct": -4.18,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "online_bic_dbn": {
+            "ci95_high": -4.6554,
+            "ci95_low": -8.0728,
+            "mean_diff_s": -6.2416,
+            "p_value_holm": 0.00030517578125,
+            "relative_change_pct": -2.74,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 215.8969,
+            "ci95_low": 203.5156,
+            "mean_diff_s": 209.8645,
+            "p_value_holm": 0.00030517578125,
+            "relative_change_pct": 1753.63,
+            "stars": "***",
+            "wtl": "0/0/15"
+          }
+        }
+      },
+      "grid3x3_noisy_dropout": {
+        "regime": "pure_av_no_peds",
+        "mode": "regulated",
+        "delay_s": {
+          "actuated_signal": 114.01,
+          "fcfs_reservation": 123.31,
+          "fixed_signal": 110.13,
+          "heuristic_radius_dbn": 223.89,
+          "independent_belief": 225.53,
+          "max_pressure_signal": 78.01,
+          "neural_dbn": 91.47,
+          "online_bic_dbn": 228.15
+        },
+        "spillback_cs": {
+          "actuated_signal": 1348.3,
+          "fcfs_reservation": 44.6,
+          "fixed_signal": 1127.3,
+          "heuristic_radius_dbn": 37.6,
+          "independent_belief": 37.3,
+          "max_pressure_signal": 9.5,
+          "neural_dbn": 67.2,
+          "online_bic_dbn": 39.1
+        },
+        "nonstop_weave": {
+          "actuated_signal": 0.3779,
+          "fcfs_reservation": 0.4137,
+          "fixed_signal": 0.4895,
+          "heuristic_radius_dbn": 0.4095,
+          "independent_belief": 0.4021,
+          "max_pressure_signal": 0.3736,
+          "neural_dbn": 0.3362,
+          "online_bic_dbn": 0.4106
+        },
+        "collisions": {
+          "actuated_signal": 15.47,
+          "fcfs_reservation": 30.6,
+          "fixed_signal": 4.27,
+          "heuristic_radius_dbn": 34.27,
+          "independent_belief": 38.4,
+          "max_pressure_signal": 1.27,
+          "neural_dbn": 39.2,
+          "online_bic_dbn": 47.47
+        },
+        "ped_collisions": {
+          "actuated_signal": 0.0,
+          "fcfs_reservation": 0.0,
+          "fixed_signal": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "max_pressure_signal": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0
+        },
+        "ped_wait_s": {
+          "actuated_signal": 0.0,
+          "fcfs_reservation": 0.0,
+          "fixed_signal": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "max_pressure_signal": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0
+        },
+        "paired_vs_neural_dbn": {
+          "actuated_signal": {
+            "ci95_high": -20.6052,
+            "ci95_low": -24.3135,
+            "mean_diff_s": -22.5438,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -19.77,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "fcfs_reservation": {
+            "ci95_high": -28.1061,
+            "ci95_low": -35.5378,
+            "mean_diff_s": -31.8364,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -25.82,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "fixed_signal": {
+            "ci95_high": -16.5454,
+            "ci95_low": -20.9767,
+            "mean_diff_s": -18.6595,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -16.94,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -124.4951,
+            "ci95_low": -141.3891,
+            "mean_diff_s": -132.4215,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -59.15,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "independent_belief": {
+            "ci95_high": -125.7387,
+            "ci95_low": -142.6294,
+            "mean_diff_s": -134.061,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -59.44,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "max_pressure_signal": {
+            "ci95_high": 15.193,
+            "ci95_low": 11.7114,
+            "mean_diff_s": 13.456,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 17.25,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "online_bic_dbn": {
+            "ci95_high": -129.663,
+            "ci95_low": -144.3756,
+            "mean_diff_s": -136.6805,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -59.91,
+            "stars": "***",
+            "wtl": "15/0/0"
+          }
+        }
+      },
+      "grid3x3_nominal": {
+        "regime": "pure_av_no_peds",
+        "mode": "regulated",
+        "delay_s": {
+          "actuated_signal": 65.86,
+          "fcfs_reservation": 53.17,
+          "fixed_signal": 63.31,
+          "heuristic_radius_dbn": 72.52,
+          "independent_belief": 69.04,
+          "max_pressure_signal": 41.23,
+          "neural_dbn": 42.43,
+          "online_bic_dbn": 66.3
+        },
+        "spillback_cs": {
+          "actuated_signal": 543.5,
+          "fcfs_reservation": 11.2,
+          "fixed_signal": 507.1,
+          "heuristic_radius_dbn": 22.8,
+          "independent_belief": 23.6,
+          "max_pressure_signal": 5.5,
+          "neural_dbn": 13.6,
+          "online_bic_dbn": 23.2
+        },
+        "nonstop_weave": {
+          "actuated_signal": 0.3161,
+          "fcfs_reservation": 0.5191,
+          "fixed_signal": 0.5154,
+          "heuristic_radius_dbn": 0.4505,
+          "independent_belief": 0.4434,
+          "max_pressure_signal": 0.5016,
+          "neural_dbn": 0.4641,
+          "online_bic_dbn": 0.4509
+        },
+        "collisions": {
+          "actuated_signal": 1.47,
+          "fcfs_reservation": 3.8,
+          "fixed_signal": 3.2,
+          "heuristic_radius_dbn": 5.2,
+          "independent_belief": 13.33,
+          "max_pressure_signal": 1.13,
+          "neural_dbn": 5.73,
+          "online_bic_dbn": 6.87
+        },
+        "ped_collisions": {
+          "actuated_signal": 0.0,
+          "fcfs_reservation": 0.0,
+          "fixed_signal": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "max_pressure_signal": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0
+        },
+        "ped_wait_s": {
+          "actuated_signal": 0.0,
+          "fcfs_reservation": 0.0,
+          "fixed_signal": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "max_pressure_signal": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0
+        },
+        "paired_vs_neural_dbn": {
+          "actuated_signal": {
+            "ci95_high": -21.8578,
+            "ci95_low": -24.9672,
+            "mean_diff_s": -23.4333,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -35.58,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "fcfs_reservation": {
+            "ci95_high": -9.4876,
+            "ci95_low": -12.0562,
+            "mean_diff_s": -10.7436,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -20.21,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "fixed_signal": {
+            "ci95_high": -19.0305,
+            "ci95_low": -22.8141,
+            "mean_diff_s": -20.8819,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -32.98,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -22.3302,
+            "ci95_low": -37.8448,
+            "mean_diff_s": -30.0869,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -41.49,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "independent_belief": {
+            "ci95_high": -21.2578,
+            "ci95_low": -31.9327,
+            "mean_diff_s": -26.6152,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -38.55,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "max_pressure_signal": {
+            "ci95_high": 2.8003,
+            "ci95_low": -0.2389,
+            "mean_diff_s": 1.1998,
+            "p_value_holm": 0.15142822265625,
+            "relative_change_pct": 2.91,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          },
+          "online_bic_dbn": {
+            "ci95_high": -18.4772,
+            "ci95_low": -29.3868,
+            "mean_diff_s": -23.8738,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -36.01,
+            "stars": "***",
+            "wtl": "15/0/0"
+          }
+        }
+      },
+      "grid3x3_unregulated_weave": {
+        "regime": "pure_av_no_peds",
+        "mode": "unregulated",
+        "delay_s": {
+          "fcfs_reservation": 197.91,
+          "heuristic_radius_dbn": 197.31,
+          "independent_belief": 198.41,
+          "neural_dbn": 199.35,
+          "online_bic_dbn": 198.79,
+          "unregulated_unsignalized": 6.56
+        },
+        "spillback_cs": {
+          "fcfs_reservation": 94.2,
+          "heuristic_radius_dbn": 51.6,
+          "independent_belief": 54.7,
+          "neural_dbn": 53.5,
+          "online_bic_dbn": 54.8,
+          "unregulated_unsignalized": 27.7
+        },
+        "nonstop_weave": {
+          "fcfs_reservation": 0.2816,
+          "heuristic_radius_dbn": 0.3062,
+          "independent_belief": 0.2948,
+          "neural_dbn": 0.2495,
+          "online_bic_dbn": 0.301,
+          "unregulated_unsignalized": 0.9984
+        },
+        "collisions": {
+          "fcfs_reservation": 8.93,
+          "heuristic_radius_dbn": 5.73,
+          "independent_belief": 6.53,
+          "neural_dbn": 8.2,
+          "online_bic_dbn": 5.47,
+          "unregulated_unsignalized": 214.8
+        },
+        "ped_collisions": {
+          "fcfs_reservation": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0,
+          "unregulated_unsignalized": 0.0
+        },
+        "ped_wait_s": {
+          "fcfs_reservation": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0,
+          "unregulated_unsignalized": 0.0
+        },
+        "paired_vs_neural_dbn": {
+          "fcfs_reservation": {
+            "ci95_high": 3.2176,
+            "ci95_low": -0.3816,
+            "mean_diff_s": 1.4412,
+            "p_value_holm": 0.5064697265625,
+            "relative_change_pct": 0.73,
+            "stars": "ns",
+            "wtl": "4/0/11"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": 4.4679,
+            "ci95_low": -0.4905,
+            "mean_diff_s": 2.0485,
+            "p_value_holm": 0.427978515625,
+            "relative_change_pct": 1.04,
+            "stars": "ns",
+            "wtl": "4/0/11"
+          },
+          "independent_belief": {
+            "ci95_high": 3.1705,
+            "ci95_low": -1.2566,
+            "mean_diff_s": 0.9433,
+            "p_value_holm": 0.9085693359375,
+            "relative_change_pct": 0.48,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          },
+          "online_bic_dbn": {
+            "ci95_high": 2.8393,
+            "ci95_low": -1.8347,
+            "mean_diff_s": 0.5616,
+            "p_value_holm": 0.9085693359375,
+            "relative_change_pct": 0.28,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 196.7441,
+            "ci95_low": 188.5504,
+            "mean_diff_s": 192.7953,
+            "p_value_holm": 0.00030517578125,
+            "relative_change_pct": 2939.4,
+            "stars": "***",
+            "wtl": "0/0/15"
+          }
+        }
+      },
+      "grid4x4_incident": {
+        "regime": "pure_av_no_peds",
+        "mode": "regulated",
+        "delay_s": {
+          "actuated_signal": 126.53,
+          "fcfs_reservation": 121.39,
+          "fixed_signal": 122.01,
+          "heuristic_radius_dbn": 224.83,
+          "independent_belief": 229.59,
+          "max_pressure_signal": 83.56,
+          "neural_dbn": 95.25,
+          "online_bic_dbn": 230.38
+        },
+        "spillback_cs": {
+          "actuated_signal": 2153.2,
+          "fcfs_reservation": 50.5,
+          "fixed_signal": 1717.5,
+          "heuristic_radius_dbn": 65.6,
+          "independent_belief": 67.1,
+          "max_pressure_signal": 16.2,
+          "neural_dbn": 89.1,
+          "online_bic_dbn": 67.5
+        },
+        "nonstop_weave": {
+          "actuated_signal": 0.3748,
+          "fcfs_reservation": 0.4462,
+          "fixed_signal": 0.5132,
+          "heuristic_radius_dbn": 0.4531,
+          "independent_belief": 0.4428,
+          "max_pressure_signal": 0.4085,
+          "neural_dbn": 0.3863,
+          "online_bic_dbn": 0.4431
+        },
+        "collisions": {
+          "actuated_signal": 21.73,
+          "fcfs_reservation": 12.67,
+          "fixed_signal": 14.4,
+          "heuristic_radius_dbn": 76.6,
+          "independent_belief": 63.8,
+          "max_pressure_signal": 1.47,
+          "neural_dbn": 30.6,
+          "online_bic_dbn": 74.13
+        },
+        "ped_collisions": {
+          "actuated_signal": 0.0,
+          "fcfs_reservation": 0.0,
+          "fixed_signal": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "max_pressure_signal": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0
+        },
+        "ped_wait_s": {
+          "actuated_signal": 0.0,
+          "fcfs_reservation": 0.0,
+          "fixed_signal": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "max_pressure_signal": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0
+        },
+        "paired_vs_neural_dbn": {
+          "actuated_signal": {
+            "ci95_high": -28.9764,
+            "ci95_low": -33.6672,
+            "mean_diff_s": -31.2883,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -24.73,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "fcfs_reservation": {
+            "ci95_high": -23.3007,
+            "ci95_low": -28.8669,
+            "mean_diff_s": -26.1397,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -21.53,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "fixed_signal": {
+            "ci95_high": -24.5166,
+            "ci95_low": -28.9369,
+            "mean_diff_s": -26.7603,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -21.93,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -124.8849,
+            "ci95_low": -134.2728,
+            "mean_diff_s": -129.5875,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -57.64,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "independent_belief": {
+            "ci95_high": -127.2646,
+            "ci95_low": -142.1845,
+            "mean_diff_s": -134.3464,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -58.52,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "max_pressure_signal": {
+            "ci95_high": 14.2971,
+            "ci95_low": 9.0102,
+            "mean_diff_s": 11.6829,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 13.98,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "online_bic_dbn": {
+            "ci95_high": -128.1991,
+            "ci95_low": -141.9599,
+            "mean_diff_s": -135.1376,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": -58.66,
+            "stars": "***",
+            "wtl": "15/0/0"
+          }
+        }
+      },
+      "manhattan_village_mixed_rush": {
+        "regime": "mixed_human_av_peds",
+        "mode": "regulated",
+        "delay_s": {
+          "actuated_signal": 134.38,
+          "fcfs_reservation": 312.03,
+          "fixed_signal": 208.24,
+          "heuristic_radius_dbn": 324.49,
+          "independent_belief": 324.41,
+          "max_pressure_signal": 107.73,
+          "neural_dbn": 319.21,
+          "online_bic_dbn": 325.12
+        },
+        "spillback_cs": {
+          "actuated_signal": 2403.9,
+          "fcfs_reservation": 4795.2,
+          "fixed_signal": 4104.4,
+          "heuristic_radius_dbn": 2846.4,
+          "independent_belief": 2716.9,
+          "max_pressure_signal": 2335.8,
+          "neural_dbn": 4732.2,
+          "online_bic_dbn": 2691.5
+        },
+        "nonstop_weave": {
+          "actuated_signal": 0.5847,
+          "fcfs_reservation": 0.7183,
+          "fixed_signal": 0.6297,
+          "heuristic_radius_dbn": 0.7188,
+          "independent_belief": 0.7182,
+          "max_pressure_signal": 0.674,
+          "neural_dbn": 0.6899,
+          "online_bic_dbn": 0.7245
+        },
+        "collisions": {
+          "actuated_signal": 72.93,
+          "fcfs_reservation": 10.67,
+          "fixed_signal": 68.27,
+          "heuristic_radius_dbn": 10.4,
+          "independent_belief": 10.0,
+          "max_pressure_signal": 163.27,
+          "neural_dbn": 9.67,
+          "online_bic_dbn": 11.07
+        },
+        "ped_collisions": {
+          "actuated_signal": 72.47,
+          "fcfs_reservation": 10.47,
+          "fixed_signal": 67.6,
+          "heuristic_radius_dbn": 10.4,
+          "independent_belief": 9.8,
+          "max_pressure_signal": 162.87,
+          "neural_dbn": 9.47,
+          "online_bic_dbn": 10.93
+        },
+        "ped_wait_s": {
+          "actuated_signal": 18.3,
+          "fcfs_reservation": 196.15,
+          "fixed_signal": 28.65,
+          "heuristic_radius_dbn": 196.46,
+          "independent_belief": 196.25,
+          "max_pressure_signal": 196.92,
+          "neural_dbn": 195.98,
+          "online_bic_dbn": 196.07
+        },
+        "paired_vs_neural_dbn": {
+          "actuated_signal": {
+            "ci95_high": 189.5873,
+            "ci95_low": 180.4021,
+            "mean_diff_s": 184.8376,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 137.55,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation": {
+            "ci95_high": 10.4666,
+            "ci95_low": 4.051,
+            "mean_diff_s": 7.1796,
+            "p_value_holm": 0.004638671875,
+            "relative_change_pct": 2.3,
+            "stars": "**",
+            "wtl": "2/0/13"
+          },
+          "fixed_signal": {
+            "ci95_high": 115.3522,
+            "ci95_low": 106.7156,
+            "mean_diff_s": 110.9777,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 53.29,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -2.7307,
+            "ci95_low": -7.7426,
+            "mean_diff_s": -5.2718,
+            "p_value_holm": 0.0067138671875,
+            "relative_change_pct": -1.62,
+            "stars": "**",
+            "wtl": "12/0/3"
+          },
+          "independent_belief": {
+            "ci95_high": -2.604,
+            "ci95_low": -7.7969,
+            "mean_diff_s": -5.1986,
+            "p_value_holm": 0.0067138671875,
+            "relative_change_pct": -1.6,
+            "stars": "**",
+            "wtl": "11/0/4"
+          },
+          "max_pressure_signal": {
+            "ci95_high": 216.6978,
+            "ci95_low": 205.5864,
+            "mean_diff_s": 211.4872,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 196.32,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "online_bic_dbn": {
+            "ci95_high": -3.4449,
+            "ci95_low": -8.3146,
+            "mean_diff_s": -5.9037,
+            "p_value_holm": 0.004638671875,
+            "relative_change_pct": -1.82,
+            "stars": "**",
+            "wtl": "12/0/3"
+          }
+        }
+      },
+      "manhattan_village_unregulated_weave": {
+        "regime": "pure_av_no_peds",
+        "mode": "unregulated",
+        "delay_s": {
+          "fcfs_reservation": 122.56,
+          "heuristic_radius_dbn": 120.66,
+          "independent_belief": 124.07,
+          "neural_dbn": 122.16,
+          "online_bic_dbn": 122.83,
+          "unregulated_unsignalized": 13.37
+        },
+        "spillback_cs": {
+          "fcfs_reservation": 1850.1,
+          "heuristic_radius_dbn": 708.5,
+          "independent_belief": 901.1,
+          "neural_dbn": 1133.7,
+          "online_bic_dbn": 838.1,
+          "unregulated_unsignalized": 213.3
+        },
+        "nonstop_weave": {
+          "fcfs_reservation": 0.7488,
+          "heuristic_radius_dbn": 0.7838,
+          "independent_belief": 0.7889,
+          "neural_dbn": 0.7539,
+          "online_bic_dbn": 0.7831,
+          "unregulated_unsignalized": 0.9838
+        },
+        "collisions": {
+          "fcfs_reservation": 29.53,
+          "heuristic_radius_dbn": 23.53,
+          "independent_belief": 35.8,
+          "neural_dbn": 36.87,
+          "online_bic_dbn": 31.0,
+          "unregulated_unsignalized": 278.67
+        },
+        "ped_collisions": {
+          "fcfs_reservation": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0,
+          "unregulated_unsignalized": 0.0
+        },
+        "ped_wait_s": {
+          "fcfs_reservation": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0,
+          "unregulated_unsignalized": 0.0
+        },
+        "paired_vs_neural_dbn": {
+          "fcfs_reservation": {
+            "ci95_high": 6.2597,
+            "ci95_low": -6.0142,
+            "mean_diff_s": -0.398,
+            "p_value_holm": 1.0,
+            "relative_change_pct": -0.32,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": 6.7462,
+            "ci95_low": -3.1692,
+            "mean_diff_s": 1.4974,
+            "p_value_holm": 1.0,
+            "relative_change_pct": 1.24,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "independent_belief": {
+            "ci95_high": 4.9503,
+            "ci95_low": -9.6758,
+            "mean_diff_s": -1.9113,
+            "p_value_holm": 1.0,
+            "relative_change_pct": -1.54,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "online_bic_dbn": {
+            "ci95_high": 3.8574,
+            "ci95_low": -4.5644,
+            "mean_diff_s": -0.6704,
+            "p_value_holm": 1.0,
+            "relative_change_pct": -0.55,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 113.8107,
+            "ci95_low": 104.0042,
+            "mean_diff_s": 108.7914,
+            "p_value_holm": 0.00030517578125,
+            "relative_change_pct": 813.93,
+            "stars": "***",
+            "wtl": "0/0/15"
+          }
+        }
+      },
+      "palo_alto_mixed_events": {
+        "regime": "mixed_human_av_peds",
+        "mode": "regulated",
+        "delay_s": {
+          "actuated_signal": 125.62,
+          "fcfs_reservation": 291.24,
+          "fixed_signal": 141.56,
+          "heuristic_radius_dbn": 289.48,
+          "independent_belief": 291.89,
+          "max_pressure_signal": 105.92,
+          "neural_dbn": 291.85,
+          "online_bic_dbn": 291.88
+        },
+        "spillback_cs": {
+          "actuated_signal": 2109.1,
+          "fcfs_reservation": 4106.6,
+          "fixed_signal": 2625.8,
+          "heuristic_radius_dbn": 3328.9,
+          "independent_belief": 3357.7,
+          "max_pressure_signal": 1610.6,
+          "neural_dbn": 3628.0,
+          "online_bic_dbn": 3421.5
+        },
+        "nonstop_weave": {
+          "actuated_signal": 0.7083,
+          "fcfs_reservation": 0.695,
+          "fixed_signal": 0.7477,
+          "heuristic_radius_dbn": 0.7205,
+          "independent_belief": 0.7207,
+          "max_pressure_signal": 0.7517,
+          "neural_dbn": 0.718,
+          "online_bic_dbn": 0.7196
+        },
+        "collisions": {
+          "actuated_signal": 49.47,
+          "fcfs_reservation": 330.33,
+          "fixed_signal": 44.4,
+          "heuristic_radius_dbn": 569.6,
+          "independent_belief": 170.27,
+          "max_pressure_signal": 87.47,
+          "neural_dbn": 332.8,
+          "online_bic_dbn": 127.2
+        },
+        "ped_collisions": {
+          "actuated_signal": 34.0,
+          "fcfs_reservation": 10.2,
+          "fixed_signal": 20.2,
+          "heuristic_radius_dbn": 6.67,
+          "independent_belief": 7.33,
+          "max_pressure_signal": 53.67,
+          "neural_dbn": 9.27,
+          "online_bic_dbn": 7.27
+        },
+        "ped_wait_s": {
+          "actuated_signal": 13.16,
+          "fcfs_reservation": 101.35,
+          "fixed_signal": 17.17,
+          "heuristic_radius_dbn": 100.97,
+          "independent_belief": 101.45,
+          "max_pressure_signal": 105.12,
+          "neural_dbn": 101.3,
+          "online_bic_dbn": 101.49
+        },
+        "paired_vs_neural_dbn": {
+          "actuated_signal": {
+            "ci95_high": 173.1981,
+            "ci95_low": 158.9026,
+            "mean_diff_s": 166.2268,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 132.32,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation": {
+            "ci95_high": 3.9074,
+            "ci95_low": -3.1173,
+            "mean_diff_s": 0.6078,
+            "p_value_holm": 1.0,
+            "relative_change_pct": 0.21,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          },
+          "fixed_signal": {
+            "ci95_high": 156.7651,
+            "ci95_low": 143.641,
+            "mean_diff_s": 150.293,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 106.17,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": 5.8927,
+            "ci95_low": -0.5389,
+            "mean_diff_s": 2.3645,
+            "p_value_holm": 1.0,
+            "relative_change_pct": 0.82,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          },
+          "independent_belief": {
+            "ci95_high": 2.5463,
+            "ci95_low": -2.789,
+            "mean_diff_s": -0.0383,
+            "p_value_holm": 1.0,
+            "relative_change_pct": -0.01,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          },
+          "max_pressure_signal": {
+            "ci95_high": 192.7894,
+            "ci95_low": 178.6637,
+            "mean_diff_s": 185.9327,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 175.55,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "online_bic_dbn": {
+            "ci95_high": 2.8348,
+            "ci95_low": -2.8521,
+            "mean_diff_s": -0.0275,
+            "p_value_holm": 1.0,
+            "relative_change_pct": -0.01,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          }
+        }
+      },
+      "palo_alto_pure_av_peds": {
+        "regime": "pure_av_with_peds",
+        "mode": "regulated",
+        "delay_s": {
+          "actuated_signal": 119.53,
+          "fcfs_reservation": 250.24,
+          "fixed_signal": 135.73,
+          "heuristic_radius_dbn": 251.65,
+          "independent_belief": 253.66,
+          "max_pressure_signal": 105.44,
+          "neural_dbn": 249.24,
+          "online_bic_dbn": 252.64
+        },
+        "spillback_cs": {
+          "actuated_signal": 1959.6,
+          "fcfs_reservation": 3920.1,
+          "fixed_signal": 2457.1,
+          "heuristic_radius_dbn": 2847.7,
+          "independent_belief": 2993.1,
+          "max_pressure_signal": 1593.7,
+          "neural_dbn": 3315.3,
+          "online_bic_dbn": 2904.2
+        },
+        "nonstop_weave": {
+          "actuated_signal": 0.7108,
+          "fcfs_reservation": 0.5491,
+          "fixed_signal": 0.7553,
+          "heuristic_radius_dbn": 0.5635,
+          "independent_belief": 0.5596,
+          "max_pressure_signal": 0.7599,
+          "neural_dbn": 0.5429,
+          "online_bic_dbn": 0.5614
+        },
+        "collisions": {
+          "actuated_signal": 47.8,
+          "fcfs_reservation": 10.13,
+          "fixed_signal": 34.87,
+          "heuristic_radius_dbn": 12.07,
+          "independent_belief": 11.33,
+          "max_pressure_signal": 115.33,
+          "neural_dbn": 10.8,
+          "online_bic_dbn": 15.27
+        },
+        "ped_collisions": {
+          "actuated_signal": 33.07,
+          "fcfs_reservation": 4.8,
+          "fixed_signal": 18.0,
+          "heuristic_radius_dbn": 6.53,
+          "independent_belief": 7.33,
+          "max_pressure_signal": 53.47,
+          "neural_dbn": 7.13,
+          "online_bic_dbn": 7.73
+        },
+        "ped_wait_s": {
+          "actuated_signal": 13.31,
+          "fcfs_reservation": 110.77,
+          "fixed_signal": 16.49,
+          "heuristic_radius_dbn": 110.53,
+          "independent_belief": 110.43,
+          "max_pressure_signal": 113.64,
+          "neural_dbn": 110.37,
+          "online_bic_dbn": 110.76
+        },
+        "paired_vs_neural_dbn": {
+          "actuated_signal": {
+            "ci95_high": 138.0616,
+            "ci95_low": 122.2783,
+            "mean_diff_s": 129.7156,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 108.52,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation": {
+            "ci95_high": 1.0012,
+            "ci95_low": -2.9522,
+            "mean_diff_s": -0.9989,
+            "p_value_holm": 0.359130859375,
+            "relative_change_pct": -0.4,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          },
+          "fixed_signal": {
+            "ci95_high": 121.3379,
+            "ci95_low": 106.3632,
+            "mean_diff_s": 113.5143,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 83.63,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -0.4366,
+            "ci95_low": -4.3281,
+            "mean_diff_s": -2.4125,
+            "p_value_holm": 0.060302734375,
+            "relative_change_pct": -0.96,
+            "stars": "ns",
+            "wtl": "11/0/4"
+          },
+          "independent_belief": {
+            "ci95_high": -2.0752,
+            "ci95_low": -6.7495,
+            "mean_diff_s": -4.4225,
+            "p_value_holm": 0.008056640625,
+            "relative_change_pct": -1.74,
+            "stars": "**",
+            "wtl": "13/0/2"
+          },
+          "max_pressure_signal": {
+            "ci95_high": 153.5318,
+            "ci95_low": 134.4715,
+            "mean_diff_s": 143.8025,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 136.38,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "online_bic_dbn": {
+            "ci95_high": -0.8389,
+            "ci95_low": -5.6068,
+            "mean_diff_s": -3.3962,
+            "p_value_holm": 0.05419921875,
+            "relative_change_pct": -1.34,
+            "stars": "ns",
+            "wtl": "13/0/2"
+          }
+        }
+      },
+      "palo_alto_unregulated_weave": {
+        "regime": "pure_av_no_peds",
+        "mode": "unregulated",
+        "delay_s": {
+          "fcfs_reservation": 122.67,
+          "heuristic_radius_dbn": 120.25,
+          "independent_belief": 120.71,
+          "neural_dbn": 127.27,
+          "online_bic_dbn": 117.04,
+          "unregulated_unsignalized": 18.5
+        },
+        "spillback_cs": {
+          "fcfs_reservation": 1704.0,
+          "heuristic_radius_dbn": 1732.6,
+          "independent_belief": 1698.2,
+          "neural_dbn": 1921.4,
+          "online_bic_dbn": 1642.1,
+          "unregulated_unsignalized": 445.9
+        },
+        "nonstop_weave": {
+          "fcfs_reservation": 0.808,
+          "heuristic_radius_dbn": 0.8732,
+          "independent_belief": 0.8708,
+          "neural_dbn": 0.8847,
+          "online_bic_dbn": 0.8702,
+          "unregulated_unsignalized": 0.9682
+        },
+        "collisions": {
+          "fcfs_reservation": 99.4,
+          "heuristic_radius_dbn": 105.07,
+          "independent_belief": 133.87,
+          "neural_dbn": 224.8,
+          "online_bic_dbn": 118.73,
+          "unregulated_unsignalized": 266.27
+        },
+        "ped_collisions": {
+          "fcfs_reservation": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0,
+          "unregulated_unsignalized": 0.0
+        },
+        "ped_wait_s": {
+          "fcfs_reservation": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0,
+          "unregulated_unsignalized": 0.0
+        },
+        "paired_vs_neural_dbn": {
+          "fcfs_reservation": {
+            "ci95_high": 11.4219,
+            "ci95_low": -2.107,
+            "mean_diff_s": 4.6002,
+            "p_value_holm": 0.30279541015625,
+            "relative_change_pct": 3.75,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": 12.8259,
+            "ci95_low": 1.7979,
+            "mean_diff_s": 7.0286,
+            "p_value_holm": 0.249755859375,
+            "relative_change_pct": 5.85,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          },
+          "independent_belief": {
+            "ci95_high": 12.2939,
+            "ci95_low": 1.0688,
+            "mean_diff_s": 6.5679,
+            "p_value_holm": 0.249755859375,
+            "relative_change_pct": 5.44,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          },
+          "online_bic_dbn": {
+            "ci95_high": 16.6589,
+            "ci95_low": 4.0899,
+            "mean_diff_s": 10.236,
+            "p_value_holm": 0.086181640625,
+            "relative_change_pct": 8.75,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 114.4538,
+            "ci95_low": 102.815,
+            "mean_diff_s": 108.7777,
+            "p_value_holm": 0.00030517578125,
+            "relative_change_pct": 588.09,
+            "stars": "***",
+            "wtl": "0/0/15"
+          }
+        }
+      },
+      "sf_fidi_mixed_canyon_events": {
+        "regime": "mixed_human_av_peds",
+        "mode": "regulated",
+        "delay_s": {
+          "actuated_signal": 112.83,
+          "fcfs_reservation": 298.73,
+          "fixed_signal": 164.55,
+          "heuristic_radius_dbn": 306.3,
+          "independent_belief": 304.72,
+          "max_pressure_signal": 89.29,
+          "neural_dbn": 302.43,
+          "online_bic_dbn": 305.21
+        },
+        "spillback_cs": {
+          "actuated_signal": 2395.4,
+          "fcfs_reservation": 5167.1,
+          "fixed_signal": 3201.5,
+          "heuristic_radius_dbn": 3975.7,
+          "independent_belief": 4077.1,
+          "max_pressure_signal": 2230.7,
+          "neural_dbn": 4874.9,
+          "online_bic_dbn": 3768.3
+        },
+        "nonstop_weave": {
+          "actuated_signal": 0.6529,
+          "fcfs_reservation": 0.7186,
+          "fixed_signal": 0.6289,
+          "heuristic_radius_dbn": 0.738,
+          "independent_belief": 0.7304,
+          "max_pressure_signal": 0.7235,
+          "neural_dbn": 0.7074,
+          "online_bic_dbn": 0.737
+        },
+        "collisions": {
+          "actuated_signal": 144.67,
+          "fcfs_reservation": 3301.73,
+          "fixed_signal": 125.0,
+          "heuristic_radius_dbn": 4579.73,
+          "independent_belief": 4608.6,
+          "max_pressure_signal": 173.6,
+          "neural_dbn": 4213.93,
+          "online_bic_dbn": 5069.13
+        },
+        "ped_collisions": {
+          "actuated_signal": 107.0,
+          "fcfs_reservation": 18.87,
+          "fixed_signal": 95.07,
+          "heuristic_radius_dbn": 13.4,
+          "independent_belief": 13.73,
+          "max_pressure_signal": 158.8,
+          "neural_dbn": 15.67,
+          "online_bic_dbn": 13.8
+        },
+        "ped_wait_s": {
+          "actuated_signal": 21.67,
+          "fcfs_reservation": 171.62,
+          "fixed_signal": 27.72,
+          "heuristic_radius_dbn": 171.01,
+          "independent_belief": 171.06,
+          "max_pressure_signal": 174.72,
+          "neural_dbn": 171.76,
+          "online_bic_dbn": 171.56
+        },
+        "paired_vs_neural_dbn": {
+          "actuated_signal": {
+            "ci95_high": 196.1941,
+            "ci95_low": 183.6141,
+            "mean_diff_s": 189.5993,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 168.04,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation": {
+            "ci95_high": 6.7952,
+            "ci95_low": 0.596,
+            "mean_diff_s": 3.6997,
+            "p_value_holm": 0.10601806640625,
+            "relative_change_pct": 1.24,
+            "stars": "ns",
+            "wtl": "4/0/11"
+          },
+          "fixed_signal": {
+            "ci95_high": 146.5166,
+            "ci95_low": 130.0395,
+            "mean_diff_s": 137.8797,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 83.79,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -1.6507,
+            "ci95_low": -6.1017,
+            "mean_diff_s": -3.8736,
+            "p_value_holm": 0.033447265625,
+            "relative_change_pct": -1.26,
+            "stars": "*",
+            "wtl": "10/0/5"
+          },
+          "independent_belief": {
+            "ci95_high": 0.8695,
+            "ci95_low": -5.5998,
+            "mean_diff_s": -2.2942,
+            "p_value_holm": 0.25238037109375,
+            "relative_change_pct": -0.75,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          },
+          "max_pressure_signal": {
+            "ci95_high": 219.1161,
+            "ci95_low": 207.3049,
+            "mean_diff_s": 213.1379,
+            "p_value_holm": 0.00042724609375,
+            "relative_change_pct": 238.7,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "online_bic_dbn": {
+            "ci95_high": 0.4379,
+            "ci95_low": -6.1094,
+            "mean_diff_s": -2.7788,
+            "p_value_holm": 0.189208984375,
+            "relative_change_pct": -0.91,
+            "stars": "ns",
+            "wtl": "12/0/3"
+          }
+        }
+      },
+      "sf_fidi_unregulated_weave": {
+        "regime": "pure_av_no_peds",
+        "mode": "unregulated",
+        "delay_s": {
+          "fcfs_reservation": 129.24,
+          "heuristic_radius_dbn": 140.86,
+          "independent_belief": 142.67,
+          "neural_dbn": 130.91,
+          "online_bic_dbn": 139.24,
+          "unregulated_unsignalized": 18.13
+        },
+        "spillback_cs": {
+          "fcfs_reservation": 2672.4,
+          "heuristic_radius_dbn": 1941.7,
+          "independent_belief": 1976.6,
+          "neural_dbn": 1933.7,
+          "online_bic_dbn": 1735.9,
+          "unregulated_unsignalized": 274.0
+        },
+        "nonstop_weave": {
+          "fcfs_reservation": 0.7174,
+          "heuristic_radius_dbn": 0.7582,
+          "independent_belief": 0.7544,
+          "neural_dbn": 0.727,
+          "online_bic_dbn": 0.7551,
+          "unregulated_unsignalized": 0.9777
+        },
+        "collisions": {
+          "fcfs_reservation": 67.47,
+          "heuristic_radius_dbn": 65.47,
+          "independent_belief": 106.27,
+          "neural_dbn": 47.0,
+          "online_bic_dbn": 25.6,
+          "unregulated_unsignalized": 314.07
+        },
+        "ped_collisions": {
+          "fcfs_reservation": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0,
+          "unregulated_unsignalized": 0.0
+        },
+        "ped_wait_s": {
+          "fcfs_reservation": 0.0,
+          "heuristic_radius_dbn": 0.0,
+          "independent_belief": 0.0,
+          "neural_dbn": 0.0,
+          "online_bic_dbn": 0.0,
+          "unregulated_unsignalized": 0.0
+        },
+        "paired_vs_neural_dbn": {
+          "fcfs_reservation": {
+            "ci95_high": 4.6013,
+            "ci95_low": -1.2519,
+            "mean_diff_s": 1.6689,
+            "p_value_holm": 0.25238037109375,
+            "relative_change_pct": 1.29,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          },
+          "heuristic_radius_dbn": {
+            "ci95_high": -5.3375,
+            "ci95_low": -14.4799,
+            "mean_diff_s": -9.9431,
+            "p_value_holm": 0.01007080078125,
+            "relative_change_pct": -7.06,
+            "stars": "*",
+            "wtl": "13/0/2"
+          },
+          "independent_belief": {
+            "ci95_high": -7.9832,
+            "ci95_low": -16.5814,
+            "mean_diff_s": -11.7552,
+            "p_value_holm": 0.00030517578125,
+            "relative_change_pct": -8.24,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "online_bic_dbn": {
+            "ci95_high": -3.5123,
+            "ci95_low": -12.534,
+            "mean_diff_s": -8.3237,
+            "p_value_holm": 0.013427734375,
+            "relative_change_pct": -5.98,
+            "stars": "*",
+            "wtl": "12/0/3"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 118.972,
+            "ci95_low": 106.4383,
+            "mean_diff_s": 112.7838,
+            "p_value_holm": 0.00030517578125,
+            "relative_change_pct": 622.12,
+            "stars": "***",
+            "wtl": "0/0/15"
+          }
+        }
+      }
+    }
+  },
+  "crossmode_weaving_vs_signals": {
+    "num_episodes": 420,
+    "total_teleports": 0,
+    "scenarios": {
+      "crossmode_cambridge_harvard": {
+        "delay_s": {
+          "actuated_signal_regulated": 132.75,
+          "fcfs_reservation_unregulated": 234.95,
+          "fixed_signal_regulated": 144.93,
+          "max_pressure_signal_regulated": 47.62,
+          "neural_dbn_regulated": 249.93,
+          "neural_dbn_unregulated": 237.99,
+          "unregulated_unsignalized": 41.66
+        },
+        "spillback_cs": {
+          "actuated_signal_regulated": 3152.4,
+          "fcfs_reservation_unregulated": 5268.7,
+          "fixed_signal_regulated": 3591.7,
+          "max_pressure_signal_regulated": 1304.6,
+          "neural_dbn_regulated": 5717.6,
+          "neural_dbn_unregulated": 4661.4,
+          "unregulated_unsignalized": 1359.2
+        },
+        "nonstop_weave": {
+          "actuated_signal_regulated": 0.7507,
+          "fcfs_reservation_unregulated": 0.5625,
+          "fixed_signal_regulated": 0.7658,
+          "max_pressure_signal_regulated": 0.8172,
+          "neural_dbn_regulated": 0.594,
+          "neural_dbn_unregulated": 0.5671,
+          "unregulated_unsignalized": 0.8679
+        },
+        "collisions": {
+          "actuated_signal_regulated": 89.87,
+          "fcfs_reservation_unregulated": 55.67,
+          "fixed_signal_regulated": 79.8,
+          "max_pressure_signal_regulated": 52.27,
+          "neural_dbn_regulated": 42.67,
+          "neural_dbn_unregulated": 51.4,
+          "unregulated_unsignalized": 106.67
+        },
+        "paired_vs_neural_dbn_unregulated": {
+          "actuated_signal_regulated": {
+            "ci95_high": 110.8466,
+            "ci95_low": 99.4057,
+            "mean_diff_s": 105.2439,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 79.28,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation_unregulated": {
+            "ci95_high": 4.7106,
+            "ci95_low": 1.3131,
+            "mean_diff_s": 3.0384,
+            "p_value_holm": 0.01025390625,
+            "relative_change_pct": 1.29,
+            "stars": "*",
+            "wtl": "4/0/11"
+          },
+          "fixed_signal_regulated": {
+            "ci95_high": 98.8861,
+            "ci95_low": 87.0249,
+            "mean_diff_s": 93.0645,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 64.22,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "max_pressure_signal_regulated": {
+            "ci95_high": 195.4026,
+            "ci95_low": 184.9505,
+            "mean_diff_s": 190.366,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 399.72,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "neural_dbn_regulated": {
+            "ci95_high": -6.6772,
+            "ci95_low": -17.4509,
+            "mean_diff_s": -11.9353,
+            "p_value_holm": 0.001708984375,
+            "relative_change_pct": -4.78,
+            "stars": "**",
+            "wtl": "13/0/2"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 202.0679,
+            "ci95_low": 189.586,
+            "mean_diff_s": 196.3313,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 471.27,
+            "stars": "***",
+            "wtl": "0/0/15"
+          }
+        }
+      },
+      "crossmode_grid3x3": {
+        "delay_s": {
+          "actuated_signal_regulated": 102.68,
+          "fcfs_reservation_unregulated": 222.41,
+          "fixed_signal_regulated": 100.26,
+          "max_pressure_signal_regulated": 65.71,
+          "neural_dbn_regulated": 69.97,
+          "neural_dbn_unregulated": 220.81,
+          "unregulated_unsignalized": 184.81
+        },
+        "spillback_cs": {
+          "actuated_signal_regulated": 1097.0,
+          "fcfs_reservation_unregulated": 452.4,
+          "fixed_signal_regulated": 929.0,
+          "max_pressure_signal_regulated": 8.4,
+          "neural_dbn_regulated": 42.0,
+          "neural_dbn_unregulated": 463.3,
+          "unregulated_unsignalized": 5354.4
+        },
+        "nonstop_weave": {
+          "actuated_signal_regulated": 0.3802,
+          "fcfs_reservation_unregulated": 0.2608,
+          "fixed_signal_regulated": 0.4947,
+          "max_pressure_signal_regulated": 0.4177,
+          "neural_dbn_regulated": 0.3917,
+          "neural_dbn_unregulated": 0.2555,
+          "unregulated_unsignalized": 0.673
+        },
+        "collisions": {
+          "actuated_signal_regulated": 5.87,
+          "fcfs_reservation_unregulated": 7.6,
+          "fixed_signal_regulated": 7.67,
+          "max_pressure_signal_regulated": 0.13,
+          "neural_dbn_regulated": 20.0,
+          "neural_dbn_unregulated": 1.0,
+          "unregulated_unsignalized": 323.2
+        },
+        "paired_vs_neural_dbn_unregulated": {
+          "actuated_signal_regulated": {
+            "ci95_high": 122.5376,
+            "ci95_low": 113.581,
+            "mean_diff_s": 118.1343,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 115.06,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation_unregulated": {
+            "ci95_high": 1.2044,
+            "ci95_low": -4.5857,
+            "mean_diff_s": -1.6002,
+            "p_value_holm": 0.48870849609375,
+            "relative_change_pct": -0.72,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "fixed_signal_regulated": {
+            "ci95_high": 125.9761,
+            "ci95_low": 115.1612,
+            "mean_diff_s": 120.5539,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 120.25,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "max_pressure_signal_regulated": {
+            "ci95_high": 159.7303,
+            "ci95_low": 150.9472,
+            "mean_diff_s": 155.105,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 236.06,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "neural_dbn_regulated": {
+            "ci95_high": 155.4804,
+            "ci95_low": 146.3276,
+            "mean_diff_s": 150.8362,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 215.56,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 47.6698,
+            "ci95_low": 24.0335,
+            "mean_diff_s": 35.9992,
+            "p_value_holm": 0.0006103515625,
+            "relative_change_pct": 19.48,
+            "stars": "***",
+            "wtl": "1/0/14"
+          }
+        }
+      },
+      "crossmode_palo_alto": {
+        "delay_s": {
+          "actuated_signal_regulated": 122.27,
+          "fcfs_reservation_unregulated": 169.77,
+          "fixed_signal_regulated": 135.52,
+          "max_pressure_signal_regulated": 106.64,
+          "neural_dbn_regulated": 187.55,
+          "neural_dbn_unregulated": 186.74,
+          "unregulated_unsignalized": 93.14
+        },
+        "spillback_cs": {
+          "actuated_signal_regulated": 2049.7,
+          "fcfs_reservation_unregulated": 2015.3,
+          "fixed_signal_regulated": 2443.2,
+          "max_pressure_signal_regulated": 1683.7,
+          "neural_dbn_regulated": 2208.8,
+          "neural_dbn_unregulated": 2030.7,
+          "unregulated_unsignalized": 2102.3
+        },
+        "nonstop_weave": {
+          "actuated_signal_regulated": 0.7176,
+          "fcfs_reservation_unregulated": 0.6675,
+          "fixed_signal_regulated": 0.7583,
+          "max_pressure_signal_regulated": 0.7579,
+          "neural_dbn_regulated": 0.6347,
+          "neural_dbn_unregulated": 0.6795,
+          "unregulated_unsignalized": 0.8489
+        },
+        "collisions": {
+          "actuated_signal_regulated": 18.27,
+          "fcfs_reservation_unregulated": 2.47,
+          "fixed_signal_regulated": 21.33,
+          "max_pressure_signal_regulated": 20.0,
+          "neural_dbn_regulated": 0.73,
+          "neural_dbn_unregulated": 2.53,
+          "unregulated_unsignalized": 347.0
+        },
+        "paired_vs_neural_dbn_unregulated": {
+          "actuated_signal_regulated": {
+            "ci95_high": 69.6818,
+            "ci95_low": 60.1285,
+            "mean_diff_s": 64.4635,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 52.72,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation_unregulated": {
+            "ci95_high": 22.0654,
+            "ci95_low": 12.3474,
+            "mean_diff_s": 16.9696,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 10.0,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fixed_signal_regulated": {
+            "ci95_high": 55.684,
+            "ci95_low": 47.5999,
+            "mean_diff_s": 51.2158,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 37.79,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "max_pressure_signal_regulated": {
+            "ci95_high": 86.2281,
+            "ci95_low": 74.7945,
+            "mean_diff_s": 80.0961,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 75.11,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "neural_dbn_regulated": {
+            "ci95_high": 2.9782,
+            "ci95_low": -4.4887,
+            "mean_diff_s": -0.8177,
+            "p_value_holm": 0.7197265625,
+            "relative_change_pct": -0.44,
+            "stars": "ns",
+            "wtl": "10/0/5"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 99.6397,
+            "ci95_low": 88.4695,
+            "mean_diff_s": 93.5941,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 100.49,
+            "stars": "***",
+            "wtl": "0/0/15"
+          }
+        }
+      },
+      "crossmode_sf_fidi": {
+        "delay_s": {
+          "actuated_signal_regulated": 103.29,
+          "fcfs_reservation_unregulated": 162.24,
+          "fixed_signal_regulated": 152.8,
+          "max_pressure_signal_regulated": 83.28,
+          "neural_dbn_regulated": 149.91,
+          "neural_dbn_unregulated": 156.81,
+          "unregulated_unsignalized": 100.38
+        },
+        "spillback_cs": {
+          "actuated_signal_regulated": 2021.3,
+          "fcfs_reservation_unregulated": 4847.2,
+          "fixed_signal_regulated": 2823.4,
+          "max_pressure_signal_regulated": 2046.6,
+          "neural_dbn_regulated": 4403.6,
+          "neural_dbn_unregulated": 4262.0,
+          "unregulated_unsignalized": 4267.3
+        },
+        "nonstop_weave": {
+          "actuated_signal_regulated": 0.6949,
+          "fcfs_reservation_unregulated": 0.7314,
+          "fixed_signal_regulated": 0.6573,
+          "max_pressure_signal_regulated": 0.7513,
+          "neural_dbn_regulated": 0.6539,
+          "neural_dbn_unregulated": 0.7341,
+          "unregulated_unsignalized": 0.8836
+        },
+        "collisions": {
+          "actuated_signal_regulated": 26.8,
+          "fcfs_reservation_unregulated": 5.8,
+          "fixed_signal_regulated": 19.27,
+          "max_pressure_signal_regulated": 12.47,
+          "neural_dbn_regulated": 66.2,
+          "neural_dbn_unregulated": 11.6,
+          "unregulated_unsignalized": 213.33
+        },
+        "paired_vs_neural_dbn_unregulated": {
+          "actuated_signal_regulated": {
+            "ci95_high": 57.4168,
+            "ci95_low": 49.4815,
+            "mean_diff_s": 53.5148,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 51.81,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "fcfs_reservation_unregulated": {
+            "ci95_high": 0.6929,
+            "ci95_low": -11.9784,
+            "mean_diff_s": -5.4312,
+            "p_value_holm": 0.2139892578125,
+            "relative_change_pct": -3.35,
+            "stars": "ns",
+            "wtl": "10/0/5"
+          },
+          "fixed_signal_regulated": {
+            "ci95_high": 8.5324,
+            "ci95_low": -0.5184,
+            "mean_diff_s": 4.0083,
+            "p_value_holm": 0.2139892578125,
+            "relative_change_pct": 2.62,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          },
+          "max_pressure_signal_regulated": {
+            "ci95_high": 79.8521,
+            "ci95_low": 66.7444,
+            "mean_diff_s": 73.5275,
+            "p_value_holm": 0.0003662109375,
+            "relative_change_pct": 88.29,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "neural_dbn_regulated": {
+            "ci95_high": 12.0872,
+            "ci95_low": 1.3085,
+            "mean_diff_s": 6.8991,
+            "p_value_holm": 0.037353515625,
+            "relative_change_pct": 4.6,
+            "stars": "*",
+            "wtl": "3/0/12"
+          },
+          "unregulated_unsignalized": {
+            "ci95_high": 69.8,
+            "ci95_low": 42.0201,
+            "mean_diff_s": 56.4265,
+            "p_value_holm": 0.00048828125,
+            "relative_change_pct": 56.21,
+            "stars": "***",
+            "wtl": "1/0/14"
+          }
+        }
+      }
+    }
+  },
+  "surgical_ablations": {
+    "num_episodes": 450,
+    "total_teleports": 0,
+    "scenarios": {
+      "cambridge_harvard_mixed_rain": {
+        "delay_s": {
+          "fixed_route": 282.76,
+          "independent_belief": 285.48,
+          "neural_dbn": 280.34,
+          "no_temporal_prior": 280.14,
+          "static_cpd": 279.11
+        },
+        "spillback_cs": {
+          "fixed_route": 6483.1,
+          "independent_belief": 5157.5,
+          "neural_dbn": 6261.5,
+          "no_temporal_prior": 6166.2,
+          "static_cpd": 6449.9
+        },
+        "paired_vs_neural_dbn": {
+          "fixed_route": {
+            "ci95_high": 0.3244,
+            "ci95_low": -5.0931,
+            "mean_diff_s": -2.4222,
+            "p_value_holm": 0.2838134765625,
+            "relative_change_pct": -0.86,
+            "stars": "ns",
+            "wtl": "11/0/4"
+          },
+          "independent_belief": {
+            "ci95_high": -1.4479,
+            "ci95_low": -8.7499,
+            "mean_diff_s": -5.1385,
+            "p_value_holm": 0.102294921875,
+            "relative_change_pct": -1.8,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          },
+          "no_temporal_prior": {
+            "ci95_high": 4.9514,
+            "ci95_low": -4.5559,
+            "mean_diff_s": 0.202,
+            "p_value_holm": 1.0,
+            "relative_change_pct": 0.07,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "static_cpd": {
+            "ci95_high": 3.7277,
+            "ci95_low": -1.2425,
+            "mean_diff_s": 1.2304,
+            "p_value_holm": 1.0,
+            "relative_change_pct": 0.44,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          }
+        }
+      },
+      "grid3x3_noisy_dropout": {
+        "delay_s": {
+          "fixed_route": 92.07,
+          "independent_belief": 225.53,
+          "neural_dbn": 91.47,
+          "no_temporal_prior": 93.2,
+          "static_cpd": 90.74
+        },
+        "spillback_cs": {
+          "fixed_route": 67.9,
+          "independent_belief": 37.3,
+          "neural_dbn": 67.2,
+          "no_temporal_prior": 59.3,
+          "static_cpd": 66.1
+        },
+        "paired_vs_neural_dbn": {
+          "fixed_route": {
+            "ci95_high": -0.1304,
+            "ci95_low": -1.1183,
+            "mean_diff_s": -0.6004,
+            "p_value_holm": 0.22265625,
+            "relative_change_pct": -0.65,
+            "stars": "ns",
+            "wtl": "7/6/2"
+          },
+          "independent_belief": {
+            "ci95_high": -125.9216,
+            "ci95_low": -142.6215,
+            "mean_diff_s": -134.061,
+            "p_value_holm": 0.000244140625,
+            "relative_change_pct": -59.44,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "no_temporal_prior": {
+            "ci95_high": 0.6663,
+            "ci95_low": -3.912,
+            "mean_diff_s": -1.726,
+            "p_value_holm": 0.3028564453125,
+            "relative_change_pct": -1.85,
+            "stars": "ns",
+            "wtl": "10/0/5"
+          },
+          "static_cpd": {
+            "ci95_high": 3.1569,
+            "ci95_low": -1.7534,
+            "mean_diff_s": 0.7287,
+            "p_value_holm": 0.45428466796875,
+            "relative_change_pct": 0.8,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          }
+        }
+      },
+      "grid3x3_unregulated_weave": {
+        "delay_s": {
+          "fixed_route": 197.34,
+          "independent_belief": 198.41,
+          "neural_dbn": 199.35,
+          "no_temporal_prior": 196.03,
+          "static_cpd": 199.95
+        },
+        "spillback_cs": {
+          "fixed_route": 61.9,
+          "independent_belief": 54.7,
+          "neural_dbn": 53.5,
+          "no_temporal_prior": 54.8,
+          "static_cpd": 58.7
+        },
+        "paired_vs_neural_dbn": {
+          "fixed_route": {
+            "ci95_high": 3.5024,
+            "ci95_low": 0.6349,
+            "mean_diff_s": 2.0158,
+            "p_value_holm": 0.06463623046875,
+            "relative_change_pct": 1.02,
+            "stars": "ns",
+            "wtl": "4/0/11"
+          },
+          "independent_belief": {
+            "ci95_high": 3.1417,
+            "ci95_low": -1.1865,
+            "mean_diff_s": 0.9433,
+            "p_value_holm": 0.9085693359375,
+            "relative_change_pct": 0.48,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          },
+          "no_temporal_prior": {
+            "ci95_high": 5.5506,
+            "ci95_low": 1.0595,
+            "mean_diff_s": 3.3227,
+            "p_value_holm": 0.041015625,
+            "relative_change_pct": 1.7,
+            "stars": "*",
+            "wtl": "2/0/13"
+          },
+          "static_cpd": {
+            "ci95_high": 1.3715,
+            "ci95_low": -2.6611,
+            "mean_diff_s": -0.596,
+            "p_value_holm": 0.9085693359375,
+            "relative_change_pct": -0.3,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          }
+        }
+      },
+      "grid4x4_incident": {
+        "delay_s": {
+          "fixed_route": 85.07,
+          "independent_belief": 229.59,
+          "neural_dbn": 95.25,
+          "no_temporal_prior": 95.92,
+          "static_cpd": 95.67
+        },
+        "spillback_cs": {
+          "fixed_route": 61.6,
+          "independent_belief": 67.1,
+          "neural_dbn": 89.1,
+          "no_temporal_prior": 87.0,
+          "static_cpd": 109.3
+        },
+        "paired_vs_neural_dbn": {
+          "fixed_route": {
+            "ci95_high": 11.7268,
+            "ci95_low": 8.7137,
+            "mean_diff_s": 10.1764,
+            "p_value_holm": 0.000244140625,
+            "relative_change_pct": 11.96,
+            "stars": "***",
+            "wtl": "0/0/15"
+          },
+          "independent_belief": {
+            "ci95_high": -127.2886,
+            "ci95_low": -142.1606,
+            "mean_diff_s": -134.3464,
+            "p_value_holm": 0.000244140625,
+            "relative_change_pct": -58.52,
+            "stars": "***",
+            "wtl": "15/0/0"
+          },
+          "no_temporal_prior": {
+            "ci95_high": 1.6552,
+            "ci95_low": -2.9125,
+            "mean_diff_s": -0.6709,
+            "p_value_holm": 1.0,
+            "relative_change_pct": -0.7,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "static_cpd": {
+            "ci95_high": 2.1302,
+            "ci95_low": -3.0887,
+            "mean_diff_s": -0.421,
+            "p_value_holm": 1.0,
+            "relative_change_pct": -0.44,
+            "stars": "ns",
+            "wtl": "7/0/8"
+          }
+        }
+      },
+      "palo_alto_unregulated_weave": {
+        "delay_s": {
+          "fixed_route": 118.07,
+          "independent_belief": 120.71,
+          "neural_dbn": 127.27,
+          "no_temporal_prior": 129.02,
+          "static_cpd": 130.27
+        },
+        "spillback_cs": {
+          "fixed_route": 1292.7,
+          "independent_belief": 1698.2,
+          "neural_dbn": 1921.4,
+          "no_temporal_prior": 2002.7,
+          "static_cpd": 2130.6
+        },
+        "paired_vs_neural_dbn": {
+          "fixed_route": {
+            "ci95_high": 16.1622,
+            "ci95_low": 2.1663,
+            "mean_diff_s": 9.2083,
+            "p_value_holm": 0.12060546875,
+            "relative_change_pct": 7.8,
+            "stars": "ns",
+            "wtl": "4/0/11"
+          },
+          "independent_belief": {
+            "ci95_high": 12.3675,
+            "ci95_low": 1.081,
+            "mean_diff_s": 6.5679,
+            "p_value_holm": 0.32098388671875,
+            "relative_change_pct": 5.44,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          },
+          "no_temporal_prior": {
+            "ci95_high": 3.2828,
+            "ci95_low": -7.496,
+            "mean_diff_s": -1.7464,
+            "p_value_holm": 0.7197265625,
+            "relative_change_pct": -1.35,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          },
+          "static_cpd": {
+            "ci95_high": 2.0404,
+            "ci95_low": -9.0792,
+            "mean_diff_s": -2.9938,
+            "p_value_holm": 0.71826171875,
+            "relative_change_pct": -2.3,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          }
+        }
+      },
+      "sf_fidi_mixed_canyon_events": {
+        "delay_s": {
+          "fixed_route": 301.04,
+          "independent_belief": 304.72,
+          "neural_dbn": 302.43,
+          "no_temporal_prior": 302.08,
+          "static_cpd": 301.73
+        },
+        "spillback_cs": {
+          "fixed_route": 5080.5,
+          "independent_belief": 4077.1,
+          "neural_dbn": 4874.9,
+          "no_temporal_prior": 4976.8,
+          "static_cpd": 4845.0
+        },
+        "paired_vs_neural_dbn": {
+          "fixed_route": {
+            "ci95_high": 4.9436,
+            "ci95_low": -1.9579,
+            "mean_diff_s": 1.3863,
+            "p_value_holm": 1.0,
+            "relative_change_pct": 0.46,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          },
+          "independent_belief": {
+            "ci95_high": 0.8471,
+            "ci95_low": -5.6063,
+            "mean_diff_s": -2.2942,
+            "p_value_holm": 1.0,
+            "relative_change_pct": -0.75,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          },
+          "no_temporal_prior": {
+            "ci95_high": 3.3618,
+            "ci95_low": -2.6684,
+            "mean_diff_s": 0.3535,
+            "p_value_holm": 1.0,
+            "relative_change_pct": 0.12,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          },
+          "static_cpd": {
+            "ci95_high": 2.963,
+            "ci95_low": -1.8425,
+            "mean_diff_s": 0.702,
+            "p_value_holm": 1.0,
+            "relative_change_pct": 0.23,
+            "stars": "ns",
+            "wtl": "6/0/9"
+          }
+        }
+      }
+    }
+  },
+  "cpu_latency_scaling": {
+    "methods": {
+      "heuristic_radius_dbn": [
+        {
+          "iqr_ms": 0.06079103332012892,
+          "max_ms": 1.509708003140986,
+          "mean_active_edges": 3.4,
+          "mean_ms": 1.361921636853367,
+          "median_ms": 1.3446249649859965,
+          "method": "heuristic_radius_dbn",
+          "min_ms": 1.2740419479086995,
+          "n_vehicles": 16,
+          "p95_ms": 1.4591077808290718,
+          "policy_name": "heuristic_radius_dbn",
+          "q25_ms": 1.3271249481476843,
+          "q75_ms": 1.3879159814678133,
+          "repeats": 25,
+          "std_ms": 0.05157083351820895
+        },
+        {
+          "iqr_ms": 0.14379294589161873,
+          "max_ms": 1.8624170334078372,
+          "mean_active_edges": 26.56,
+          "mean_ms": 1.629364751279354,
+          "median_ms": 1.5954990522004664,
+          "method": "heuristic_radius_dbn",
+          "min_ms": 1.4879159280098975,
+          "n_vehicles": 32,
+          "p95_ms": 1.8088075798004863,
+          "policy_name": "heuristic_radius_dbn",
+          "q25_ms": 1.5625410596840084,
+          "q75_ms": 1.706334005575627,
+          "repeats": 25,
+          "std_ms": 0.09638313356342833
+        },
+        {
+          "iqr_ms": 0.2224980271421373,
+          "max_ms": 2.8214160120114684,
+          "mean_active_edges": 71.8,
+          "mean_ms": 2.2518398822285235,
+          "median_ms": 2.2096250322647393,
+          "method": "heuristic_radius_dbn",
+          "min_ms": 2.0332919666543603,
+          "n_vehicles": 64,
+          "p95_ms": 2.5144922314211726,
+          "policy_name": "heuristic_radius_dbn",
+          "q25_ms": 2.10229295771569,
+          "q75_ms": 2.3247909848578274,
+          "repeats": 25,
+          "std_ms": 0.1859568145585142
+        },
+        {
+          "iqr_ms": 0.7244999287649989,
+          "max_ms": 5.995374987833202,
+          "mean_active_edges": 269.08,
+          "mean_ms": 4.472389842849225,
+          "median_ms": 4.255875071976334,
+          "method": "heuristic_radius_dbn",
+          "min_ms": 3.5449989954940975,
+          "n_vehicles": 128,
+          "p95_ms": 5.881516973022371,
+          "policy_name": "heuristic_radius_dbn",
+          "q25_ms": 4.053624055813998,
+          "q75_ms": 4.778123984578997,
+          "repeats": 25,
+          "std_ms": 0.6727110807403177
+        },
+        {
+          "iqr_ms": 0.24595798458904028,
+          "max_ms": 8.136625052429736,
+          "mean_active_edges": 949.56,
+          "mean_ms": 7.182086512912065,
+          "median_ms": 7.128958939574659,
+          "method": "heuristic_radius_dbn",
+          "min_ms": 6.836874992586672,
+          "n_vehicles": 256,
+          "p95_ms": 7.546999154146761,
+          "policy_name": "heuristic_radius_dbn",
+          "q25_ms": 7.022124947980046,
+          "q75_ms": 7.2680829325690866,
+          "repeats": 25,
+          "std_ms": 0.262378085522462
+        }
+      ],
+      "neural_dbn": [
+        {
+          "iqr_ms": 0.4760419833473861,
+          "max_ms": 5.243499006610364,
+          "mean_active_edges": 0.24,
+          "mean_ms": 4.57095495890826,
+          "median_ms": 4.431958019267768,
+          "method": "neural_dbn",
+          "min_ms": 4.178541013970971,
+          "n_vehicles": 16,
+          "p95_ms": 5.151200189720839,
+          "policy_name": "neural_dbn",
+          "q25_ms": 4.3279159581288695,
+          "q75_ms": 4.803957941476256,
+          "repeats": 25,
+          "std_ms": 0.3260302980130552
+        },
+        {
+          "iqr_ms": 0.13520801439881325,
+          "max_ms": 5.876333045307547,
+          "mean_active_edges": 13.0,
+          "mean_ms": 5.535346602555364,
+          "median_ms": 5.531249975319952,
+          "method": "neural_dbn",
+          "min_ms": 5.3327500354498625,
+          "n_vehicles": 32,
+          "p95_ms": 5.712999624665827,
+          "policy_name": "neural_dbn",
+          "q25_ms": 5.458750005345792,
+          "q75_ms": 5.593958019744605,
+          "repeats": 25,
+          "std_ms": 0.12455193476573738
+        },
+        {
+          "iqr_ms": 0.29333389829844236,
+          "max_ms": 7.353125954978168,
+          "mean_active_edges": 15.72,
+          "mean_ms": 6.951775117777288,
+          "median_ms": 7.003541977610439,
+          "method": "neural_dbn",
+          "min_ms": 6.457292998675257,
+          "n_vehicles": 64,
+          "p95_ms": 7.229391578584909,
+          "policy_name": "neural_dbn",
+          "q25_ms": 6.796375033445656,
+          "q75_ms": 7.089708931744099,
+          "repeats": 25,
+          "std_ms": 0.22200289364024153
+        },
+        {
+          "iqr_ms": 0.6165010272525251,
+          "max_ms": 13.47874995553866,
+          "mean_active_edges": 76.24,
+          "mean_ms": 11.964406713377684,
+          "median_ms": 11.99954201001674,
+          "method": "neural_dbn",
+          "min_ms": 10.94512501731515,
+          "n_vehicles": 128,
+          "p95_ms": 12.539108155760914,
+          "policy_name": "neural_dbn",
+          "q25_ms": 11.687999998684973,
+          "q75_ms": 12.304501025937498,
+          "repeats": 25,
+          "std_ms": 0.5375967544079197
+        },
+        {
+          "iqr_ms": 2.086541091557592,
+          "max_ms": 27.44012395851314,
+          "mean_active_edges": 325.36,
+          "mean_ms": 24.69110824400559,
+          "median_ms": 24.578917014878243,
+          "method": "neural_dbn",
+          "min_ms": 22.307082952465862,
+          "n_vehicles": 256,
+          "p95_ms": 26.8260161858052,
+          "policy_name": "neural_dbn",
+          "q25_ms": 23.45958398655057,
+          "q75_ms": 25.54612507810816,
+          "repeats": 25,
+          "std_ms": 1.3980976164648542
+        }
+      ],
+      "online_bic_dbn": [
+        {
+          "iqr_ms": 0.5130839417688549,
+          "max_ms": 1.6926249954849482,
+          "mean_active_edges": 0.72,
+          "mean_ms": 1.3744984311051667,
+          "median_ms": 1.4846239937469363,
+          "method": "online_bic_dbn",
+          "min_ms": 0.9422920411452651,
+          "n_vehicles": 16,
+          "p95_ms": 1.671176217496395,
+          "policy_name": "online_bic_dbn",
+          "q25_ms": 1.0529160499572754,
+          "q75_ms": 1.5659999917261302,
+          "repeats": 25,
+          "std_ms": 0.2610054485293971
+        },
+        {
+          "iqr_ms": 0.35449996357783675,
+          "max_ms": 3.3634579740464687,
+          "mean_active_edges": 3.2,
+          "mean_ms": 2.7978249546140432,
+          "median_ms": 2.8637079522013664,
+          "method": "online_bic_dbn",
+          "min_ms": 2.2670410689897835,
+          "n_vehicles": 32,
+          "p95_ms": 3.1907752039842308,
+          "policy_name": "online_bic_dbn",
+          "q25_ms": 2.6041659875772893,
+          "q75_ms": 2.958665951155126,
+          "repeats": 25,
+          "std_ms": 0.27877178052254603
+        },
+        {
+          "iqr_ms": 0.37625094410032034,
+          "max_ms": 7.233457989059389,
+          "mean_active_edges": 9.16,
+          "mean_ms": 6.446070047095418,
+          "median_ms": 6.45170797361061,
+          "method": "online_bic_dbn",
+          "min_ms": 5.440917040687054,
+          "n_vehicles": 64,
+          "p95_ms": 6.894841184839606,
+          "policy_name": "online_bic_dbn",
+          "q25_ms": 6.2778330175206065,
+          "q75_ms": 6.654083961620927,
+          "repeats": 25,
+          "std_ms": 0.37994581959552076
+        },
+        {
+          "iqr_ms": 2.4777919752523303,
+          "max_ms": 23.717750038485974,
+          "mean_active_edges": 20.24,
+          "mean_ms": 21.156486480031163,
+          "median_ms": 20.891332940664142,
+          "method": "online_bic_dbn",
+          "min_ms": 17.785083036869764,
+          "n_vehicles": 128,
+          "p95_ms": 23.499358154367656,
+          "policy_name": "online_bic_dbn",
+          "q25_ms": 20.144374982919544,
+          "q75_ms": 22.622166958171874,
+          "repeats": 25,
+          "std_ms": 1.6090200032879816
+        },
+        {
+          "iqr_ms": 11.157540953718126,
+          "max_ms": 93.40466593857855,
+          "mean_active_edges": 78.08,
+          "mean_ms": 80.3471184312366,
+          "median_ms": 81.07350004138425,
+          "method": "online_bic_dbn",
+          "min_ms": 65.9137920010835,
+          "n_vehicles": 256,
+          "p95_ms": 92.53079178743063,
+          "policy_name": "online_bic_dbn",
+          "q25_ms": 75.14849997824058,
+          "q75_ms": 86.3060409319587,
+          "repeats": 25,
+          "std_ms": 7.706539848127659
+        }
+      ],
+      "unconstrained_bic": [
+        {
+          "iqr_ms": 0.06337609374895692,
+          "max_ms": 1.3587090070359409,
+          "mean_active_edges": 13.16,
+          "mean_ms": 1.2189983180724084,
+          "median_ms": 1.2052080128341913,
+          "method": "unconstrained_bic",
+          "min_ms": 1.152083044871688,
+          "n_vehicles": 16,
+          "p95_ms": 1.3088582083582878,
+          "policy_name": "unconstrained_bic",
+          "q25_ms": 1.1819579522125423,
+          "q75_ms": 1.2453340459614992,
+          "repeats": 25,
+          "std_ms": 0.050457326617224275
+        },
+        {
+          "iqr_ms": 0.2205829950980842,
+          "max_ms": 3.729292016942054,
+          "mean_active_edges": 31.28,
+          "mean_ms": 3.3488199580460787,
+          "median_ms": 3.3349169534631073,
+          "method": "unconstrained_bic",
+          "min_ms": 3.055665991269052,
+          "n_vehicles": 32,
+          "p95_ms": 3.695683402474969,
+          "policy_name": "unconstrained_bic",
+          "q25_ms": 3.2126670121215284,
+          "q75_ms": 3.4332500072196126,
+          "repeats": 25,
+          "std_ms": 0.17141196586992397
+        },
+        {
+          "iqr_ms": 0.5256260628812015,
+          "max_ms": 13.422375021036714,
+          "mean_active_edges": 110.92,
+          "mean_ms": 12.599076598417014,
+          "median_ms": 12.60379102313891,
+          "method": "unconstrained_bic",
+          "min_ms": 11.778875021263957,
+          "n_vehicles": 64,
+          "p95_ms": 13.218357833102345,
+          "policy_name": "unconstrained_bic",
+          "q25_ms": 12.370040989480913,
+          "q75_ms": 12.895667052362114,
+          "repeats": 25,
+          "std_ms": 0.425243442959293
+        },
+        {
+          "iqr_ms": 1.5781240654177964,
+          "max_ms": 49.72429201006889,
+          "mean_active_edges": 219.16,
+          "mean_ms": 46.38852319447324,
+          "median_ms": 45.84704100852832,
+          "method": "unconstrained_bic",
+          "min_ms": 44.20558299170807,
+          "n_vehicles": 128,
+          "p95_ms": 49.341516580898315,
+          "policy_name": "unconstrained_bic",
+          "q25_ms": 45.35633395425975,
+          "q75_ms": 46.93445801967755,
+          "repeats": 25,
+          "std_ms": 1.5789090900258438
+        },
+        {
+          "iqr_ms": 2.0927509758621454,
+          "max_ms": 181.2989999889396,
+          "mean_active_edges": 507.8,
+          "mean_ms": 174.44496660726145,
+          "median_ms": 174.3252500309609,
+          "method": "unconstrained_bic",
+          "min_ms": 170.54854100570083,
+          "n_vehicles": 256,
+          "p95_ms": 178.74723381828517,
+          "policy_name": "unconstrained_bic",
+          "q25_ms": 173.16904105246067,
+          "q75_ms": 175.26179202832282,
+          "repeats": 25,
+          "std_ms": 2.4944830124236463
+        }
+      ]
+    },
+    "model_preset": "sota_local",
+    "swarm_sizes": [
+      16,
+      32,
+      64,
+      128,
+      256
+    ]
+  },
+  "architecture_scaling": {
+    "sota_local_sha256": "54f653270e7a8260a6bbe91964962da46ca23d452d84537979350c8781742d8d",
+    "sota_cloud_xl_sha256": "8bb50766a0b59a4c41ef159a4024c40fbf287188d354c82ef6c6e60c6d219336",
+    "closed_loop_ood": {
+      "grid4x4_incident": {
+        "delay_s": {
+          "neural_dbn_sota_cloud_xl": 95.08,
+          "neural_dbn_sota_local": 95.25
+        },
+        "spillback_cs": {
+          "neural_dbn_sota_cloud_xl": 79.6,
+          "neural_dbn_sota_local": 89.1
+        },
+        "paired": {
+          "neural_dbn_sota_local": {
+            "ci95_high": 2.678,
+            "ci95_low": -2.9663,
+            "mean_diff_s": -0.1691,
+            "p_value_holm": 0.890380859375,
+            "relative_change_pct": -0.18,
+            "stars": "ns",
+            "wtl": "8/0/7"
+          }
+        }
+      },
+      "palo_alto_mixed_events": {
+        "delay_s": {
+          "neural_dbn_sota_cloud_xl": 289.9,
+          "neural_dbn_sota_local": 291.85
+        },
+        "spillback_cs": {
+          "neural_dbn_sota_cloud_xl": 3746.2,
+          "neural_dbn_sota_local": 3628.0
+        },
+        "paired": {
+          "neural_dbn_sota_local": {
+            "ci95_high": 1.9333,
+            "ci95_low": -5.4512,
+            "mean_diff_s": -1.946,
+            "p_value_holm": 0.15142822265625,
+            "relative_change_pct": -0.67,
+            "stars": "ns",
+            "wtl": "11/0/4"
+          }
+        }
+      },
+      "palo_alto_unregulated_weave": {
+        "delay_s": {
+          "neural_dbn_sota_cloud_xl": 129.33,
+          "neural_dbn_sota_local": 127.27
+        },
+        "spillback_cs": {
+          "neural_dbn_sota_cloud_xl": 1973.9,
+          "neural_dbn_sota_local": 1921.4
+        },
+        "paired": {
+          "neural_dbn_sota_local": {
+            "ci95_high": 7.9992,
+            "ci95_low": -3.2419,
+            "mean_diff_s": 2.0508,
+            "p_value_holm": 0.45428466796875,
+            "relative_change_pct": 1.61,
+            "stars": "ns",
+            "wtl": "5/0/10"
+          }
+        }
+      },
+      "sf_fidi_mixed_canyon_events": {
+        "delay_s": {
+          "neural_dbn_sota_cloud_xl": 301.13,
+          "neural_dbn_sota_local": 302.43
+        },
+        "spillback_cs": {
+          "neural_dbn_sota_cloud_xl": 5021.2,
+          "neural_dbn_sota_local": 4874.9
+        },
+        "paired": {
+          "neural_dbn_sota_local": {
+            "ci95_high": 0.5564,
+            "ci95_low": -3.5829,
+            "mean_diff_s": -1.3035,
+            "p_value_holm": 0.1876220703125,
+            "relative_change_pct": -0.43,
+            "stars": "ns",
+            "wtl": "9/0/6"
+          }
+        }
+      }
+    }
+  },
+  "plots": [
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig1_scenario_delay_spillback.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig2_paired_forest_ci.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig3_ablation_breakdown.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig4_calibration_roc_pr.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig5_latency_scaling_loglog.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig1a_regulated_multicity_delay_spillback.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig1b_unregulated_weaving_delay_spillback.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig6_crossmode_weaving_vs_signals.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig6b_crossmode_paired_forest_ci.png",
+    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/plots/fig7_multiregime_human_av_ped_safety.png"
+  ],
+  "replays": [
+    {
+      "comparison_delay_s": 122.4486807387863,
+      "comparison_nonstop_weave_rate": 0.757077379347533,
+      "comparison_policy": "fcfs_reservation",
+      "comparison_trace_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/traces/palo_alto_unregulated_weave_fcfs_reservation_seed3000.trace.json",
+      "html_bytes": 6703539,
+      "html_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/palo_alto_unregulated_weave_neural_vs_fcfs_seed3000.html",
+      "primary_delay_s": 132.22253298153032,
+      "primary_nonstop_weave_rate": 0.8938253012048193,
+      "primary_policy": "neural_dbn",
+      "primary_trace_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/traces/palo_alto_unregulated_weave_neural_dbn_seed3000.trace.json",
+      "scenario_id": "palo_alto_unregulated_weave",
+      "seed": 3000
+    },
+    {
+      "comparison_delay_s": 16.240911602209945,
+      "comparison_nonstop_weave_rate": 0.9802005012531328,
+      "comparison_policy": "unregulated_unsignalized",
+      "comparison_trace_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/traces/sf_fidi_unregulated_weave_unregulated_unsignalized_seed3000.trace.json",
+      "html_bytes": 5515366,
+      "html_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/sf_fidi_unregulated_weave_neural_vs_unsignalized_seed3000.html",
+      "primary_delay_s": 109.6996132596685,
+      "primary_nonstop_weave_rate": 0.7334437086092715,
+      "primary_policy": "neural_dbn",
+      "primary_trace_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/traces/sf_fidi_unregulated_weave_neural_dbn_seed3000.trace.json",
+      "scenario_id": "sf_fidi_unregulated_weave",
+      "seed": 3000
+    },
+    {
+      "comparison_delay_s": 102.60694189602447,
+      "comparison_nonstop_weave_rate": 0.7149179901067431,
+      "comparison_policy": "max_pressure_signal",
+      "comparison_trace_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/traces/sf_fidi_mixed_canyon_events_max_pressure_signal_seed3000.trace.json",
+      "html_bytes": 7222791,
+      "html_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/sf_fidi_mixed_canyon_events_neural_vs_maxpressure_seed3000.html",
+      "primary_delay_s": 318.0915290519877,
+      "primary_nonstop_weave_rate": 0.67421875,
+      "primary_policy": "neural_dbn",
+      "primary_trace_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/traces/sf_fidi_mixed_canyon_events_neural_dbn_seed3000.trace.json",
+      "scenario_id": "sf_fidi_mixed_canyon_events",
+      "seed": 3000
+    },
+    {
+      "comparison_delay_s": 83.4251145038168,
+      "comparison_nonstop_weave_rate": 0.8088275115082588,
+      "comparison_policy": "max_pressure_signal",
+      "comparison_trace_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/traces/cambridge_harvard_mixed_rain_max_pressure_signal_seed3000.trace.json",
+      "html_bytes": 7284893,
+      "html_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/cambridge_harvard_mixed_rain_neural_vs_maxpressure_seed3000.html",
+      "primary_delay_s": 297.58801526717554,
+      "primary_nonstop_weave_rate": 0.7202970297029703,
+      "primary_policy": "neural_dbn",
+      "primary_trace_path": "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/outputs/replays/traces/cambridge_harvard_mixed_rain_neural_dbn_seed3000.trace.json",
+      "scenario_id": "cambridge_harvard_mixed_rain",
+      "seed": 3000
+    }
+  ]
+}

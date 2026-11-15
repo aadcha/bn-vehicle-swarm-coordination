@@ -1,31 +1,72 @@
 {
-  "completed_at_utc": "2026-11-14T07:08:26.117766+00:00",
+  "best_predictive_checkpoint": "sota_cloud_xl",
+  "best_predictive_checkpoint_path": "models/sota_cloud_xl_gpu/neural_dbn.pt",
+  "best_predictive_checkpoint_sha256": "8bb50766a0b59a4c41ef159a4024c40fbf287188d354c82ef6c6e60c6d219336",
+  "completed_at_utc": "2026-11-15T15:37:16.359953+00:00",
   "cuda_version": "13.0",
-  "git_sha": "873c9edd12206d247d51f591fdcd1ecd30caf5ed",
-  "gpu_name": "NVIDIA A100-SXM4-40GB",
-  "rollout_archive_sha256": "36b8f745ce27918dec32513b1e8581a83ad33cd130309c93722a4c0542a24e3e",
-  "rollout_source": "/content/colab_rollouts.tar.gz",
+  "git_sha": "swarm_repo_v03_sha256:c4f6b983a7abfce0a6fc6b186ab97e266a820acb01b8dabbc47c9fd94ad99eb3",
+  "gpu_name": "NVIDIA L4 (sota_local) + NVIDIA A100-SXM4-80GB (sota_cloud_xl)",
+  "precision": "bf16",
+  "promoted_runtime_checkpoint": "sota_local",
+  "promoted_runtime_checkpoint_path": "models/neural_dbn.pt",
+  "promoted_runtime_checkpoint_sha256": "54f653270e7a8260a6bbe91964962da46ca23d452d84537979350c8781742d8d",
+  "recommended_primary_preset": "sota_local",
+  "repo_archive_sha256": "c4f6b983a7abfce0a6fc6b186ab97e266a820acb01b8dabbc47c9fd94ad99eb3",
+  "rollout_archive_sha256": "6c22e2cf21c593304ae2ad30e7f6fd88207c9b0f46a807c9c4867ab061a18401",
+  "rollout_source": "/content/colab_rollouts_v03.tar.gz",
+  "schema_version": 3,
   "sota_cloud_xl": {
-    "best_epoch": 13,
-    "best_val_loss": 0.45739755034446716,
-    "checkpoint_sha256": "25235ea3d54784896928a9dc7592cca31a535f9d9c8b5f68ab290d6b77c1afb8",
+    "aggregate_heldout": {
+      "mean_brier_post": 0.05224180276074158,
+      "mean_ece_post": 0.03834365902208646,
+      "mean_nll_post": 0.17353666893537556,
+      "mean_roc_auc": 0.9713657734827064
+    },
+    "best_epoch": 10,
+    "best_val_loss": 0.8188357353210449,
+    "checkpoint_sha256": "8bb50766a0b59a4c41ef159a4024c40fbf287188d354c82ef6c6e60c6d219336",
+    "completed_at_utc": "2026-11-15T15:37:16.359953+00:00",
+    "epochs_completed": 18,
+    "gpu_compute_capability": "8.0",
+    "gpu_name": "NVIDIA A100-SXM4-80GB",
+    "gpu_vram_gib": 79.25,
+    "parameter_count": 26507624,
+    "precision": "bf16",
     "temperatures": {
       "calibrated": true,
-      "t_delay": 1.04435235490362,
-      "t_edge": 0.4321560638313335,
-      "t_link": 1.373297801295477
-    }
+      "t_clearance": 1.3006595005768908,
+      "t_delay": 1.2578988529343929,
+      "t_edge": 0.526762304920602,
+      "t_link": 1.1568726651440238
+    },
+    "trained_archive_sha256": "38a0f204786509592040bf5d373b5ca6ff6cc07b52961be7b24b315b07822d76",
+    "wall_time_s": 2367.35
   },
   "sota_local": {
-    "best_epoch": 9,
-    "best_val_loss": 0.49239325523376465,
-    "checkpoint_sha256": "6a41cfe8225432919922a209eef48bd0abafaf22330d94f2c04a98836ea8c8e5",
+    "aggregate_heldout": {
+      "mean_brier_post": 0.05349628632583884,
+      "mean_ece_post": 0.04212146219327882,
+      "mean_nll_post": 0.19366565060818305,
+      "mean_roc_auc": 0.9697492638352844
+    },
+    "best_epoch": 11,
+    "best_val_loss": 0.8566038608551025,
+    "checkpoint_sha256": "54f653270e7a8260a6bbe91964962da46ca23d452d84537979350c8781742d8d",
+    "completed_at_utc": "2026-11-15T13:30:17.881827+00:00",
+    "gpu_compute_capability": "8.9",
+    "gpu_name": "NVIDIA L4",
+    "gpu_vram_gib": 22.03,
+    "parameter_count": 3604712,
+    "precision": "bf16",
     "temperatures": {
       "calibrated": true,
-      "t_delay": 1.0058742520034019,
-      "t_edge": 0.4413643838181689,
-      "t_link": 1.1560272591092375
-    }
+      "t_clearance": 1.3489441037458187,
+      "t_delay": 1.2374294565043982,
+      "t_edge": 0.4486949549605748,
+      "t_link": 1.2397989757651158
+    },
+    "trained_archive_sha256": "80cd76ddd83e6b4da240527d92a61862b627121ca3ceb3870b85420491035128",
+    "wall_time_s": 1098.9
   },
   "torch_version": "2.14.1+cu130"
 }

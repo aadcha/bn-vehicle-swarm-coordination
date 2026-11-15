@@ -10,10 +10,19 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import time
 from typing import Any
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+import torch
+
+torch.set_num_threads(1)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -134,7 +143,12 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--resolution-y", type=int, default=1080)
     p.add_argument("--samples", type=int, default=40, help="Cycles samples per video frame.")
     p.add_argument("--still-samples", type=int, default=96, help="Cycles samples per high-res PNG still.")
-    p.add_argument("--weather", choices=("dry", "wet"), default="dry", help="Asphalt surface condition.")
+    p.add_argument(
+        "--weather",
+        choices=("dry", "wet"),
+        default=None,
+        help="Asphalt surface condition (defaults to scenario weather condition).",
+    )
     p.add_argument(
         "--also-render-wet-still",
         action="store_true",
@@ -147,6 +161,12 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument("--show-dbn-arcs", action="store_true", help="Render 3D Bezier DBN causal arcs.")
     p.add_argument("--stills-only", action="store_true", help="Render high-res PNG stills only (skip MP4).")
+    p.add_argument(
+        "--video-output-path",
+        type=Path,
+        default=None,
+        help="Optional explicit destination path to copy the rendered primary 60 fps MP4 to.",
+    )
     p.add_argument(
         "--output-dir",
         type=Path,
@@ -170,8 +190,20 @@ def main() -> int:
     else:
         scenario = _build_default_unregulated_palo_alto_scenario(
             step_length_s=args.step_length_s,
-            weather_mode=args.weather,
+            weather_mode=args.weather or "dry",
         )
+
+    scen_cond = str(scenario.weather.condition).lower()
+    resolved_weather = (
+        args.weather
+        if args.weather is not None
+        else ("wet" if ("wet" in scen_cond or "rain" in scen_cond) else "dry")
+    )
+    resolved_grip_mu = (
+        float(scenario.weather.grip_mu)
+        if args.weather is None
+        else (0.58 if resolved_weather == "wet" else 0.85)
+    )
 
     net_xml = REPO_ROOT / scenario.net_xml_path
     poly_xml = (REPO_ROOT / scenario.poly_xml_path) if scenario.poly_xml_path else None
@@ -215,7 +247,7 @@ def main() -> int:
         clip_duration_s=float(args.clip_duration_s),
         include_dbn_arcs=True,
         force_unregulated=(scenario.junction_control_mode == "unregulated"),
-        grip_mu=0.58 if args.weather == "wet" else 0.85,
+        grip_mu=resolved_grip_mu,
     )
     pkg = export_blender_package(
         trace_source,
@@ -224,6 +256,32 @@ def main() -> int:
         config=export_cfg,
         output_json_path=pkg_path,
     )
+    if not pkg.get("is_signal_free", True):
+        norm_signals: list[dict[str, Any]] = []
+        for sig in pkg["scene"].get("signals") or ():
+            if "stop_xy" in sig:
+                norm_signals.append(dict(sig))
+            else:
+                tls_id = str(sig.get("tls_id", ""))
+                links_by_edge = {
+                    str(lk.get("edge_id", "")): int(lk.get("link_index", 0))
+                    for lk in (sig.get("links") or ())
+                }
+                for pole in sig.get("poles") or ():
+                    bxy = pole.get("base_xy")
+                    if bxy and len(bxy) >= 2 and not str(pole.get("edge_id", "")).startswith(":"):
+                        norm_signals.append(
+                            {
+                                "stop_xy": [float(bxy[0]), float(bxy[1])],
+                                "tls_id": tls_id,
+                                "link_index": links_by_edge.get(str(pole.get("edge_id", "")), 0),
+                            }
+                        )
+        pkg["scene"]["signals"] = norm_signals
+        for sb in pkg["scene"].get("stop_bars") or ():
+            if "shape" not in sb and "p0" in sb and "p1" in sb:
+                sb["shape"] = [sb["p0"], sb["p1"]]
+        pkg_path.write_text(json.dumps(pkg, separators=(",", ":")), encoding="utf-8")
     print(
         f"      Exported {pkg['frame_count']} frames @ {pkg['fps']} fps | "
         f"window=[{pkg['t_start_s']:.2f}s, {pkg['t_end_s']:.2f}s] | "
@@ -242,11 +300,18 @@ def main() -> int:
         still_samples=args.still_samples,
         render_video=not bool(args.stills_only),
         render_stills=True,
-        weather_override=args.weather,  # type: ignore[arg-type]
+        weather_override=resolved_weather,  # type: ignore[arg-type]
         time_of_day=args.time_of_day,  # type: ignore[arg-type]
         show_dbn_arcs=bool(args.show_dbn_arcs),
     )
     primary_manifest = render_blender_scene(pkg_path, out_dir, config=primary_cfg)
+    if args.video_output_path is not None and primary_manifest.get("video_path"):
+        src_vid = Path(str(primary_manifest["video_path"]))
+        dst_vid = args.video_output_path.expanduser().resolve()
+        dst_vid.parent.mkdir(parents=True, exist_ok=True)
+        if src_vid.resolve() != dst_vid:
+            shutil.copy2(src_vid, dst_vid)
+            primary_manifest["canonical_video_path"] = str(dst_vid)
     manifests: dict[str, Any] = {args.camera: primary_manifest}
 
     # 3b. Render crisp multi-angle showcase stills from the exact peak multi-vehicle weaving frame!
@@ -272,7 +337,7 @@ def main() -> int:
             render_video=False,
             render_stills=True,
             still_frames=(peak_frame_1b,),
-            weather_override=args.weather,  # type: ignore[arg-type]
+            weather_override=resolved_weather,  # type: ignore[arg-type]
             time_of_day=args.time_of_day,  # type: ignore[arg-type]
             show_dbn_arcs=bool(args.show_dbn_arcs),
         )
