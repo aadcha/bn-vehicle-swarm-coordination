@@ -1,4 +1,4 @@
-"""CLI script to deterministically build SUMO city grid & OSM Palo Alto networks and scenario JSONs."""
+"""CLI script to deterministically build multi-city OSM & procedural SUMO networks and scenario JSONs."""
 
 from __future__ import annotations
 
@@ -19,7 +19,11 @@ from swarm.logging_utils import configure_logging, fail_loud_entrypoint, get_log
 @fail_loud_entrypoint(REPO_ROOT)
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build SUMO procedural grids, Downtown Palo Alto OSM network, and scenario JSONs."
+        description=(
+            "Build SUMO procedural grids, 4 real-world OpenStreetMap cities "
+            "(Palo Alto, SF FiDi, Cambridge Harvard Sq, Manhattan Greenwich Village) "
+            "in both regulated and 100% signal-free unregulated topologies, and scenario JSONs."
+        )
     )
     parser.add_argument(
         "--repo-root",
@@ -52,15 +56,20 @@ def main(argv: list[str] | None = None) -> int:
             scen = load_scenario_config(path, must_exist_network_files=True, repo_root=args.repo_root)
             topo = load_or_build_topology(scen, repo_root=args.repo_root)
             tls_count = sum(1 for j in topo.junctions.values() if j.tls_id is not None)
+            cell_count = sum(len(j.conflict_cells) for j in topo.junctions.values())
             log.info(
-                "Validated %s -> corridors=%d, junctions=%d, tls=%d",
+                "Validated %-36s -> mode=%-11s regime=%-20s corrs=%d juncs=%d tls=%d cells=%d xwalks=%d",
                 scen.scenario_id,
+                scen.junction_control_mode,
+                scen.traffic_regime,
                 len(topo.corridors),
                 len(topo.junctions),
                 tls_count,
+                cell_count,
+                len(topo.crosswalks),
             )
         else:
-            log.info("Built asset %s -> %s (%.1f KB)", key, path, path.stat().st_size / 1024.0)
+            log.info("Built asset %-30s -> %s (%.1f KB)", key, path, path.stat().st_size / 1024.0)
     return 0
 
 

@@ -1,8 +1,8 @@
-"""City-scale 2D Joseph-form Kalman belief filter, OOSM lag inflation, and Cat(K_e) turn belief.
+"""City-scale 2D Joseph-form Kalman belief filter, crosswalk/jaywalk belief, and Cat(K_e) turn belief.
 
-Firewall guarantees (enforced by static AST inspection in ``tests/test_train_eval.py``):
+Firewall guarantees (Boundary Lock C — enforced by static AST inspection):
 - Zero imports of ``libsumo``, ``traci``, ``sumolib``, ``VehicleRawTelemetry``,
-  ``GroundTruthStepRecord``, or ``EpisodeMetrics``.
+  ``PedestrianRawTelemetry``, ``GroundTruthStepRecord``, or ``EpisodeMetrics``.
 - Track ``entered_at`` strictly records observable road-entry clock ``sim_time``; passing a
   timestamp mismatching ``obs_batch.sim_time`` raises :class:`~swarm.logging_utils.CausalityFirewallError`.
 - Prediction strictly consumes ``post_safety_accels`` (``#13`` §3) with stopped-queue deadzone
@@ -21,6 +21,8 @@ from ..config import ObservationConfig
 from ..contracts import (
     CorridorBeliefStats,
     CorridorSpec,
+    CrosswalkBelief,
+    JunctionControlMode,
     ObservationBatch,
     RoadTopology,
     SwarmBeliefState,
@@ -123,6 +125,29 @@ class _MutableVehicleTrack:
     noisy_leader_gap_m: float | None
     noisy_leader_speed_mps: float | None
     last_v2x_poll_time: float
+    vtype_id: str
+    wheelbase_m: float
+    is_v2x_av: bool
+    is_emergency: bool
+    max_accel_mps2: float
+    comfort_decel_mps2: float
+    max_decel_mps2: float
+    max_lat_accel_mps2: float
+    max_jerk_mps3: float
+
+
+@dataclass
+class _MutableCrosswalkTrack:
+    crosswalk_id: str
+    junction_id: str
+    edge_id: str
+    corridor_pos_m: float | None
+    expected_ped_count: float
+    occupancy_prob: float
+    jaywalk_prob: float
+    estimated_clear_eta_s: float
+    obs_age_s: float
+    is_dynamic_midblock: bool = False
 
 
 def _uniform_turn_prior(k_turns: int) -> np.ndarray:
@@ -131,8 +156,17 @@ def _uniform_turn_prior(k_turns: int) -> np.ndarray:
     return np.full((k_turns,), 1.0 / float(k_turns), dtype=np.float64)
 
 
+def _bayes_binary_update(prior: float, likelihood_true: float) -> float:
+    p = float(np.clip(prior, 1e-3, 1.0 - 1e-3))
+    l1 = float(np.clip(likelihood_true, 1e-3, 1.0 - 1e-3))
+    l0 = 1.0 - l1
+    num = p * l1
+    den = num + (1.0 - p) * l0
+    return float(np.clip(num / max(den, 1e-9), 0.0, 1.0))
+
+
 class CityBeliefTracker:
-    """Multi-corridor 2D Joseph-form Kalman + OOSM lag-inflated + Cat(K_e) turn belief tracker."""
+    """Multi-corridor 2D Joseph-form Kalman + OOSM lag-inflated + crosswalk + Cat(K_e) tracker."""
 
     def __init__(
         self,
@@ -156,15 +190,34 @@ class CityBeliefTracker:
             )
         self._prediction_horizon_s = float(prediction_horizon_s)
         self._tracks: dict[str, _MutableVehicleTrack] = {}
+        self._crosswalk_tracks: dict[str, _MutableCrosswalkTrack] = {}
         self._last_sim_time: float = 0.0
+        self._init_static_crosswalk_tracks()
 
     @property
     def topology(self) -> RoadTopology:
         return self._topology
 
+    def _init_static_crosswalk_tracks(self) -> None:
+        self._crosswalk_tracks.clear()
+        for cw_id, cw_spec in sorted(self._topology.crosswalks.items()):
+            self._crosswalk_tracks[cw_id] = _MutableCrosswalkTrack(
+                crosswalk_id=cw_id,
+                junction_id=cw_spec.junction_id,
+                edge_id=cw_spec.edge_id,
+                corridor_pos_m=None,
+                expected_ped_count=0.0,
+                occupancy_prob=0.0,
+                jaywalk_prob=0.0,
+                estimated_clear_eta_s=0.0,
+                obs_age_s=0.0,
+                is_dynamic_midblock=False,
+            )
+
     def reset(self) -> None:
-        """Clear all tracked vehicles at episode boundary."""
+        """Clear all tracked vehicles and reset crosswalk filters at episode boundary."""
         self._tracks.clear()
+        self._init_static_crosswalk_tracks()
         self._last_sim_time = 0.0
 
     def _register_track(
@@ -179,6 +232,15 @@ class CityBeliefTracker:
         length_m: float = 4.6,
         width_m: float = 1.85,
         init_pos_m: float | None = None,
+        vtype_id: str = "passenger_urban",
+        wheelbase_m: float = 2.70,
+        is_v2x_av: bool = True,
+        is_emergency: bool = False,
+        max_accel_mps2: float = 2.20,
+        comfort_decel_mps2: float = 2.40,
+        max_decel_mps2: float = 8.00,
+        max_lat_accel_mps2: float = 2.40,
+        max_jerk_mps3: float = 1.80,
     ) -> _MutableVehicleTrack:
         spec = self._topology.corridors.get(corridor_id)
         if spec is None:
@@ -186,13 +248,26 @@ class CityBeliefTracker:
                 f"Unknown corridor_id {corridor_id!r} during track registration for {veh_id!r}.",
                 context={"veh_id": veh_id, "corridor_id": corridor_id},
             )
-        s0 = float(init_pos_m) if init_pos_m is not None else float(
-            self._topology.edge_offset_in_corridor.get(edge_id, 0.0)
+        s0 = (
+            float(init_pos_m)
+            if init_pos_m is not None
+            else float(self._topology.edge_offset_in_corridor.get(edge_id, 0.0))
         )
         s0 = float(np.clip(s0, 0.0, spec.length_m))
         v0 = 0.85 * spec.speed_limit_mps
         cov0 = np.array([[4.0, 0.0], [0.0, 4.0]], dtype=np.float64)
         k_turns = len(spec.turn_options)
+        is_av_flag = bool(is_v2x_av)
+        if not is_av_flag:
+            # Defense-in-depth POMDP firewall: mask private human aggressiveness labels & psychological parameters
+            vtype_id = "human_passenger"
+            wheelbase_m = 2.75
+            max_accel_mps2 = 1.90
+            comfort_decel_mps2 = 2.80
+            max_decel_mps2 = 7.50
+            max_lat_accel_mps2 = 2.60
+            max_jerk_mps3 = 2.40
+
         track = _MutableVehicleTrack(
             veh_id=veh_id,
             entered_at=float(sim_time),
@@ -214,6 +289,15 @@ class CityBeliefTracker:
             noisy_leader_gap_m=None,
             noisy_leader_speed_mps=None,
             last_v2x_poll_time=-1e9,
+            vtype_id=str(vtype_id),
+            wheelbase_m=float(wheelbase_m),
+            is_v2x_av=is_av_flag,
+            is_emergency=bool(is_emergency),
+            max_accel_mps2=float(max_accel_mps2),
+            comfort_decel_mps2=float(comfort_decel_mps2),
+            max_decel_mps2=float(max_decel_mps2),
+            max_lat_accel_mps2=float(max_lat_accel_mps2),
+            max_jerk_mps3=float(max_jerk_mps3),
         )
         self._tracks[veh_id] = track
         return track
@@ -264,6 +348,8 @@ class CityBeliefTracker:
         speed_std: float,
         turn_likelihood: tuple[float, ...],
         is_radar: bool,
+        is_v2x_av: bool | None = None,
+        is_emergency: bool | None = None,
         leader_id: str | None = None,
         noisy_leader_gap_m: float | None = None,
         noisy_leader_speed_mps: float | None = None,
@@ -274,14 +360,25 @@ class CityBeliefTracker:
         require_finite(pos_std, "measurement.pos_std")
         require_finite(speed_std, "measurement.speed_std")
 
-        # Out-of-sequence packet older than most recently fused measurement is discarded cleanly
         if meas_time < track.last_meas_time - 1e-9:
             return
+
+        if is_v2x_av is not None:
+            track.is_v2x_av = bool(is_v2x_av)
+            if not track.is_v2x_av:
+                track.vtype_id = "human_passenger"
+                track.wheelbase_m = 2.75
+                track.max_accel_mps2 = 1.90
+                track.comfort_decel_mps2 = 2.80
+                track.max_decel_mps2 = 7.50
+                track.max_lat_accel_mps2 = 2.60
+                track.max_jerk_mps3 = 2.40
+        if is_emergency is not None and is_emergency:
+            track.is_emergency = True
 
         lag = max(0.0, float(now_time - meas_time))
 
         if corridor_id != track.corridor_id:
-            # Only transition corridor if measurement is at least as recent as current track state
             spec = self._transition_track_corridor(
                 track, corridor_id, edge_id, in_junction_id, lane_index, obs_pos_m
             )
@@ -297,14 +394,12 @@ class CityBeliefTracker:
                 track.in_junction_id = in_junction_id
             track.lane_index = int(lane_index)
 
-        # Extrapolate OOSM observation forward by lag to current filter clock now_time
         z_pos = float(np.clip(obs_pos_m + max(0.0, obs_speed_mps) * lag, 0.0, spec.length_m))
         z_vel = max(0.0, float(obs_speed_mps))
         z = np.array([z_pos, z_vel], dtype=np.float64)
 
         f_lag = np.array([[1.0, lag], [0.0, 1.0]], dtype=np.float64)
         r_base = np.array([[pos_std * pos_std, 0.0], [0.0, speed_std * speed_std]], dtype=np.float64)
-        # OOSM lag process-noise inflation ensures strictly larger R_eff for delayed packets (lag > 0)
         q_pos = self._config.kalman_process_pos_var
         q_vel = self._config.kalman_process_vel_var
         accel_var = q_vel
@@ -323,18 +418,16 @@ class CityBeliefTracker:
         prev_t = track.last_meas_time
 
         s_innov = prior_cov + r_eff
-        # Solve S^T K^T = Sigma^T for K = Sigma S^{-1}
         kalman_gain = np.linalg.solve(s_innov.T, prior_cov.T).T
         updated_mean = prior_mean + kalman_gain @ (z - prior_mean)
 
         eye2 = np.eye(2, dtype=np.float64)
         imk = eye2 - kalman_gain
-        # Exact Joseph-form covariance update guarantees symmetry & positive semi-definiteness
         updated_cov = imk @ prior_cov @ imk.T + kalman_gain @ r_eff @ kalman_gain.T
         updated_cov = 0.5 * (updated_cov + updated_cov.T)
         require_psd_covariance(updated_cov, f"VehicleBelief[{track.veh_id}].cov_2x2")
 
-        vmax_cap = 1.5 * spec.speed_limit_mps
+        vmax_cap = 1.6 * spec.speed_limit_mps
         new_s = float(np.clip(updated_mean[0], 0.0, spec.length_m))
         new_v = float(np.clip(updated_mean[1], 0.0, vmax_cap))
         if z_vel <= 0.05 and new_v < 0.12:
@@ -351,7 +444,6 @@ class CityBeliefTracker:
         track.last_meas_time = float(meas_time)
         track.obs_age_s = float(lag)
 
-        # Degree-agnostic Cat(K_e) Bayesian turn update
         k_turns = len(spec.turn_options)
         if k_turns == 0:
             track.turn_probs = np.zeros((0,), dtype=np.float64)
@@ -382,10 +474,11 @@ class CityBeliefTracker:
             track.noisy_leader_speed_mps = noisy_leader_speed_mps
 
     def observe(self, obs_batch: ObservationBatch) -> SwarmBeliefState:
-        """Fuse entry/exit detectors, roadside radar, and delayed V2X packets into ``SwarmBeliefState``."""
+        """Fuse entry/exit detectors, radar, crosswalk sensors, and V2X packets into ``SwarmBeliefState``."""
         now = float(obs_batch.sim_time)
         require_finite(now, "obs_batch.sim_time")
         require_finite(obs_batch.dt, "obs_batch.dt")
+        require_finite(obs_batch.grip_mu, "obs_batch.grip_mu")
         self._last_sim_time = now
 
         # 1. Remove arrived / departed-from-network vehicles
@@ -424,9 +517,18 @@ class CityBeliefTracker:
                     lane_index=dep.entry_lane_index,
                     length_m=dep.length_m,
                     width_m=dep.width_m,
+                    vtype_id=dep.vtype_id,
+                    wheelbase_m=dep.wheelbase_m,
+                    is_v2x_av=dep.is_v2x_av,
+                    is_emergency=dep.is_emergency,
+                    max_accel_mps2=dep.max_accel_mps2,
+                    comfort_decel_mps2=dep.comfort_decel_mps2,
+                    max_decel_mps2=dep.max_decel_mps2,
+                    max_lat_accel_mps2=dep.max_lat_accel_mps2,
+                    max_jerk_mps3=dep.max_jerk_mps3,
                 )
 
-        # Ensure any synthetic test vehicle in radar_obs/v2x_packets without prior departure is registered
+        # Ensure synthetic unit-test vehicles in radar_obs/v2x_packets without prior departure are registered
         for robs in obs_batch.radar_obs:
             if robs.veh_id in active_set and robs.veh_id not in self._tracks:
                 self._register_track(
@@ -437,6 +539,8 @@ class CityBeliefTracker:
                     in_junction_id=robs.in_junction_id,
                     lane_index=robs.lane_index,
                     init_pos_m=robs.noisy_corridor_pos_m,
+                    is_v2x_av=robs.is_v2x_av,
+                    is_emergency=robs.is_emergency,
                 )
         for vpkt in obs_batch.v2x_packets:
             if vpkt.veh_id in active_set and vpkt.veh_id not in self._tracks:
@@ -448,9 +552,10 @@ class CityBeliefTracker:
                     in_junction_id=None,
                     lane_index=vpkt.lane_index,
                     init_pos_m=vpkt.noisy_corridor_pos_m,
+                    is_v2x_av=True,
+                    is_emergency=vpkt.is_emergency,
                 )
 
-        # Clear stale single-step radar leader observations for vehicles not seen by radar this step
         radar_seen_ids = {r.veh_id for r in obs_batch.radar_obs}
         for vid, trk in self._tracks.items():
             if vid not in radar_seen_ids:
@@ -458,7 +563,7 @@ class CityBeliefTracker:
                 trk.noisy_leader_gap_m = None
                 trk.noisy_leader_speed_mps = None
 
-        # 3. Sort all measurements chronologically by measurement timestamp (sent_time / obs_time)
+        # 3. Sort all vehicle measurements chronologically by measurement timestamp
         combined_events: list[tuple[float, int, object]] = []
         for idx, pkt in enumerate(obs_batch.v2x_packets):
             combined_events.append((float(pkt.sent_time), idx, pkt))
@@ -469,7 +574,6 @@ class CityBeliefTracker:
 
         for _, _, ev in combined_events:
             if hasattr(ev, "in_junction_id"):
-                # NoisyVehicleObservation
                 robs = ev  # type: ignore[assignment]
                 trk = self._tracks.get(robs.veh_id)
                 if trk is None:
@@ -488,12 +592,13 @@ class CityBeliefTracker:
                     speed_std=robs.speed_noise_std,
                     turn_likelihood=robs.turn_likelihood,
                     is_radar=True,
+                    is_v2x_av=robs.is_v2x_av,
+                    is_emergency=robs.is_emergency,
                     leader_id=robs.leader_id,
                     noisy_leader_gap_m=robs.noisy_leader_gap_m,
                     noisy_leader_speed_mps=robs.noisy_leader_speed_mps,
                 )
             else:
-                # V2XPacket
                 vpkt = ev  # type: ignore[assignment]
                 trk = self._tracks.get(vpkt.veh_id)
                 if trk is None:
@@ -512,9 +617,81 @@ class CityBeliefTracker:
                     speed_std=vpkt.speed_noise_std,
                     turn_likelihood=vpkt.turn_likelihood,
                     is_radar=False,
+                    is_v2x_av=True,
+                    is_emergency=vpkt.is_emergency,
                 )
 
-        # 4. Build immutable VehicleBelief snapshot
+        # 4. Fuse roadside crosswalk & mid-block jaywalk sensor observations
+        for cobs in obs_batch.crosswalk_obs:
+            ctrk = self._crosswalk_tracks.get(cobs.crosswalk_id)
+            if ctrk is None:
+                ctrk = _MutableCrosswalkTrack(
+                    crosswalk_id=cobs.crosswalk_id,
+                    junction_id=cobs.junction_id,
+                    edge_id=cobs.edge_id,
+                    corridor_pos_m=cobs.corridor_pos_m,
+                    expected_ped_count=0.0,
+                    occupancy_prob=0.05,
+                    jaywalk_prob=0.0,
+                    estimated_clear_eta_s=0.0,
+                    obs_age_s=0.0,
+                    is_dynamic_midblock=cobs.crosswalk_id not in self._topology.crosswalks,
+                )
+                self._crosswalk_tracks[cobs.crosswalk_id] = ctrk
+
+            conf = float(np.clip(cobs.detection_confidence, 0.51, 0.995))
+            occ_like = conf if cobs.occupied else (1.0 - conf)
+            prior_occ = float(np.clip(0.88 * ctrk.occupancy_prob + 0.04, 0.01, 0.99))
+            ctrk.occupancy_prob = _bayes_binary_update(prior_occ, occ_like)
+
+            meas_cnt = max(0.0, float(cobs.noisy_ped_count)) + 0.25 * max(0.0, float(cobs.approaching_count))
+            ctrk.expected_ped_count = float(0.30 * ctrk.expected_ped_count + 0.70 * meas_cnt)
+            if not cobs.occupied and cobs.approaching_count <= 0.05 and ctrk.occupancy_prob < 0.20:
+                ctrk.expected_ped_count *= 0.50
+
+            jw_like = conf if cobs.jaywalk_detected else (1.0 - conf)
+            prior_jw = float(np.clip(0.85 * ctrk.jaywalk_prob + 0.02, 0.005, 0.99))
+            ctrk.jaywalk_prob = _bayes_binary_update(prior_jw, jw_like) if cobs.occupied or cobs.jaywalk_detected else float(0.4 * ctrk.jaywalk_prob)
+
+            ctrk.estimated_clear_eta_s = (
+                max(0.0, float(cobs.estimated_clear_eta_s)) if cobs.occupied else 0.0
+            )
+            ctrk.edge_id = cobs.edge_id or ctrk.edge_id
+            ctrk.corridor_pos_m = cobs.corridor_pos_m if cobs.corridor_pos_m is not None else ctrk.corridor_pos_m
+            ctrk.obs_age_s = max(0.0, float(now - cobs.obs_time))
+
+        # Prune expired dynamic mid-block jaywalk zones with negligible belief
+        for cw_id in [
+            k
+            for k, v in self._crosswalk_tracks.items()
+            if v.is_dynamic_midblock and v.obs_age_s > 4.0 and v.occupancy_prob < 0.05
+        ]:
+            del self._crosswalk_tracks[cw_id]
+
+        crosswalks_out: dict[str, CrosswalkBelief] = {}
+        midblock_ped_prob_by_cid: dict[str, float] = {}
+        for cw_id in sorted(self._crosswalk_tracks):
+            ctrk = self._crosswalk_tracks[cw_id]
+            cbel = CrosswalkBelief(
+                crosswalk_id=ctrk.crosswalk_id,
+                junction_id=ctrk.junction_id,
+                expected_ped_count=float(ctrk.expected_ped_count),
+                occupancy_prob=float(np.clip(ctrk.occupancy_prob, 0.0, 1.0)),
+                jaywalk_prob=float(np.clip(ctrk.jaywalk_prob, 0.0, 1.0)),
+                estimated_clear_eta_s=float(max(0.0, ctrk.estimated_clear_eta_s)),
+                obs_age_s=float(max(0.0, ctrk.obs_age_s)),
+                edge_id=ctrk.edge_id,
+                corridor_pos_m=ctrk.corridor_pos_m,
+            )
+            crosswalks_out[cw_id] = cbel
+            if ctrk.is_dynamic_midblock and ctrk.edge_id in self._topology.edge_to_corridor:
+                m_cid = self._topology.edge_to_corridor[ctrk.edge_id]
+                midblock_ped_prob_by_cid[m_cid] = max(
+                    midblock_ped_prob_by_cid.get(m_cid, 0.0),
+                    max(cbel.occupancy_prob, cbel.jaywalk_prob),
+                )
+
+        # 5. Build immutable VehicleBelief snapshot
         vehicles_out: dict[str, VehicleBelief] = {}
         vehs_by_corridor: dict[str, list[VehicleBelief]] = {cid: [] for cid in self._topology.corridors}
 
@@ -522,7 +699,13 @@ class CityBeliefTracker:
             trk = self._tracks[vid]
             spec = self._topology.corridors[trk.corridor_id]
             free_eta, eta_std = _compute_free_eta_and_std(
-                spec, trk.in_junction_id, trk.mean_s_m, trk.mean_v_mps, trk.cov_2x2, trk.obs_age_s
+                spec,
+                trk.in_junction_id,
+                trk.mean_s_m,
+                trk.mean_v_mps,
+                trk.cov_2x2,
+                trk.obs_age_s,
+                comfort_accel_mps2=trk.max_accel_mps2,
             )
             b_tail = _compute_tail_blockage_score(
                 spec, trk.in_junction_id, trk.mean_s_m, trk.mean_v_mps, trk.cov_2x2
@@ -554,11 +737,20 @@ class CityBeliefTracker:
                 noisy_leader_gap_m=trk.noisy_leader_gap_m,
                 noisy_leader_speed_mps=trk.noisy_leader_speed_mps,
                 last_v2x_poll_time=trk.last_v2x_poll_time,
+                vtype_id=trk.vtype_id,
+                wheelbase_m=trk.wheelbase_m,
+                is_v2x_av=trk.is_v2x_av,
+                is_emergency=trk.is_emergency,
+                max_accel_mps2=trk.max_accel_mps2,
+                comfort_decel_mps2=trk.comfort_decel_mps2,
+                max_decel_mps2=trk.max_decel_mps2,
+                max_lat_accel_mps2=trk.max_lat_accel_mps2,
+                max_jerk_mps3=trk.max_jerk_mps3,
             )
             vehicles_out[vid] = vb
             vehs_by_corridor[trk.corridor_id].append(vb)
 
-        # 5. Aggregate observable CorridorBeliefStats (expected_inflow strictly from upstream belief ETAs)
+        # 6. Aggregate observable CorridorBeliefStats
         inflow_accum: dict[str, float] = {cid: 0.0 for cid in self._topology.corridors}
         for cid, spec in self._topology.corridors.items():
             if not spec.turn_options:
@@ -592,6 +784,20 @@ class CityBeliefTracker:
             )
             require_finite(mean_spd, f"CorridorBeliefStats[{cid}].mean_speed_mps")
 
+            av_frac = (
+                float(sum(1 for vb in c_vehs if vb.is_v2x_av) / count)
+                if count > 0
+                else 1.0
+            )
+
+            ped_prob = midblock_ped_prob_by_cid.get(cid, 0.0)
+            for opt in spec.turn_options:
+                for cw_spec in self._topology.conflicting_crosswalks(spec.to_junction, (cid, opt.turn_idx)):
+                    cbel_match = crosswalks_out.get(cw_spec.crosswalk_id)
+                    if cbel_match is not None:
+                        ped_prob = max(ped_prob, cbel_match.occupancy_prob, cbel_match.jaywalk_prob)
+            ped_prob = float(np.clip(ped_prob, 0.0, 1.0))
+
             corridors_out[cid] = CorridorBeliefStats(
                 corridor_id=cid,
                 active_count=count,
@@ -601,7 +807,15 @@ class CityBeliefTracker:
                 tail_blockage_prob=tail_prob,
                 expected_inflow=float(inflow_accum[cid]),
                 mean_speed_mps=mean_spd,
+                av_fraction=av_frac,
+                ped_conflict_prob=ped_prob,
             )
+
+        resolved_modes: dict[str, JunctionControlMode] = (
+            dict(obs_batch.junction_control_modes)
+            if obs_batch.junction_control_modes
+            else {jid: jspec.control_mode for jid, jspec in self._topology.junctions.items()}
+        )
 
         return SwarmBeliefState(
             sim_time=now,
@@ -610,6 +824,10 @@ class CityBeliefTracker:
             corridors=corridors_out,
             open_lanes_by_edge=dict(obs_batch.open_lanes_by_edge),
             tls_states=dict(obs_batch.tls_states),
+            crosswalks=crosswalks_out,
+            grip_mu=float(obs_batch.grip_mu),
+            junction_control_modes=resolved_modes,
+            curb_blockages_by_edge=dict(obs_batch.curb_blockages_by_edge),
         )
 
     def predict(
@@ -619,7 +837,7 @@ class CityBeliefTracker:
         v2x_polled_ids: tuple[str, ...] = (),
         sim_time: float | None = None,
     ) -> None:
-        """Propagate 2D kinematic state & covariance forward using post-safety accelerations."""
+        """Propagate 2D vehicle kinematics & crosswalk occupancy decay forward by ``dt``."""
         require_finite(dt, "CityBeliefTracker.predict.dt")
         if dt <= 0.0:
             raise NumericalInvariantError(
@@ -639,15 +857,15 @@ class CityBeliefTracker:
         )
 
         for vid, trk in self._tracks.items():
-            if vid in polled_set:
+            if vid in polled_set and trk.is_v2x_av:
                 trk.last_v2x_poll_time = poll_time
 
-            a_cmd = float(post_safety_accels.get(vid, 0.0))
+            has_cmd = trk.is_v2x_av and (vid in post_safety_accels)
+            a_cmd = float(post_safety_accels[vid]) if has_cmd else (0.5 * trk.accel_est_mps2)
             require_finite(a_cmd, f"post_safety_accels[{vid}]")
             spec = self._topology.corridors[trk.corridor_id]
-            vmax_cap = 1.5 * spec.speed_limit_mps
+            vmax_cap = 1.6 * spec.speed_limit_mps
 
-            # Stopped-queue deadzone (#8 §3.3a / D6): prevent clipped-Kalman forward position creep
             if trk.mean_v_mps < 0.15 and a_cmd <= 0.0:
                 new_v = 0.0
                 new_s = trk.mean_s_m
@@ -658,9 +876,13 @@ class CityBeliefTracker:
                     new_v = 0.0
                 avg_v = 0.5 * (trk.mean_v_mps + new_v)
                 new_s = float(np.clip(trk.mean_s_m + avg_v * dt, 0.0, spec.length_m))
-                trk.accel_est_mps2 = float(np.clip(0.6 * trk.accel_est_mps2 + 0.4 * a_cmd, -8.5, 5.0))
+                trk.accel_est_mps2 = float(
+                    np.clip(0.6 * trk.accel_est_mps2 + 0.4 * a_cmd, -8.5, 5.0)
+                )
 
-            pred_cov = f_mat @ trk.cov_2x2 @ f_mat.T + q_mat
+            # Inflate process noise slightly for uncommanded human vehicles due to Krauss dawdling
+            q_veh = q_mat * (1.0 if trk.is_v2x_av else 1.35)
+            pred_cov = f_mat @ trk.cov_2x2 @ f_mat.T + q_veh
             pred_cov = 0.5 * (pred_cov + pred_cov.T)
             require_psd_covariance(pred_cov, f"VehicleBelief[{vid}].pred_cov_2x2")
 
@@ -670,6 +892,15 @@ class CityBeliefTracker:
             trk.obs_age_s += dt
             if new_v < 1.0:
                 trk.wait_time_s += dt
+
+        # Propagate crosswalk clearance ETAs and relax stale sensor tracks smoothly
+        decay = math.exp(-dt / 6.0)
+        for ctrk in self._crosswalk_tracks.values():
+            ctrk.obs_age_s += dt
+            ctrk.estimated_clear_eta_s = max(0.0, ctrk.estimated_clear_eta_s - dt)
+            ctrk.expected_ped_count *= decay
+            ctrk.occupancy_prob = float(np.clip(ctrk.occupancy_prob * decay, 0.0, 1.0))
+            ctrk.jaywalk_prob = float(np.clip(ctrk.jaywalk_prob * decay, 0.0, 1.0))
 
 
 __all__ = [

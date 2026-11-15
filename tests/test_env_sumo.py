@@ -12,15 +12,20 @@ import numpy as np
 import pytest
 
 from swarm.config import (
+    CurbDeliverySpec,
+    EmergencyVehicleSpec,
     IncidentSpec,
     ObservationConfig,
     ScenarioConfig,
+    WeatherSpec,
+    WirelessDropoutBurstSpec,
     load_scenario_config,
 )
 from swarm.contracts import (
     BeliefTrackerProtocol,
     CorridorSpec,
     DepartedVehicleEvent,
+    LiveGodModeAdapterProtocol,
     NoisyVehicleObservation,
     ObservationBatch,
     SimulationAdapterProtocol,
@@ -29,10 +34,12 @@ from swarm.contracts import (
 )
 from swarm.env import (
     CityBeliefTracker,
+    OSM_CITY_SPECS,
     SumoSimulationAdapter,
     generate_episode_routes,
     load_or_build_topology,
 )
+from swarm.env.sumo_adapter import _obb_overlap_2d
 from swarm.logging_utils import (
     CausalityFirewallError,
     ConfigValidationError,
@@ -70,7 +77,7 @@ def test_all_five_scenario_jsons_and_topologies() -> None:
         "grid3x3_rush_asymmetric": ("grid3x3", 48, 9, False),
         "grid3x3_noisy_dropout": ("grid3x3", 48, 9, False),
         "grid4x4_incident": ("grid4x4", 80, 16, True),
-        "osm_palo_alto_rush": ("palo_alto_clean", 275, 26, True),
+        "osm_palo_alto_rush": ("palo_alto_clean", 355, 26, True),
     }
 
     for scen_name, (net_id, exp_corrs, exp_tls, exp_ood) in expected.items():
@@ -586,8 +593,10 @@ def test_grid4x4_incident_onset_active_window_and_clearance_regression(tmp_path:
 
     with SumoSimulationAdapter(inc_cfg, seed=3000, work_dir=tmp_path / "inc_full", repo_root=REPO_ROOT) as adapter:
         obs, gt = adapter.reset(seed=3000)
-        base_b1c1_spd = adapter._base_lane_max_speed["B1C1_0"]
-        base_b2c2_spd = adapter._base_lane_max_speed["B2C2_0"]
+        curb_b1c1 = f"B1C1_{adapter._resolve_passenger_lane_index('B1C1', 0)}"
+        curb_b2c2 = f"B2C2_{adapter._resolve_passenger_lane_index('B2C2', 0)}"
+        base_b1c1_spd = adapter._base_lane_max_speed[curb_b1c1]
+        base_b2c2_spd = adapter._base_lane_max_speed[curb_b2c2]
         assert base_b1c1_spd > 13.0
 
         saw_pre_incident = False
@@ -605,7 +614,7 @@ def test_grid4x4_incident_onset_active_window_and_clearance_regression(tmp_path:
             if obs.sim_time < 120.0:
                 assert obs.open_lanes_by_edge["B1C1"] == 2
                 assert obs.open_lanes_by_edge["B2C2"] == 2
-                assert float(adapter._conn.lane.getMaxSpeed("B1C1_0")) == pytest.approx(base_b1c1_spd)
+                assert float(adapter._conn.lane.getMaxSpeed(curb_b1c1)) == pytest.approx(base_b1c1_spd)
                 saw_pre_incident = True
             elif 120.0 <= obs.sim_time < 260.0:
                 if math.isclose(obs.sim_time, 120.0, abs_tol=1e-6):
@@ -614,16 +623,17 @@ def test_grid4x4_incident_onset_active_window_and_clearance_regression(tmp_path:
                     saw_active_mid = True
                 assert obs.open_lanes_by_edge["B1C1"] == 1
                 assert obs.open_lanes_by_edge["B2C2"] == 1
-                # Exclusive right-turn pockets (B0B1.105.00 -> B1C1_0, B1B2.105.00 -> B2C2_0) stay connected
-                assert "passenger" not in adapter._conn.lane.getDisallowed("B1C1_0")
-                assert "passenger" not in adapter._conn.lane.getDisallowed("B2C2_0")
-                assert float(adapter._conn.lane.getMaxSpeed("B1C1_0")) == pytest.approx(4.5)
-                assert float(adapter._conn.lane.getMaxSpeed("B2C2_0")) == pytest.approx(4.5)
+                # Sidewalk stays pedestrian-only; exclusive right-turn pockets (B0B1.105.00 -> curb_b1c1) stay connected
+                assert "passenger" in adapter._conn.lane.getDisallowed("B1C1_0")
+                assert "passenger" not in adapter._conn.lane.getDisallowed(curb_b1c1)
+                assert "passenger" not in adapter._conn.lane.getDisallowed(curb_b2c2)
+                assert float(adapter._conn.lane.getMaxSpeed(curb_b1c1)) == pytest.approx(4.5)
+                assert float(adapter._conn.lane.getMaxSpeed(curb_b2c2)) == pytest.approx(4.5)
             else:
                 assert obs.open_lanes_by_edge["B1C1"] == 2
                 assert obs.open_lanes_by_edge["B2C2"] == 2
-                assert float(adapter._conn.lane.getMaxSpeed("B1C1_0")) == pytest.approx(base_b1c1_spd)
-                assert float(adapter._conn.lane.getMaxSpeed("B2C2_0")) == pytest.approx(base_b2c2_spd)
+                assert float(adapter._conn.lane.getMaxSpeed(curb_b1c1)) == pytest.approx(base_b1c1_spd)
+                assert float(adapter._conn.lane.getMaxSpeed(curb_b2c2)) == pytest.approx(base_b2c2_spd)
                 saw_cleared = True
 
         assert saw_pre_incident and saw_incident_onset and saw_active_mid and saw_cleared
@@ -665,9 +675,11 @@ def test_fail_loud_lifecycle_backend_and_ast_firewall(tmp_path: Path) -> None:
         "libsumo",
         "traci",
         "VehicleRawTelemetry",
+        "PedestrianRawTelemetry",
         "GroundTruthStepRecord",
         "EpisodeMetrics",
     }
+    strict_belief_obs_files = {"observations.py", "belief.py"}
 
     for py_file in sorted(env_dir.glob("*.py")):
         source = py_file.read_text(encoding="utf-8")
@@ -693,20 +705,22 @@ def test_fail_loud_lifecycle_backend_and_ast_firewall(tmp_path: Path) -> None:
 
             # Firewall check on non-adapter modules
             if py_file.name != "sumo_adapter.py":
+                extra_forbidden = {"sumolib"} if py_file.name in strict_belief_obs_files else set()
+                disallowed_set = forbidden_outside_adapter | extra_forbidden
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         root_mod = alias.name.split(".")[0]
-                        assert root_mod not in forbidden_outside_adapter, (
+                        assert root_mod not in disallowed_set, (
                             f"Forbidden import {alias.name!r} in {py_file}"
                         )
                 elif isinstance(node, ast.ImportFrom):
                     if node.module:
                         root_mod = node.module.split(".")[0]
-                        assert root_mod not in ("libsumo", "traci"), (
+                        assert root_mod not in ({"libsumo", "traci"} | extra_forbidden), (
                             f"Forbidden from-import {node.module!r} in {py_file}"
                         )
                     for alias in node.names:
-                        assert alias.name not in forbidden_outside_adapter, (
+                        assert alias.name not in disallowed_set, (
                             f"Forbidden symbol {alias.name!r} imported in {py_file}"
                         )
 
@@ -727,7 +741,7 @@ def test_palo_alto_osm_rollout_and_fixed_vs_actuated_tls(tmp_path: Path) -> None
             assert gt.collisions == 0
             assert gt.teleports == 0
         assert len(belief.vehicles) == len(obs.active_veh_ids)
-        assert len(belief.corridors) == 275
+        assert len(belief.corridors) == 355
         pa_metrics = adapter.compute_episode_metrics()
         assert pa_metrics.cohort_size > 0
         assert math.isfinite(pa_metrics.cohort_mean_total_delay_s)
@@ -758,3 +772,551 @@ def test_palo_alto_osm_rollout_and_fixed_vs_actuated_tls(tmp_path: Path) -> None
 
     assert tls_trace_fixed != tls_trace_actuated
 
+
+
+def _all_conflict_cells(topo: object) -> list[object]:
+    return [cell for j in topo.junctions.values() for cell in j.conflict_cells]  # type: ignore[attr-defined]
+
+
+def test_multi_city_osm_and_unregulated_topologies_and_scenario_suite() -> None:
+    """Verify all 15 scenario JSONs, 4 real OSM cities with 3D buildings, and 6 signal-free unregulated topologies."""
+    scen_files = sorted((REPO_ROOT / "configs" / "scenarios").glob("*.json"))
+    assert len(scen_files) >= 15
+
+    seen_regimes: set[str] = set()
+    seen_cities: set[str] = set()
+    for scen_path in scen_files:
+        cfg = load_scenario_config(scen_path, repo_root=REPO_ROOT)
+        seen_regimes.add(cfg.traffic_regime)
+        seen_cities.add(cfg.network_id)
+        topo = load_or_build_topology(cfg, repo_root=REPO_ROOT)
+        assert len(topo.corridors) >= 40
+        assert len(_all_conflict_cells(topo)) >= 100
+
+    assert seen_regimes == {"pure_av_no_peds", "pure_av_with_peds", "mixed_human_av_peds"}
+
+    # Verify all 4 real OpenStreetMap cities have 3D building footprints, sidewalks, and crosswalks
+    assert set(OSM_CITY_SPECS) >= {"palo_alto", "sf_fidi", "cambridge_harvard", "manhattan_village"}
+    for city_spec in OSM_CITY_SPECS.values():
+        reg_path = REPO_ROOT / "configs" / "networks" / f"{city_spec.net_stem}.net.xml"
+        unreg_path = REPO_ROOT / "configs" / "networks" / f"{city_spec.unregulated_net_stem}.net.xml"
+        poly_path = REPO_ROOT / "configs" / "networks" / f"{city_spec.poly_stem}.poly.xml"
+        assert reg_path.is_file()
+        assert unreg_path.is_file()
+        assert poly_path.is_file()
+
+        poly_root = ET.parse(poly_path).getroot()
+        assert len(poly_root.findall("poly")) >= 50
+
+        topo_reg = load_or_build_topology(reg_path, network_id=city_spec.net_stem, poly_xml_path=poly_path)
+        assert any(c.has_sidewalk for c in topo_reg.corridors.values())
+        assert len(topo_reg.crosswalks) >= 100
+        assert len([j for j in topo_reg.junctions.values() if j.tls_id is not None]) >= 10
+
+    # Acute diagonal / irregular crossing geometry on SF Market St and Cambridge Harvard Sq
+    for skewed_net_id, skewed_file in (
+        ("sf_fidi_unregulated", "sf_fidi_unregulated.net.xml"),
+        ("cambridge_harvard_unregulated", "cambridge_harvard_unregulated.net.xml"),
+    ):
+        topo_skew = load_or_build_topology(
+            REPO_ROOT / "configs" / "networks" / skewed_file,
+            network_id=skewed_net_id,
+        )
+        non_ortho = [
+            cell
+            for j in topo_skew.junctions.values()
+            for cell in j.conflict_cells
+            if not cell.is_merge and 0.25 < abs(cell.crossing_angle_rad) < 1.30
+        ]
+        assert len(non_ortho) >= 5, f"Expected acute diagonal crossing cells in {skewed_net_id}"
+
+    # Verify all 6 unregulated .net.xml variants contain ZERO traffic lights and ZERO stop signs
+    unreg_nets = (
+        ("grid3x3_unregulated", "grid3x3_unregulated.net.xml"),
+        ("grid4x4_unregulated", "grid4x4_unregulated.net.xml"),
+        ("palo_alto_unregulated", "palo_alto_unregulated.net.xml"),
+        ("sf_fidi_unregulated", "sf_fidi_unregulated.net.xml"),
+        ("cambridge_harvard_unregulated", "cambridge_harvard_unregulated.net.xml"),
+        ("manhattan_village_unregulated", "manhattan_village_unregulated.net.xml"),
+    )
+    forbidden_junc_types = {"traffic_light", "traffic_light_unregulated", "traffic_light_right_on_red", "allway_stop", "priority_stop"}
+    for net_id, fname in unreg_nets:
+        net_path = REPO_ROOT / "configs" / "networks" / fname
+        root = ET.parse(net_path).getroot()
+        assert len(root.findall("tlLogic")) == 0, f"Found tlLogic in {fname}"
+        for j_el in root.findall("junction"):
+            jtype = j_el.attrib.get("type", "")
+            assert jtype not in forbidden_junc_types, f"Forbidden regulated junction type {jtype!r} in {fname}"
+
+        topo_u = load_or_build_topology(net_path, network_id=net_id)
+        assert all(j.tls_id is None for j in topo_u.junctions.values())
+        assert all(j.control_mode == "unregulated" for j in topo_u.junctions.values())
+        assert len(_all_conflict_cells(topo_u)) >= 150
+        assert len(topo_u.crosswalks) >= 30
+
+
+def test_exact_2d_conflict_cells_and_crosswalk_geometry() -> None:
+    """Verify sub-meter 2D swept-polygon ConflictCellSpec symmetry and CrosswalkSpec arc-length windows."""
+    for net_id, fname in (
+        ("grid3x3_unregulated", "grid3x3_unregulated.net.xml"),
+        ("sf_fidi_unregulated", "sf_fidi_unregulated.net.xml"),
+    ):
+        topo = load_or_build_topology(REPO_ROOT / "configs" / "networks" / fname, network_id=net_id)
+        total_cells = 0
+
+        for jid, junc in topo.junctions.items():
+            for cell in junc.conflict_cells:
+                total_cells += 1
+                assert 0.0 <= cell.s_a_in_m <= cell.s_a_out_m <= cell.via_a_length_m + 1e-6
+                assert 0.0 <= cell.s_b_in_m <= cell.s_b_out_m <= cell.via_b_length_m + 1e-6
+                assert math.isfinite(cell.conflict_xy[0]) and math.isfinite(cell.conflict_xy[1])
+
+                # Lookup reciprocity & self-exclusion
+                ab = topo.find_conflict_cell(jid, cell.turn_a, cell.turn_b)
+                ba = topo.find_conflict_cell(jid, cell.turn_b, cell.turn_a)
+                assert ab is not None and ba is not None
+                assert ab.s_a_in_m == pytest.approx(ba.s_b_in_m)
+                assert ab.s_a_out_m == pytest.approx(ba.s_b_out_m)
+                assert ab.flipped().turn_a == ba.turn_a
+                assert topo.find_conflict_cell(jid, cell.turn_a, cell.turn_a) is None
+
+        assert total_cells > 0
+
+        saw_turn_xwalk_conflict = False
+        for cw in topo.crosswalks.values():
+            assert cw.length_m > 0.0 and cw.width_m > 0.0
+            assert len(cw.shape_xy) >= 2
+            assert len(cw.conflicting_turns) == len(cw.s_conflict_in_m) == len(cw.s_conflict_out_m)
+            for turn_pair, s_in, s_out in zip(
+                cw.conflicting_turns, cw.s_conflict_in_m, cw.s_conflict_out_m, strict=True
+            ):
+                assert 0.0 <= s_in <= s_out
+                matches = topo.conflicting_crosswalks(cw.junction_id, turn_pair)
+                assert any(m_cw.crosswalk_id == cw.crosswalk_id for m_cw in matches)
+                saw_turn_xwalk_conflict = True
+        assert saw_turn_xwalk_conflict
+
+
+def test_three_regimes_pedestrians_and_crosswalk_belief_filtering(tmp_path: Path) -> None:
+    """Verify pure_av_no_peds, pure_av_with_peds, and mixed_human_av_peds in live libsumo + belief filtering."""
+    # 1. pure_av_no_peds on unregulated grid3x3
+    c1 = load_scenario_config(
+        REPO_ROOT / "configs" / "scenarios" / "grid3x3_unregulated_weave.json", repo_root=REPO_ROOT
+    )
+    with SumoSimulationAdapter(c1, seed=2101, work_dir=tmp_path / "r1", repo_root=REPO_ROOT) as ad1:
+        tr1 = CityBeliefTracker(ad1.topology, c1.observation)
+        obs1, gt1 = ad1.reset(seed=2101)
+        b1 = tr1.observe(obs1)
+        for _ in range(25):
+            tr1.predict(obs1.dt, {}, sim_time=obs1.sim_time)
+            obs1, gt1 = ad1.step(_passive_action(obs1.sim_time))
+            b1 = tr1.observe(obs1)
+            assert len(gt1.raw_pedestrians) == 0
+            assert all(rv.is_autonomous for rv in gt1.raw_vehicles)
+        assert len(gt1.raw_vehicles) > 0
+        assert all(cs.av_fraction == pytest.approx(1.0) for cs in b1.corridors.values())
+
+    # 2. pure_av_with_peds on Cambridge Harvard Square unregulated
+    c2 = load_scenario_config(
+        REPO_ROOT / "configs" / "scenarios" / "cambridge_harvard_unregulated_peds.json", repo_root=REPO_ROOT
+    )
+    with SumoSimulationAdapter(c2, seed=2102, work_dir=tmp_path / "r2", repo_root=REPO_ROOT) as ad2:
+        tr2 = CityBeliefTracker(ad2.topology, c2.observation)
+        obs2, gt2 = ad2.reset(seed=2102)
+        b2 = tr2.observe(obs2)
+        ped_speeds: list[float] = []
+        max_cw_occ = 0.0
+        max_ped_conf = 0.0
+        for _ in range(55):
+            tr2.predict(obs2.dt, {}, sim_time=obs2.sim_time)
+            obs2, gt2 = ad2.step(_passive_action(obs2.sim_time))
+            b2 = tr2.observe(obs2)
+            assert all(rv.is_autonomous for rv in gt2.raw_vehicles)
+            for p in gt2.raw_pedestrians:
+                if p.speed_mps > 0.05:
+                    ped_speeds.append(p.speed_mps)
+            for cwb in b2.crosswalks.values():
+                max_cw_occ = max(max_cw_occ, cwb.occupancy_prob)
+            for cs in b2.corridors.values():
+                max_ped_conf = max(max_ped_conf, cs.ped_conflict_prob)
+        assert len(ped_speeds) >= 10
+        # Grounded walking speeds (~0.7 - 2.6 m/s; never ungrounded 8-10 m/s teleportation!)
+        assert max(ped_speeds) <= 3.0
+        assert 0.8 <= float(np.mean(ped_speeds)) <= 2.2
+        assert max_cw_occ > 0.25
+        assert max_ped_conf > 0.10
+
+    # 3. mixed_human_av_peds on Cambridge Harvard Square
+    c3 = load_scenario_config(
+        REPO_ROOT / "configs" / "scenarios" / "cambridge_harvard_mixed_rain.json", repo_root=REPO_ROOT
+    )
+    with SumoSimulationAdapter(c3, seed=2103, work_dir=tmp_path / "r3", repo_root=REPO_ROOT) as ad3:
+        tr3 = CityBeliefTracker(ad3.topology, c3.observation)
+        obs3, gt3 = ad3.reset(seed=2103)
+        b3 = tr3.observe(obs3)
+        saw_human = False
+        saw_av = False
+        saw_ped = False
+        saw_fractional_av_corridor = False
+        for _ in range(55):
+            tr3.predict(obs3.dt, {}, sim_time=obs3.sim_time)
+            obs3, gt3 = ad3.step(_passive_action(obs3.sim_time))
+            b3 = tr3.observe(obs3)
+            for rv in gt3.raw_vehicles:
+                if rv.is_autonomous:
+                    saw_av = True
+                else:
+                    saw_human = True
+            if gt3.raw_pedestrians:
+                saw_ped = True
+            for cs in b3.corridors.values():
+                if cs.active_count >= 2 and 0.0 < cs.av_fraction < 1.0:
+                    saw_fractional_av_corridor = True
+        assert saw_human and saw_av and saw_ped
+        assert saw_fractional_av_corridor or any(not vb.is_v2x_av for vb in b3.vehicles.values())
+
+
+def test_hard_human_driver_honesty_guard_no_setspeed_no_v2x_no_reroute(tmp_path: Path) -> None:
+    """Verify human drivers NEVER obey setSpeed/reroute/V2X AND never leak aggressiveness or hidden routes."""
+    base_cfg = load_scenario_config(
+        REPO_ROOT / "configs" / "scenarios" / "grid3x3_nominal.json", repo_root=REPO_ROOT
+    )
+    mixed_cfg = replace(
+        base_cfg,
+        traffic_regime="mixed_human_av_peds",
+        av_share=0.50,
+        demand_rate_veh_per_s=1.8,
+        pedestrian_rate_per_min=30.0,
+    )
+
+    with SumoSimulationAdapter(mixed_cfg, seed=2200, work_dir=tmp_path / "hguard", repo_root=REPO_ROOT) as adapter:
+        tracker = CityBeliefTracker(adapter.topology, mixed_cfg.observation)
+        obs, gt = adapter.reset(seed=2200)
+        belief = tracker.observe(obs)
+
+        human_ids_seen: set[str] = set()
+        raw_human_vtypes: set[str] = set()
+        av_ids_seen: set[str] = set()
+        v2x_received_from: set[str] = set()
+        human_speeds_while_commanded_zero: list[float] = []
+        av_speeds_while_commanded_zero: list[float] = []
+        upstream_unsignaled_human_likes: list[tuple[float, ...]] = []
+        upstream_unsignaled_human_max_post: list[float] = []
+        checked_direct_human_reroute_firewall = False
+
+        for _ in range(40):
+            raw_by_id = {rv.veh_id: rv for rv in gt.raw_vehicles}
+            for rv in gt.raw_vehicles:
+                if rv.is_autonomous:
+                    av_ids_seen.add(rv.veh_id)
+                else:
+                    human_ids_seen.add(rv.veh_id)
+                    raw_human_vtypes.add(rv.vtype.split("@")[0])
+
+            # Check DepartedVehicleEvent POMDP firewall: zero human aggressiveness or private decel/accel leak
+            for dep in obs.departed:
+                if not dep.is_v2x_av:
+                    assert dep.vtype_id == "human_passenger"
+                    assert dep.wheelbase_m == pytest.approx(2.75)
+                    assert dep.max_accel_mps2 == pytest.approx(1.90)
+                    assert dep.comfort_decel_mps2 == pytest.approx(2.80)
+                    assert dep.max_decel_mps2 == pytest.approx(7.50)
+                    assert dep.max_lat_accel_mps2 == pytest.approx(2.60)
+                    assert dep.max_jerk_mps3 == pytest.approx(2.40)
+
+            # Check upstream unsignaled human radar observations carry strictly uniform turn_likelihood
+            for robs in obs.radar_obs:
+                rv_match = raw_by_id.get(robs.veh_id)
+                if rv_match is None or rv_match.is_autonomous:
+                    continue
+                c_spec = adapter.topology.corridors[robs.corridor_id]
+                k_t = len(c_spec.turn_options)
+                true_c_pos = adapter._last_source_by_id[robs.veh_id].corridor_pos_m
+                if (
+                    k_t >= 2
+                    and rv_match.turn_signal == 0
+                    and robs.in_junction_id is None
+                    and (c_spec.length_m - true_c_pos > 35.0)
+                ):
+                    exp_u = tuple(1.0 / float(k_t) for _ in range(k_t))
+                    assert robs.turn_likelihood == pytest.approx(exp_u)
+                    upstream_unsignaled_human_likes.append(robs.turn_likelihood)
+                    if robs.veh_id in belief.vehicles:
+                        vb_h = belief.vehicles[robs.veh_id]
+                        upstream_unsignaled_human_max_post.append(float(max(vb_h.turn_probs)))
+
+            # Direct validate_and_apply_route guard on human vehicle must raise CausalityFirewallError
+            if not checked_direct_human_reroute_firewall:
+                cand_h = next(
+                    (
+                        rv
+                        for rv in gt.raw_vehicles
+                        if not rv.is_autonomous
+                        and not rv.road_id.startswith(":")
+                        and rv.route_index < len(rv.route_edges) - 1
+                        and rv.route_edges[rv.route_index] == rv.road_id
+                    ),
+                    None,
+                )
+                if cand_h is not None:
+                    with pytest.raises(CausalityFirewallError):
+                        adapter.validate_and_apply_route(
+                            cand_h.veh_id,
+                            list(cand_h.route_edges[cand_h.route_index :]),
+                        )
+                    checked_direct_human_reroute_firewall = True
+
+            # Adversarially command 0.0 m/s and poll V2X on EVERY active vehicle (both human and AV!)
+            cmd_speeds = {vid: 0.0 for vid in obs.active_veh_ids}
+            all_polls = tuple(obs.active_veh_ids)
+            edge_costs = {"B0B1": 900.0, "A1B1": 900.0, "B1B2": 900.0}
+
+            tracker.predict(obs.dt, {}, v2x_polled_ids=all_polls, sim_time=obs.sim_time)
+            obs, gt = adapter.step(
+                SwarmControlAction(
+                    sim_time=obs.sim_time,
+                    target_speeds=cmd_speeds,
+                    post_safety_accels={},
+                    modes={},
+                    tls_desired_greens=None,
+                    broadcast_edge_costs=edge_costs,
+                    reroute_hysteresis_s=0.5,
+                    v2x_polls=all_polls,
+                )
+            )
+            belief = tracker.observe(obs)
+
+            for pkt in obs.v2x_packets:
+                v2x_received_from.add(pkt.veh_id)
+            for rv in gt.raw_vehicles:
+                if not rv.is_autonomous and not rv.road_id.startswith(":"):
+                    human_speeds_while_commanded_zero.append(rv.speed)
+                elif rv.is_autonomous and obs.sim_time >= 4.0:
+                    av_speeds_while_commanded_zero.append(rv.speed)
+
+        assert len(human_ids_seen) >= 4
+        assert len(av_ids_seen) >= 4
+        # Ground-truth has multiple hidden human psychological types while observations/belief mask them all!
+        assert len(raw_human_vtypes) >= 2
+        assert adapter._blocked_human_speed_cmds >= 10
+        assert max(human_speeds_while_commanded_zero) > 7.5
+        assert min(av_speeds_while_commanded_zero) == pytest.approx(0.0, abs=0.25)
+        assert v2x_received_from.isdisjoint(human_ids_seen)
+        assert len(v2x_received_from & av_ids_seen) >= 1
+        assert len(upstream_unsignaled_human_likes) >= 5
+        # Unsignaled upstream human turn_probs never spike to hidden ground-truth route certainty (>0.99)
+        assert max(upstream_unsignaled_human_max_post) < 0.90
+        assert checked_direct_human_reroute_firewall
+
+        for hid in human_ids_seen:
+            if hid in belief.vehicles:
+                vb = belief.vehicles[hid]
+                assert vb.is_v2x_av is False
+                assert vb.vtype_id == "human_passenger"
+                assert vb.comfort_decel_mps2 == pytest.approx(2.80)
+                assert vb.max_accel_mps2 == pytest.approx(1.90)
+
+        # Defense-in-depth check directly on CityBeliefTracker against synthetic leaked DepartedVehicleEvent
+        synth_tracker = CityBeliefTracker(adapter.topology, mixed_cfg.observation)
+        entry_edge = adapter.topology.corridors["A0A1"].edges[0]
+        synth_belief = synth_tracker.observe(
+            ObservationBatch(
+                sim_time=50.0,
+                dt=0.5,
+                active_veh_ids=("synth_human",),
+                departed=(
+                    DepartedVehicleEvent(
+                        veh_id="synth_human",
+                        entry_sim_time=50.0,
+                        entry_edge_id=entry_edge,
+                        entry_lane_index=0,
+                        length_m=4.5,
+                        width_m=1.85,
+                        vtype_id="human_aggressive",
+                        wheelbase_m=2.99,
+                        is_v2x_av=False,
+                        is_emergency=False,
+                        max_accel_mps2=2.75,
+                        comfort_decel_mps2=3.60,
+                        max_decel_mps2=8.50,
+                        max_lat_accel_mps2=3.10,
+                        max_jerk_mps3=3.20,
+                    ),
+                ),
+                arrived_veh_ids=(),
+                radar_obs=(),
+                v2x_packets=(),
+                open_lanes_by_edge={"A0A1": 2},
+                tls_states={},
+            )
+        )
+        svb = synth_belief.vehicles["synth_human"]
+        assert svb.vtype_id == "human_passenger"
+        assert svb.comfort_decel_mps2 == pytest.approx(2.80)
+        assert svb.max_accel_mps2 == pytest.approx(1.90)
+
+
+def test_unregulated_exact_2d_obb_collision_honesty_detector(tmp_path: Path) -> None:
+    """Verify exact 2D SAT OBB detector catches junction overlaps in unregulated mode."""
+    # Direct geometric SAT OBB checks (cx1, cy1, yaw1, hl1, hw1, cx2, cy2, yaw2, hl2, hw2)
+    assert _obb_overlap_2d(100.0, 100.0, 0.0, 2.25, 0.925, 100.5, 100.2, 1.57, 2.25, 0.925) is True
+    assert _obb_overlap_2d(100.0, 100.0, 0.0, 2.25, 0.925, 106.0, 100.0, 0.0, 2.25, 0.925) is False
+    assert _obb_overlap_2d(100.0, 100.0, 0.78, 2.25, 0.925, 100.0, 104.0, 0.78, 2.25, 0.925) is False
+
+    # Verify adapter's exact OBB detector increments collision counters on overlapping junction poses
+    cfg = load_scenario_config(
+        REPO_ROOT / "configs" / "scenarios" / "grid3x3_unregulated_weave.json", repo_root=REPO_ROOT
+    )
+    with SumoSimulationAdapter(cfg, seed=2300, work_dir=tmp_path / "obb", repo_root=REPO_ROOT) as adapter:
+        obs, gt = adapter.reset(seed=2300)
+        for _ in range(15):
+            obs, gt = adapter.step(_passive_action(obs.sim_time))
+        assert len(gt.raw_vehicles) >= 2
+        v0, v1 = gt.raw_vehicles[0], gt.raw_vehicles[1]
+        synthetic_overlap = [
+            replace(v0, road_id=":B1_0", center_xy=(150.0, 150.0), yaw_ccw_rad=0.0),
+            replace(v1, road_id=":B1_4", center_xy=(150.3, 150.1), yaw_ccw_rad=1.57),
+        ]
+        synth_coords = {
+            v0.veh_id: ("B0B1", "B0B1", 118.0, "B1"),
+            v1.veh_id: ("A1B1", "A1B1", 118.0, "B1"),
+        }
+        obb_cols, ped_cols, _ = adapter._detect_exact_obb_collisions_and_ped_hazards(
+            synthetic_overlap, synth_coords, []
+        )
+        assert obb_cols == 1
+        assert ped_cols == 0
+
+
+def test_diverse_road_events_weather_curb_emergency_and_wireless_burst(tmp_path: Path) -> None:
+    """Verify WeatherSpec grip_mu physics, CurbDeliverySpec, EmergencyVehicleSpec, and WirelessDropoutBurstSpec."""
+    base_cfg = load_scenario_config(
+        REPO_ROOT / "configs" / "scenarios" / "grid3x3_nominal.json", repo_root=REPO_ROOT
+    )
+    evt_cfg = replace(
+        base_cfg,
+        demand_rate_veh_per_s=1.8,
+        weather=WeatherSpec(condition="snow_slush", grip_mu=0.38, start_time_s=0.0, sensor_range_scale=0.80),
+        curb_deliveries=(
+            CurbDeliverySpec(
+                edge_id="A1B1",
+                start_time_s=2.0,
+                duration_s=12.0,
+                lane_index=0,
+                stop_pos_fraction=0.55,
+                passable_speed_mps=4.0,
+            ),
+        ),
+        emergency_vehicles=(
+            EmergencyVehicleSpec(
+                depart_time_s=1.0,
+                from_edge_id="bottom1B0",
+                to_edge_id="B2top1",
+            ),
+        ),
+        wireless_bursts=(
+            WirelessDropoutBurstSpec(
+                start_time_s=3.0,
+                end_time_s=9.0,
+                v2x_dropout_prob=0.92,
+                sensor_dropout_prob=0.45,
+            ),
+        ),
+    )
+
+    with SumoSimulationAdapter(evt_cfg, seed=2400, work_dir=tmp_path / "evts", repo_root=REPO_ROOT) as adapter:
+        tracker = CityBeliefTracker(adapter.topology, evt_cfg.observation)
+        obs, gt = adapter.reset(seed=2400)
+        belief = tracker.observe(obs)
+
+        # Weather grip_mu physically reduces SUMO vehicleType decel below dry 2.5 m/s^2 baseline
+        assert obs.grip_mu == pytest.approx(0.38)
+        assert belief.grip_mu == pytest.approx(0.38)
+        scaled_decel = float(adapter._conn.vehicletype.getDecel("av_sedan"))
+        assert scaled_decel < 1.50
+
+        saw_curb = False
+        saw_emerg = False
+        for _ in range(24):
+            tracker.predict(obs.dt, {}, v2x_polled_ids=obs.active_veh_ids[:3], sim_time=obs.sim_time)
+            obs, gt = adapter.step(_passive_action(obs.sim_time, v2x_polls=obs.active_veh_ids[:3]))
+            belief = tracker.observe(obs)
+            if "A1B1" in obs.curb_blockages_by_edge:
+                assert obs.open_lanes_by_edge["A1B1"] == 1
+                assert "A1B1" in belief.curb_blockages_by_edge
+                saw_curb = True
+            for rv in gt.raw_vehicles:
+                if rv.is_emergency:
+                    saw_emerg = True
+                    assert belief.vehicles[rv.veh_id].is_emergency is True
+
+        assert saw_curb
+        assert saw_emerg
+
+
+def test_live_god_mode_adapter_protocol_all_eight_mutations(tmp_path: Path) -> None:
+    """Exercise all 8 LiveGodModeAdapterProtocol runtime mutations honestly in a live libsumo session."""
+    cfg = load_scenario_config(REPO_ROOT / "configs" / "scenarios" / "grid3x3_nominal.json", repo_root=REPO_ROOT)
+
+    with SumoSimulationAdapter(cfg, seed=2500, work_dir=tmp_path / "godmode", repo_root=REPO_ROOT) as adapter:
+        assert isinstance(adapter, LiveGodModeAdapterProtocol)
+        obs, gt = adapter.reset(seed=2500)
+
+        # 1. Toggle regulated -> unregulated -> regulated live
+        adapter.set_junction_control_mode("unregulated")
+        obs, _ = adapter.step(_passive_action(obs.sim_time))
+        assert all(m == "unregulated" for m in obs.junction_control_modes.values())
+        assert all(set(ryg) == {"O"} for ryg in obs.tls_states.values())
+
+        adapter.set_junction_control_mode("regulated")
+        obs, _ = adapter.step(_passive_action(obs.sim_time))
+        assert all(m == "regulated" for m in obs.junction_control_modes.values())
+        assert all("O" not in ryg for ryg in obs.tls_states.values())
+
+        # 2 & 8. Mutate live traffic mix to mixed_human_av_peds + trigger rush wave
+        adapter.set_traffic_mix(
+            regime="mixed_human_av_peds",
+            av_share=0.45,
+            pedestrian_rate_per_min=240.0,
+            jaywalk_prob=0.25,
+        )
+        spawned_rush = adapter.trigger_rush_wave(count=8)
+        assert spawned_rush >= 4
+
+        # 3. Live lane roadblock set & clear
+        assert obs.open_lanes_by_edge["B1C1"] == 2
+        adapter.set_lane_roadblock("B1C1", lane_index=0, blocked=True)
+        obs, _ = adapter.step(_passive_action(obs.sim_time))
+        assert obs.open_lanes_by_edge["B1C1"] == 1
+        adapter.set_lane_roadblock("B1C1", lane_index=0, blocked=False)
+        obs, _ = adapter.step(_passive_action(obs.sim_time))
+        assert obs.open_lanes_by_edge["B1C1"] == 2
+
+        # 4. Live curb delivery
+        deliv_id = adapter.spawn_curb_delivery("A1B1", lane_index=0, duration_s=12.0)
+        assert deliv_id.startswith("live_curb_")
+        obs, _ = adapter.step(_passive_action(obs.sim_time))
+        assert "A1B1" in obs.curb_blockages_by_edge
+
+        # 5. Live emergency vehicle dispatch
+        emerg_id = adapter.dispatch_emergency_vehicle()
+        assert emerg_id.startswith("emerg_live_")
+
+        # 6. Live weather grip mutation
+        adapter.set_weather_grip(0.32)
+        obs, _ = adapter.step(_passive_action(obs.sim_time))
+        assert obs.grip_mu == pytest.approx(0.32)
+
+        # 7. Live wireless dropout mutation
+        adapter.set_wireless_dropout(v2x_dropout_prob=0.85, sensor_dropout_prob=0.35, burst_active=True)
+
+        saw_live_emerg = False
+        saw_live_ped = False
+        for _ in range(18):
+            obs, gt = adapter.step(_passive_action(obs.sim_time))
+            if any(rv.veh_id == emerg_id and rv.is_emergency for rv in gt.raw_vehicles):
+                saw_live_emerg = True
+            if gt.raw_pedestrians:
+                saw_live_ped = True
+        assert saw_live_emerg
+        assert saw_live_ped

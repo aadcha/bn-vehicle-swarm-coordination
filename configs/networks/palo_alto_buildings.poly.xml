@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
-<!-- generated on 2026-11-12T18:21:45.612585-08:00 by Eclipse SUMO polyconvert 1.28.0
+<!-- generated on 2026-11-14T20:37:09.743149-08:00 by Eclipse SUMO polyconvert 1.28.0
 <polyconvertConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/polyconvertConfiguration.xsd">
 
     <input>
         <net-file value="/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/configs/networks/palo_alto_clean.net.xml"/>
-        <osm-files value="/tmp/sumo_scout_probe/osm_palo_alto/palo_alto_downtown.osm.xml"/>
+        <osm-files value="/var/folders/4x/gtrwnl511qvbkvtpksqmvyc80000gn/T/sumo_osm_palo_alto_pyzsl0ky/palo_alto.osm.xml"/>
     </input>
 
     <output>
