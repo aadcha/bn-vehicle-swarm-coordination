@@ -4,15 +4,18 @@ Architecture & Firewall Rules (enforced by static AST checks in ``tests/test_tra
 1. Runtime perception/inference/control modules (``swarm/env/belief.py``, ``swarm/dbn/*``, and
    ``swarm/control/*``) MUST ONLY consume observable/filtered contracts (:class:`ObservationBatch`,
    :class:`SwarmBeliefState`, :class:`DBNStateSnapshot`, :class:`RoadTopology`, :class:`SwarmControlAction`).
+   Observable vehicle beacons (:attr:`VehicleBelief.is_v2x_av`, :attr:`VehicleBelief.is_emergency`)
+   and roadside crosswalk sensors (:class:`CrosswalkObservation`, :class:`CrosswalkBelief`) are
+   permitted; hidden human routes or destinations (``route_edges``, ``route_goal``) are NEVER exposed.
 2. Evaluator and 3D visualizer ground-truth contracts (:class:`VehicleRawTelemetry`,
-   :class:`GroundTruthStepRecord`, :class:`EpisodeMetrics`) are strictly restricted to
-   ``swarm/env/sumo_adapter.py``, ``swarm/pipelines/*``, and ``swarm/viz/*``.
+   :class:`PedestrianRawTelemetry`, :class:`GroundTruthStepRecord`, :class:`EpisodeMetrics`) are
+   strictly restricted to ``swarm/env/sumo_adapter.py``, ``swarm/pipelines/*``, and ``swarm/viz/*``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Set as AbstractSet
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import IntEnum
 import math
 from typing import Any, Final, Literal, Protocol, TypeAlias, runtime_checkable
@@ -25,15 +28,16 @@ from .logging_utils import (
     require_finite,
 )
 
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 3
 
-NODE_FEATURE_DIM: Final[int] = 21
-CORRIDOR_FEATURE_DIM: Final[int] = 12
-EDGE_FEATURE_DIM: Final[int] = 18
-CORRIDOR_EDGE_FEATURE_DIM: Final[int] = 6
+NODE_FEATURE_DIM: Final[int] = 28
+CORRIDOR_FEATURE_DIM: Final[int] = 16
+EDGE_FEATURE_DIM: Final[int] = 24
+CORRIDOR_EDGE_FEATURE_DIM: Final[int] = 8
 
 LEFT_TURN_THRESHOLD_RAD: Final[float] = math.radians(20.0)
 
+# Indices 0..20 match v0.2 exactly; indices 21..27 add v0.3 multi-regime, geometry, & grip context.
 NODE_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "rel_dist_to_stopline",
     "corridor_len_norm",
@@ -56,8 +60,16 @@ NODE_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "lane_norm",
     "exp_down_occ",
     "exp_down_tail_block",
+    "is_v2x_av",
+    "is_emergency",
+    "veh_length_norm",
+    "veh_width_norm",
+    "junc_is_unregulated",
+    "exp_crosswalk_conflict",
+    "stopping_dist_grip_ratio",
 )
 
+# Indices 0..11 match v0.2 exactly; indices 12..15 add v0.3 unregulated, AV-mix, crosswalk, & grip context.
 CORRIDOR_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "length_norm",
     "speed_limit_norm",
@@ -71,8 +83,14 @@ CORRIDOR_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "tls_green_fraction",
     "prev_spillback_prob",
     "is_fringe_indicator",
+    "to_junc_unregulated",
+    "av_fraction_observed",
+    "crosswalk_occ_max",
+    "grip_mu_norm",
 )
 
+# Indices 0..17 match v0.2 exactly (keeping SPATIOTEMP_EDGE_SLICE = slice(4, 8));
+# indices 18..23 add 2D conflict-cell timing/angle & human/AV/emergency interaction features.
 EDGE_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "rel_same_corridor",
     "rel_same_junc_conflict",
@@ -92,8 +110,15 @@ EDGE_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "prev_edge_prob",
     "prior_edge_logit",
     "edge_persisted_flag",
+    "conflict_cell_d_t_in_scaled",
+    "conflict_cell_overlap_prob",
+    "conflict_crossing_sin",
+    "src_is_human",
+    "dst_is_av",
+    "src_is_emergency",
 )
 
+# Indices 0..5 match v0.2 exactly; indices 6..7 add unregulated junction & crosswalk turn hazard.
 CORRIDOR_EDGE_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "turn_sin",
     "turn_cos",
@@ -101,6 +126,8 @@ CORRIDOR_EDGE_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "is_backpressure_reverse",
     "tls_turn_green",
     "cap_ratio",
+    "junc_unregulated_flag",
+    "turn_crosswalk_conflict",
 )
 
 if len(NODE_FEATURE_NAMES) != NODE_FEATURE_DIM:
@@ -117,6 +144,8 @@ if len(CORRIDOR_EDGE_FEATURE_NAMES) != CORRIDOR_EDGE_FEATURE_DIM:
 MAIN_POLICY_NAMES: Final[tuple[str, ...]] = (
     "fixed_signal",
     "actuated_signal",
+    "max_pressure_signal",
+    "unregulated_unsignalized",
     "fcfs_reservation",
     "independent_belief",
     "heuristic_radius_dbn",
@@ -145,6 +174,18 @@ SumoBackend: TypeAlias = Literal["libsumo", "traci"]
 ComputeDevice: TypeAlias = Literal["cpu", "mps", "cuda"]
 PrecisionMode: TypeAlias = Literal["fp32", "bf16"]
 ModelPresetName: TypeAlias = Literal["ci_micro", "sota_local", "sota_cloud_xl"]
+TrafficRegime: TypeAlias = Literal["pure_av_no_peds", "pure_av_with_peds", "mixed_human_av_peds"]
+JunctionControlMode: TypeAlias = Literal["regulated", "unregulated"]
+
+TRAFFIC_REGIMES: Final[tuple[TrafficRegime, ...]] = (
+    "pure_av_no_peds",
+    "pure_av_with_peds",
+    "mixed_human_av_peds",
+)
+JUNCTION_CONTROL_MODES: Final[tuple[JunctionControlMode, ...]] = (
+    "regulated",
+    "unregulated",
+)
 
 
 class RelationType(IntEnum):
@@ -166,7 +207,7 @@ class LongitudinalMode(IntEnum):
 
 
 # =============================================================================
-# 1. Road Network & Corridor Topology Contracts
+# 1. Road Network, 2D Conflict-Cell, Crosswalk, & Corridor Topology Contracts
 # =============================================================================
 
 
@@ -182,13 +223,126 @@ class TurnOption:
     tls_id: str | None
     tls_link_indices: tuple[int, ...]
     junction_req_indices: tuple[int, ...]
+    via_lane_id: str | None = None
+    via_length_m: float = 14.0
+    turn_radius_m: float = 15.0
 
     def __post_init__(self) -> None:
         require_finite(self.angle_rad, f"TurnOption[{self.from_edge}->{self.to_edge}].angle_rad")
+        require_finite(self.via_length_m, f"TurnOption[{self.from_edge}->{self.to_edge}].via_length_m")
+        require_finite(self.turn_radius_m, f"TurnOption[{self.from_edge}->{self.to_edge}].turn_radius_m")
         if self.turn_idx < 0:
             raise TopologyIntegrityError(
                 f"Negative turn_idx={self.turn_idx} on {self.from_edge}->{self.to_edge}.",
                 context={"turn_idx": self.turn_idx, "from_edge": self.from_edge, "to_edge": self.to_edge},
+            )
+        if self.via_length_m <= 0.0 or self.turn_radius_m <= 0.0:
+            raise TopologyIntegrityError(
+                f"TurnOption[{self.from_edge}->{self.to_edge}] requires positive via_length_m and turn_radius_m.",
+                context={"via_length_m": self.via_length_m, "turn_radius_m": self.turn_radius_m},
+            )
+
+
+@dataclass(frozen=True)
+class ConflictCellSpec:
+    """Exact 2D swept-polygon internal connection conflict cell inside a :class:`JunctionSpec`.
+
+    ``turn_a`` and ``turn_b`` are ``(corridor_id, turn_idx)`` pairs indexing into
+    ``topology.corridors[corridor_id].turn_options[turn_idx]``. Arc-length intervals
+    ``[s_a_in_m, s_a_out_m]`` and ``[s_b_in_m, s_b_out_m]`` measure entry/exit along each
+    movement's internal ``:J`` connection spline starting at the corridor stop-line (``s = 0``).
+    """
+
+    turn_a: tuple[str, int]
+    turn_b: tuple[str, int]
+    s_a_in_m: float
+    s_a_out_m: float
+    s_b_in_m: float
+    s_b_out_m: float
+    conflict_xy: tuple[float, float]
+    crossing_angle_rad: float
+    via_a_length_m: float = 14.0
+    via_b_length_m: float = 14.0
+    is_merge: bool = False
+
+    def __post_init__(self) -> None:
+        require_finite(self.s_a_in_m, "ConflictCellSpec.s_a_in_m")
+        require_finite(self.s_a_out_m, "ConflictCellSpec.s_a_out_m")
+        require_finite(self.s_b_in_m, "ConflictCellSpec.s_b_in_m")
+        require_finite(self.s_b_out_m, "ConflictCellSpec.s_b_out_m")
+        require_finite(self.conflict_xy[0], "ConflictCellSpec.conflict_xy[0]")
+        require_finite(self.conflict_xy[1], "ConflictCellSpec.conflict_xy[1]")
+        require_finite(self.crossing_angle_rad, "ConflictCellSpec.crossing_angle_rad")
+        require_finite(self.via_a_length_m, "ConflictCellSpec.via_a_length_m")
+        require_finite(self.via_b_length_m, "ConflictCellSpec.via_b_length_m")
+        if self.turn_a[1] < 0 or self.turn_b[1] < 0:
+            raise TopologyIntegrityError(
+                f"Negative turn_idx in ConflictCellSpec ({self.turn_a} vs {self.turn_b}).",
+                context={"turn_a": self.turn_a, "turn_b": self.turn_b},
+            )
+        if self.s_a_in_m < 0.0 or self.s_a_out_m < self.s_a_in_m:
+            raise TopologyIntegrityError(
+                f"Invalid arc-length interval [s_a_in_m={self.s_a_in_m}, s_a_out_m={self.s_a_out_m}].",
+                context={"turn_a": self.turn_a, "s_a_in_m": self.s_a_in_m, "s_a_out_m": self.s_a_out_m},
+            )
+        if self.s_b_in_m < 0.0 or self.s_b_out_m < self.s_b_in_m:
+            raise TopologyIntegrityError(
+                f"Invalid arc-length interval [s_b_in_m={self.s_b_in_m}, s_b_out_m={self.s_b_out_m}].",
+                context={"turn_b": self.turn_b, "s_b_in_m": self.s_b_in_m, "s_b_out_m": self.s_b_out_m},
+            )
+        if self.via_a_length_m <= 0.0 or self.via_b_length_m <= 0.0:
+            raise TopologyIntegrityError("ConflictCellSpec via_a_length_m and via_b_length_m must be > 0.")
+
+    def flipped(self) -> ConflictCellSpec:
+        """Return an equivalent cell with ``turn_a`` and ``turn_b`` swapped."""
+        return ConflictCellSpec(
+            turn_a=self.turn_b,
+            turn_b=self.turn_a,
+            s_a_in_m=self.s_b_in_m,
+            s_a_out_m=self.s_b_out_m,
+            s_b_in_m=self.s_a_in_m,
+            s_b_out_m=self.s_a_out_m,
+            conflict_xy=self.conflict_xy,
+            crossing_angle_rad=-self.crossing_angle_rad,
+            via_a_length_m=self.via_b_length_m,
+            via_b_length_m=self.via_a_length_m,
+            is_merge=self.is_merge,
+        )
+
+
+@dataclass(frozen=True)
+class CrosswalkSpec:
+    """Static geometry and conflicting vehicle turn links for one pedestrian crossing."""
+
+    crosswalk_id: str
+    junction_id: str
+    edge_id: str
+    length_m: float
+    width_m: float
+    center_xy: tuple[float, float]
+    shape_xy: tuple[tuple[float, float], ...] = ()
+    conflicting_turns: tuple[tuple[str, int], ...] = ()
+    s_conflict_in_m: tuple[float, ...] = ()
+    s_conflict_out_m: tuple[float, ...] = ()
+    tls_link_index: int | None = None
+
+    def __post_init__(self) -> None:
+        require_finite(self.length_m, f"CrosswalkSpec[{self.crosswalk_id}].length_m")
+        require_finite(self.width_m, f"CrosswalkSpec[{self.crosswalk_id}].width_m")
+        require_finite(self.center_xy[0], f"CrosswalkSpec[{self.crosswalk_id}].x")
+        require_finite(self.center_xy[1], f"CrosswalkSpec[{self.crosswalk_id}].y")
+        if self.length_m <= 0.0 or self.width_m <= 0.0:
+            raise TopologyIntegrityError(
+                f"CrosswalkSpec {self.crosswalk_id!r} requires positive length_m and width_m.",
+                context={"crosswalk_id": self.crosswalk_id, "length_m": self.length_m, "width_m": self.width_m},
+            )
+        if self.s_conflict_in_m and len(self.s_conflict_in_m) != len(self.conflicting_turns):
+            raise TopologyIntegrityError(
+                f"CrosswalkSpec {self.crosswalk_id!r} s_conflict_in_m length mismatch vs conflicting_turns."
+            )
+        if self.s_conflict_out_m and len(self.s_conflict_out_m) != len(self.conflicting_turns):
+            raise TopologyIntegrityError(
+                f"CrosswalkSpec {self.crosswalk_id!r} s_conflict_out_m length mismatch vs conflicting_turns."
             )
 
 
@@ -213,6 +367,7 @@ class CorridorSpec:
     turn_options: tuple[TurnOption, ...]
     is_entry_fringe: bool
     is_exit_fringe: bool
+    has_sidewalk: bool = False
 
     def __post_init__(self) -> None:
         if not self.edges:
@@ -259,7 +414,7 @@ class CorridorSpec:
 
 @dataclass(frozen=True)
 class JunctionSpec:
-    """Static geometry, signal link count, and exact connection foe matrices for one junction."""
+    """Static geometry, control mode, 2D swept-polygon conflict cells, crosswalks, & foe matrices."""
 
     junction_id: str
     tls_id: str | None
@@ -269,10 +424,19 @@ class JunctionSpec:
     num_tls_links: int
     tls_link_foe_matrix: np.ndarray
     req_foe_matrix: np.ndarray
+    control_mode: JunctionControlMode = "regulated"
+    conflict_cells: tuple[ConflictCellSpec, ...] = ()
+    crosswalks: tuple[CrosswalkSpec, ...] = ()
+    polygon_xy: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self) -> None:
         require_finite(self.coord_xy[0], f"JunctionSpec[{self.junction_id}].x")
         require_finite(self.coord_xy[1], f"JunctionSpec[{self.junction_id}].y")
+        if self.control_mode not in JUNCTION_CONTROL_MODES:
+            raise TopologyIntegrityError(
+                f"Junction {self.junction_id!r} has invalid control_mode={self.control_mode!r}.",
+                context={"junction_id": self.junction_id, "control_mode": self.control_mode},
+            )
         if self.num_tls_links < 0:
             raise TopologyIntegrityError(
                 f"Junction {self.junction_id!r} has negative num_tls_links={self.num_tls_links}.",
@@ -311,8 +475,16 @@ class RoadTopology:
     junctions: dict[str, JunctionSpec]
     successor_corridors: dict[str, tuple[str, ...]]
     predecessor_corridors: dict[str, tuple[str, ...]]
+    crosswalks: dict[str, CrosswalkSpec] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if not self.crosswalks:
+            collected: dict[str, CrosswalkSpec] = {}
+            for junc in self.junctions.values():
+                for cw in junc.crosswalks:
+                    collected[cw.crosswalk_id] = cw
+            if collected:
+                object.__setattr__(self, "crosswalks", collected)
         self.validate_integrity()
 
     def validate_integrity(self) -> None:
@@ -370,6 +542,60 @@ class RoadTopology:
                         context={"corridor_id": cid, "to_corridor": turn.to_corridor},
                     )
 
+        for jid, junc in self.junctions.items():
+            for cell in junc.conflict_cells:
+                for tc_id, t_idx in (cell.turn_a, cell.turn_b):
+                    c_spec = self.corridors.get(tc_id)
+                    if c_spec is None or t_idx >= len(c_spec.turn_options):
+                        raise TopologyIntegrityError(
+                            f"ConflictCellSpec at junction {jid!r} references invalid turn {(tc_id, t_idx)}.",
+                            context={"junction_id": jid, "turn": (tc_id, t_idx)},
+                        )
+            for cw in junc.crosswalks:
+                for tc_id, t_idx in cw.conflicting_turns:
+                    c_spec = self.corridors.get(tc_id)
+                    if c_spec is None or t_idx >= len(c_spec.turn_options):
+                        raise TopologyIntegrityError(
+                            f"CrosswalkSpec {cw.crosswalk_id!r} at junction {jid!r} references invalid turn {(tc_id, t_idx)}.",
+                            context={"junction_id": jid, "crosswalk_id": cw.crosswalk_id, "turn": (tc_id, t_idx)},
+                        )
+
+    def find_conflict_cell(
+        self,
+        junction_id: str,
+        turn_a: tuple[str, int],
+        turn_b: tuple[str, int],
+    ) -> ConflictCellSpec | None:
+        """Return oriented :class:`ConflictCellSpec` for ``(turn_a, turn_b)`` at ``junction_id``, or ``None``."""
+        junc = self.junctions.get(junction_id)
+        if junc is None:
+            raise TopologyIntegrityError(
+                f"Unknown junction_id {junction_id!r} in find_conflict_cell.",
+                context={"junction_id": junction_id},
+            )
+        if turn_a == turn_b:
+            return None
+        for cell in junc.conflict_cells:
+            if cell.turn_a == turn_a and cell.turn_b == turn_b:
+                return cell
+            if cell.turn_a == turn_b and cell.turn_b == turn_a:
+                return cell.flipped()
+        return None
+
+    def conflicting_crosswalks(
+        self,
+        junction_id: str,
+        turn: tuple[str, int],
+    ) -> tuple[CrosswalkSpec, ...]:
+        """Return all :class:`CrosswalkSpec`s at ``junction_id`` crossed by ``turn = (corridor_id, turn_idx)``."""
+        junc = self.junctions.get(junction_id)
+        if junc is None:
+            raise TopologyIntegrityError(
+                f"Unknown junction_id {junction_id!r} in conflicting_crosswalks.",
+                context={"junction_id": junction_id},
+            )
+        return tuple(cw for cw in junc.crosswalks if turn in cw.conflicting_turns)
+
     def turn_conflict(self, junction_id: str, opt_a: TurnOption, opt_b: TurnOption) -> bool:
         """Return ``True`` iff turn movements ``opt_a`` and ``opt_b`` conflict at ``junction_id``."""
         junc = self.junctions.get(junction_id)
@@ -381,6 +607,18 @@ class RoadTopology:
 
         if opt_a.from_edge == opt_b.from_edge and opt_a.turn_idx == opt_b.turn_idx:
             return False
+
+        # 1. Check exact 2D swept-polygon conflict cells when populated (regulated or unregulated).
+        cid_a = self.edge_to_corridor.get(opt_a.from_edge)
+        cid_b = self.edge_to_corridor.get(opt_b.from_edge)
+        if junc.conflict_cells and cid_a is not None and cid_b is not None:
+            cell = self.find_conflict_cell(junction_id, (cid_a, opt_a.turn_idx), (cid_b, opt_b.turn_idx))
+            if cell is not None:
+                return True
+            if junc.control_mode == "unregulated" or (
+                junc.req_foe_matrix.size == 0 and junc.tls_link_foe_matrix.size == 0
+            ):
+                return False
 
         checked = False
         if opt_a.junction_req_indices and opt_b.junction_req_indices and junc.req_foe_matrix.size > 0:
@@ -409,9 +647,14 @@ class RoadTopology:
                     if bool(junc.tls_link_foe_matrix[l1, l2]) or bool(junc.tls_link_foe_matrix[l2, l1]):
                         return True
 
+        if junc.control_mode == "unregulated":
+            # Signal-free unregulated junctions omit SUMO <request>/<tlLogic>; if conflict_cells was
+            # empty (e.g. unit-test stub), fall back to outgoing-corridor merge check without crashing.
+            return opt_a.to_corridor == opt_b.to_corridor and opt_a.from_edge != opt_b.from_edge
+
         if not checked and len(junc.incoming_corridors) > 1:
             raise TopologyIntegrityError(
-                f"Multi-approach junction {junction_id!r} lacks request/TLS foe entries for "
+                f"Multi-approach junction {junction_id!r} lacks request/TLS/conflict-cell foe entries for "
                 f"({opt_a.from_edge}->{opt_a.to_edge}) vs ({opt_b.from_edge}->{opt_b.to_edge}).",
                 context={
                     "junction_id": junction_id,
@@ -470,7 +713,7 @@ class DepartedVehicleEvent:
     """Observable perimeter/entry detector event when a vehicle physically enters the road.
 
     ``entry_sim_time`` MUST equal the current simulation clock ``sim_time`` and NEVER expose
-    unobservable virtual-queue ``departDelay`` or scheduled departure timestamps (``#13`` §1).
+    unobservable virtual-queue ``departDelay``, scheduled departure timestamps, or hidden routes.
     """
 
     veh_id: str
@@ -479,6 +722,15 @@ class DepartedVehicleEvent:
     entry_lane_index: int
     length_m: float
     width_m: float
+    vtype_id: str = "passenger_urban"
+    wheelbase_m: float = 2.70
+    is_v2x_av: bool = True
+    is_emergency: bool = False
+    max_accel_mps2: float = 2.20
+    comfort_decel_mps2: float = 2.40
+    max_decel_mps2: float = 8.00
+    max_lat_accel_mps2: float = 2.40
+    max_jerk_mps3: float = 1.80
 
 
 @dataclass(frozen=True)
@@ -499,11 +751,13 @@ class NoisyVehicleObservation:
     noisy_leader_gap_m: float | None
     noisy_leader_speed_mps: float | None
     leader_id: str | None
+    is_v2x_av: bool = True
+    is_emergency: bool = False
 
 
 @dataclass(frozen=True)
 class V2XPacket:
-    """Delayed, dropout-subject budgeted V2X status packet delivered at ``received_time``."""
+    """Delayed, dropout-subject budgeted V2X status packet delivered at ``received_time`` (AVs only)."""
 
     veh_id: str
     sent_time: float
@@ -516,11 +770,29 @@ class V2XPacket:
     pos_noise_std: float
     speed_noise_std: float
     turn_likelihood: tuple[float, ...]
+    is_emergency: bool = False
+
+
+@dataclass(frozen=True)
+class CrosswalkObservation:
+    """Observable roadside camera/LiDAR pedestrian detector reading at a crosswalk or corridor segment."""
+
+    crosswalk_id: str
+    junction_id: str
+    obs_time: float
+    noisy_ped_count: float
+    occupied: bool
+    approaching_count: float = 0.0
+    jaywalk_detected: bool = False
+    edge_id: str = ""
+    corridor_pos_m: float | None = None
+    estimated_clear_eta_s: float = 0.0
+    detection_confidence: float = 0.94
 
 
 @dataclass(frozen=True)
 class ObservationBatch:
-    """Complete runtime-observable sensor & V2X packet batch emitted by ``SumoSimulationAdapter``."""
+    """Complete runtime-observable sensor, crosswalk, friction, & V2X batch emitted by ``SumoSimulationAdapter``."""
 
     sim_time: float
     dt: float
@@ -531,11 +803,16 @@ class ObservationBatch:
     v2x_packets: tuple[V2XPacket, ...]
     open_lanes_by_edge: dict[str, int]
     tls_states: dict[str, str]
+    crosswalk_obs: tuple[CrosswalkObservation, ...] = ()
+    grip_mu: float = 0.85
+    junction_control_modes: dict[str, JunctionControlMode] = field(default_factory=dict)
+    curb_blockages_by_edge: dict[str, float] = field(default_factory=dict)
+    wireless_dropout_active: bool = False
 
 
 @dataclass(frozen=True)
 class VehicleBelief:
-    """Filtered per-vehicle 2D kinematic state, covariance, and degree-agnostic turn belief."""
+    """Filtered per-vehicle 2D kinematic state, covariance, observable beacons, and turn belief."""
 
     veh_id: str
     entered_at: float
@@ -559,6 +836,15 @@ class VehicleBelief:
     noisy_leader_gap_m: float | None
     noisy_leader_speed_mps: float | None
     last_v2x_poll_time: float
+    vtype_id: str = "passenger_urban"
+    wheelbase_m: float = 2.70
+    is_v2x_av: bool = True
+    is_emergency: bool = False
+    max_accel_mps2: float = 2.20
+    comfort_decel_mps2: float = 2.40
+    max_decel_mps2: float = 8.00
+    max_lat_accel_mps2: float = 2.40
+    max_jerk_mps3: float = 1.80
 
 
 @dataclass(frozen=True)
@@ -573,6 +859,23 @@ class CorridorBeliefStats:
     tail_blockage_prob: float
     expected_inflow: float
     mean_speed_mps: float
+    av_fraction: float = 1.0
+    ped_conflict_prob: float = 0.0
+
+
+@dataclass(frozen=True)
+class CrosswalkBelief:
+    """Filtered pedestrian occupancy & crossing clearance belief for one crosswalk or jaywalk zone."""
+
+    crosswalk_id: str
+    junction_id: str
+    expected_ped_count: float
+    occupancy_prob: float
+    jaywalk_prob: float = 0.0
+    estimated_clear_eta_s: float = 0.0
+    obs_age_s: float = 0.0
+    edge_id: str = ""
+    corridor_pos_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -585,6 +888,10 @@ class SwarmBeliefState:
     corridors: dict[str, CorridorBeliefStats]
     open_lanes_by_edge: dict[str, int]
     tls_states: dict[str, str]
+    crosswalks: dict[str, CrosswalkBelief] = field(default_factory=dict)
+    grip_mu: float = 0.85
+    junction_control_modes: dict[str, JunctionControlMode] = field(default_factory=dict)
+    curb_blockages_by_edge: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -602,7 +909,7 @@ class DBNTemporalMemory:
 
 @dataclass(frozen=True)
 class DBNEdge:
-    """Directed acyclic intra-slice dependency ``src_id -> dst_id`` with amortized CPD weights."""
+    """Directed acyclic intra-slice dependency ``src_id -> dst_id`` with amortized CPD & clearance weights."""
 
     src_id: str
     dst_id: str
@@ -612,11 +919,13 @@ class DBNEdge:
     gamma: float
     p_conflict: float
     p_merge: float
+    target_headway_s: float = 1.10
+    conflict_eta_gap_s: float = 0.0
 
 
 @dataclass(frozen=True)
 class DBNStateSnapshot:
-    """2-slice Dynamic Bayesian Network structure, marginals, cascade values, and latent memory."""
+    """2-slice Dynamic Bayesian Network structure, marginals, weaving offsets, and latent memory."""
 
     sim_time: float
     veh_ids: tuple[str, ...]
@@ -633,9 +942,11 @@ class DBNStateSnapshot:
     update_latency_ms: float
     inference_latency_ms: float
     temporal_memory: DBNTemporalMemory | None = None
+    weaving_arrival_offsets_s: dict[str, float] = field(default_factory=dict)
+    conflict_clearance_probs: dict[str, float] = field(default_factory=dict)
 
     def to_trace_dict(self, max_edges: int | None = None) -> dict[str, Any]:
-        """Serialize DBN snapshot for 3D WebGL replay, explicitly excluding ``temporal_memory``."""
+        """Serialize DBN snapshot for 3D WebGL & Blender replay, explicitly excluding ``temporal_memory``."""
         selected_edges = self.edges
         if max_edges is not None and len(selected_edges) > max_edges:
             selected_edges = tuple(sorted(selected_edges, key=lambda e: e.omega, reverse=True)[:max_edges])
@@ -647,6 +958,8 @@ class DBNStateSnapshot:
             "expected_delay_s": dict(self.expected_delay_s),
             "cascade_score": dict(self.cascade_score),
             "corridor_spillback_pred": dict(self.corridor_spillback_pred),
+            "weaving_arrival_offsets_s": dict(self.weaving_arrival_offsets_s),
+            "conflict_clearance_probs": dict(self.conflict_clearance_probs),
             "update_latency_ms": self.update_latency_ms,
             "inference_latency_ms": self.inference_latency_ms,
             "edges": [
@@ -659,6 +972,8 @@ class DBNStateSnapshot:
                     "gamma": e.gamma,
                     "p_conflict": e.p_conflict,
                     "p_merge": e.p_merge,
+                    "target_headway_s": e.target_headway_s,
+                    "conflict_eta_gap_s": e.conflict_eta_gap_s,
                 }
                 for e in selected_edges
             ],
@@ -667,7 +982,7 @@ class DBNStateSnapshot:
 
 @dataclass(frozen=True)
 class SwarmControlAction:
-    """Joint longitudinal speed, TLS link grant, public link-cost broadcast, and V2X poll command."""
+    """Joint longitudinal speed, weaving offset, TLS link grant, link-cost broadcast, & V2X poll command."""
 
     sim_time: float
     target_speeds: dict[str, float]
@@ -680,6 +995,11 @@ class SwarmControlAction:
     safety_clamp_count: int = 0
     zero_speed_deadzone_count: int = 0
     control_latency_ms: float = 0.0
+    arrival_time_offsets_s: dict[str, float] = field(default_factory=dict)
+    weaving_target_speeds: dict[str, float] = field(default_factory=dict)
+    cbf_clamp_count: int = 0
+    pedestrian_yield_count: int = 0
+    emergency_preempt_count: int = 0
 
 
 # =============================================================================
@@ -689,7 +1009,7 @@ class SwarmControlAction:
 
 @dataclass(frozen=True)
 class VehicleRawTelemetry:
-    """Privileged SUMO ground-truth vehicle state for offline labeling, metrics, and 3D replay."""
+    """Privileged SUMO ground-truth vehicle state for offline labeling, metrics, WebGL2, & Blender."""
 
     veh_id: str
     vtype: str
@@ -715,11 +1035,33 @@ class VehicleRawTelemetry:
     waiting_time: float
     co2_mg_s: float
     scheduled_depart: float = 0.0
+    wheelbase_m: float = 2.70
+    is_autonomous: bool = True
+    is_emergency: bool = False
+    elevation_z_m: float = 0.0
+    lateral_speed_mps: float = 0.0
+
+
+@dataclass(frozen=True)
+class PedestrianRawTelemetry:
+    """Privileged SUMO ground-truth pedestrian state for evaluation metrics, WebGL2, & Blender."""
+
+    ped_id: str
+    center_xy: tuple[float, float]
+    yaw_ccw_rad: float
+    speed_mps: float
+    edge_id: str
+    lane_pos_m: float
+    waiting_time_s: float = 0.0
+    time_loss_s: float = 0.0
+    is_jaywalking: bool = False
+    crosswalk_id: str | None = None
+    elevation_z_m: float = 0.0
 
 
 @dataclass(frozen=True)
 class GroundTruthStepRecord:
-    """Per-step privileged SUMO telemetry and physical safety counters emitted alongside observations."""
+    """Per-step privileged SUMO vehicle & pedestrian telemetry + physical safety counters."""
 
     sim_time: float
     raw_vehicles: tuple[VehicleRawTelemetry, ...]
@@ -734,11 +1076,17 @@ class GroundTruthStepRecord:
     v2x_delivered: int
     step_co2_mg: float
     spillback_corridor_count: int = 0
+    raw_pedestrians: tuple[PedestrianRawTelemetry, ...] = ()
+    pedestrian_near_misses: int = 0
+    pedestrian_collisions: int = 0
+    weaving_traversals_nonstop: int = 0
+    junction_traversals_total: int = 0
+    grip_mu: float = 0.85
 
 
 @dataclass(frozen=True)
 class EpisodeMetrics:
-    """Complete held-out cohort, safety, communication, latency, and provenance summary for 1 episode."""
+    """Complete held-out cohort, regime, pedestrian, weaving, safety, latency, & provenance summary."""
 
     scenario_id: str
     policy_name: str
@@ -779,6 +1127,22 @@ class EpisodeMetrics:
     checkpoint_sha256: str | None = None
     config_sha256: str | None = None
     net_xml_sha256: str | None = None
+    traffic_regime: TrafficRegime = "pure_av_no_peds"
+    junction_control_mode: JunctionControlMode = "regulated"
+    av_cohort_count: int = 0
+    human_cohort_count: int = 0
+    av_mean_total_delay_s: float = 0.0
+    human_mean_total_delay_s: float = 0.0
+    emergency_mean_total_delay_s: float = 0.0
+    pedestrian_cohort_count: int = 0
+    pedestrian_completed_count: int = 0
+    pedestrian_mean_waiting_time_s: float = 0.0
+    pedestrian_mean_time_loss_s: float = 0.0
+    pedestrian_near_miss_count: int = 0
+    pedestrian_collision_count: int = 0
+    weaving_nonstop_traversal_rate: float = 0.0
+    mean_junction_crossing_speed_mps: float = 0.0
+    cbf_clamp_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a flat JSON/CSV-ready dictionary of all episode metrics."""
@@ -802,6 +1166,55 @@ class SimulationAdapterProtocol(Protocol):
     def step(self, action: SwarmControlAction) -> tuple[ObservationBatch, GroundTruthStepRecord]: ...
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class LiveGodModeAdapterProtocol(SimulationAdapterProtocol, Protocol):
+    """Extended runtime live-mutation protocol implemented by ``SumoSimulationAdapter`` for ``swarm live``."""
+
+    def set_junction_control_mode(self, mode: JunctionControlMode) -> None: ...
+
+    def set_traffic_mix(
+        self,
+        *,
+        regime: TrafficRegime | None = None,
+        av_share: float | None = None,
+        pedestrian_rate_per_min: float | None = None,
+        jaywalk_prob: float | None = None,
+    ) -> None: ...
+
+    def set_lane_roadblock(
+        self,
+        edge_id: str,
+        lane_index: int = 0,
+        *,
+        blocked: bool = True,
+    ) -> None: ...
+
+    def spawn_curb_delivery(
+        self,
+        edge_id: str,
+        lane_index: int = 0,
+        duration_s: float = 52.0,
+    ) -> str: ...
+
+    def dispatch_emergency_vehicle(
+        self,
+        from_edge_id: str | None = None,
+        to_edge_id: str | None = None,
+    ) -> str: ...
+
+    def set_weather_grip(self, grip_mu: float) -> None: ...
+
+    def set_wireless_dropout(
+        self,
+        *,
+        v2x_dropout_prob: float | None = None,
+        sensor_dropout_prob: float | None = None,
+        burst_active: bool | None = None,
+    ) -> None: ...
+
+    def trigger_rush_wave(self, count: int = 12) -> int: ...
 
 
 @runtime_checkable
@@ -837,7 +1250,7 @@ class DBNUpdaterProtocol(Protocol):
 
 @runtime_checkable
 class PolicyControllerProtocol(Protocol):
-    """Protocol implemented by all 10 controllers/ablations in ``swarm.control``."""
+    """Protocol implemented by all 12 controllers/ablations in ``swarm.control``."""
 
     @property
     def policy_name(self) -> str: ...
@@ -868,13 +1281,18 @@ class TraceRecorderProtocol(Protocol):
 
 __all__ = [
     "ABLATION_POLICY_NAMES",
+    "BeliefTrackerProtocol",
     "CORRIDOR_EDGE_FEATURE_DIM",
     "CORRIDOR_EDGE_FEATURE_NAMES",
     "CORRIDOR_FEATURE_DIM",
     "CORRIDOR_FEATURE_NAMES",
     "ComputeDevice",
+    "ConflictCellSpec",
     "CorridorBeliefStats",
     "CorridorSpec",
+    "CrosswalkBelief",
+    "CrosswalkObservation",
+    "CrosswalkSpec",
     "DBNEdge",
     "DBNStateSnapshot",
     "DBNTemporalMemory",
@@ -884,8 +1302,11 @@ __all__ = [
     "EDGE_FEATURE_NAMES",
     "EpisodeMetrics",
     "GroundTruthStepRecord",
+    "JUNCTION_CONTROL_MODES",
+    "JunctionControlMode",
     "JunctionSpec",
     "LEFT_TURN_THRESHOLD_RAD",
+    "LiveGodModeAdapterProtocol",
     "LongitudinalMode",
     "MAIN_POLICY_NAMES",
     "ModelPresetName",
@@ -895,6 +1316,7 @@ __all__ = [
     "NoisyVehicleObservation",
     "ObservationBatch",
     "POLICY_NAMES",
+    "PedestrianRawTelemetry",
     "PolicyControllerProtocol",
     "PrecisionMode",
     "RelationType",
@@ -904,10 +1326,11 @@ __all__ = [
     "SumoBackend",
     "SwarmBeliefState",
     "SwarmControlAction",
+    "TRAFFIC_REGIMES",
     "TraceRecorderProtocol",
+    "TrafficRegime",
     "TurnOption",
     "V2XPacket",
     "VehicleBelief",
     "VehicleRawTelemetry",
-    "BeliefTrackerProtocol",
 ]

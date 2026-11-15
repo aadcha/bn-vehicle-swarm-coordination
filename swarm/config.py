@@ -3,25 +3,34 @@
 Zero silent defaults or implicit coercions are permitted:
 - Unknown JSON keys, missing required fields, ``bool`` passed where ``int``/``float`` is expected,
   non-existent network XML files, unavailable ``SumoBackend`` / ``ComputeDevice`` / ``PrecisionMode``,
-  or overlapping ``TRAIN_SEEDS`` / ``VAL_SEEDS`` / ``TEST_SEEDS`` raise :class:`ConfigValidationError`
-  or :class:`BackendUnavailableError` immediately.
+  invalid ``TrafficRegime`` / ``JunctionControlMode``, or overlapping ``TRAIN_SEEDS`` / ``VAL_SEEDS`` /
+  ``TEST_SEEDS`` raise :class:`ConfigValidationError` or :class:`BackendUnavailableError` immediately.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
+from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass, replace
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import types
-from typing import Any, Final, Literal, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import Any, Final, Literal, TypeAlias, TypeVar, Union, get_args, get_origin, get_type_hints
 
 import torch
 
-from .contracts import ComputeDevice, ModelPresetName, PrecisionMode, SumoBackend
+from .contracts import (
+    ComputeDevice,
+    JUNCTION_CONTROL_MODES,
+    JunctionControlMode,
+    ModelPresetName,
+    PrecisionMode,
+    SumoBackend,
+    TRAFFIC_REGIMES,
+    TrafficRegime,
+)
 from .logging_utils import (
     BackendUnavailableError,
     ConfigValidationError,
@@ -30,6 +39,7 @@ from .logging_utils import (
 )
 
 T = TypeVar("T")
+WeatherCondition: TypeAlias = Literal["dry", "wet", "heavy_rain", "snow_slush"]
 
 # =============================================================================
 # 1. Pre-Registered Immutable Seed Locks (`#14`, `#16`, `#20`)
@@ -279,13 +289,13 @@ def validate_compute_device(
 
 
 # =============================================================================
-# 3. Literature-Grounded Vehicle Classes & Config Dataclasses
+# 3. Empirically Grounded Vehicle Classes, Pedestrians, Events, & Configs
 # =============================================================================
 
 
 @dataclass(frozen=True)
 class VehicleTypeSpec:
-    """Microscopic IDM + LC2013 vehicle class grounded in Treiber & Kesting (2013) / NGSIM."""
+    """Empirically grounded microscopic vehicle & driver profile (EPA/FHWA, NGSIM/HighD/inD, Treiber & Kesting)."""
 
     vtype_id: str
     share: float
@@ -300,9 +310,21 @@ class VehicleTypeSpec:
     speed_dev: float
     car_follow_model: str = "IDM"
     lane_change_model: str = "LC2013"
+    speed_factor: float = 1.0
+    is_autonomous: bool = True
+    is_emergency: bool = False
+    wheelbase_m: float = 2.70
+    mass_kg: float = 1760.0
+    imperfection_sigma: float = 0.0
+    action_step_length_s: float = 0.5
+    lc_cooperative: float = 1.0
+    max_lat_accel_mps2: float = 2.30
+    max_jerk_mps3: float = 1.75
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.vtype_id, "VehicleTypeSpec.vtype_id")
+        _require_non_empty_str(self.car_follow_model, f"VehicleTypeSpec[{self.vtype_id}].car_follow_model")
+        _require_non_empty_str(self.lane_change_model, f"VehicleTypeSpec[{self.vtype_id}].lane_change_model")
         share = _require_strict_float(self.share, f"VehicleTypeSpec[{self.vtype_id}].share")
         length_m = _require_strict_float(self.length_m, f"VehicleTypeSpec[{self.vtype_id}].length_m")
         width_m = _require_strict_float(self.width_m, f"VehicleTypeSpec[{self.vtype_id}].width_m")
@@ -315,59 +337,451 @@ class VehicleTypeSpec:
         )
         vmax = _require_strict_float(self.max_speed_mps, f"VehicleTypeSpec[{self.vtype_id}].max_speed_mps")
         sdev = _require_strict_float(self.speed_dev, f"VehicleTypeSpec[{self.vtype_id}].speed_dev")
+        sfac = _require_strict_float(self.speed_factor, f"VehicleTypeSpec[{self.vtype_id}].speed_factor")
+        _require_strict_bool(self.is_autonomous, f"VehicleTypeSpec[{self.vtype_id}].is_autonomous")
+        _require_strict_bool(self.is_emergency, f"VehicleTypeSpec[{self.vtype_id}].is_emergency")
+        wb = _require_strict_float(self.wheelbase_m, f"VehicleTypeSpec[{self.vtype_id}].wheelbase_m")
+        mass = _require_strict_float(self.mass_kg, f"VehicleTypeSpec[{self.vtype_id}].mass_kg")
+        sigma = _require_strict_float(
+            self.imperfection_sigma, f"VehicleTypeSpec[{self.vtype_id}].imperfection_sigma"
+        )
+        act_dt = _require_strict_float(
+            self.action_step_length_s, f"VehicleTypeSpec[{self.vtype_id}].action_step_length_s"
+        )
+        lc_coop = _require_strict_float(
+            self.lc_cooperative, f"VehicleTypeSpec[{self.vtype_id}].lc_cooperative"
+        )
+        lat_max = _require_strict_float(
+            self.max_lat_accel_mps2, f"VehicleTypeSpec[{self.vtype_id}].max_lat_accel_mps2"
+        )
+        jerk_max = _require_strict_float(
+            self.max_jerk_mps3, f"VehicleTypeSpec[{self.vtype_id}].max_jerk_mps3"
+        )
+
         if share <= 0.0 or share > 1.0:
             raise ConfigValidationError(
                 f"VehicleTypeSpec[{self.vtype_id}].share must be in (0, 1], got {share}.",
                 context={"vtype_id": self.vtype_id, "share": share},
             )
-        if min(length_m, width_m, min_gap_m, tau_s, accel, decel, emerg, vmax) <= 0.0 or sdev < 0.0 or emerg < decel:
+        if (
+            min(length_m, width_m, min_gap_m, tau_s, accel, decel, emerg, vmax, sfac, wb, mass, act_dt, lat_max, jerk_max)
+            <= 0.0
+            or sdev < 0.0
+            or emerg < decel
+            or wb >= length_m
+            or sigma < 0.0
+            or sigma > 1.0
+            or lc_coop < 0.0
+            or lc_coop > 1.0
+        ):
             raise ConfigValidationError(
                 f"Invalid physical parameters on VehicleTypeSpec[{self.vtype_id}].",
                 context=asdict(self),
             )
 
 
-DEFAULT_VEHICLE_TYPES: Final[tuple[VehicleTypeSpec, ...]] = (
+# EPA Automotive Trends + FHWA VM-1 urban autonomous fleet sub-simplex (exact sum = 1.0000).
+PURE_AV_VEHICLE_TYPES: Final[tuple[VehicleTypeSpec, ...]] = (
     VehicleTypeSpec(
-        vtype_id="passenger_urban",
-        share=0.75,
-        length_m=4.5,
-        width_m=1.85,
-        min_gap_m=2.0,
-        tau_s=1.2,
-        accel_mps2=2.0,
-        decel_mps2=3.0,
-        emergency_decel_mps2=8.0,
-        max_speed_mps=15.0,
-        speed_dev=0.08,
-    ),
-    VehicleTypeSpec(
-        vtype_id="passenger_cautious",
+        vtype_id="av_compact_ev",
         share=0.15,
-        length_m=4.7,
-        width_m=1.88,
-        min_gap_m=2.5,
-        tau_s=1.5,
-        accel_mps2=1.6,
-        decel_mps2=2.8,
-        emergency_decel_mps2=8.0,
-        max_speed_mps=13.9,
-        speed_dev=0.06,
+        length_m=4.26,
+        width_m=1.81,
+        wheelbase_m=2.77,
+        mass_kg=1720.0,
+        min_gap_m=1.60,
+        tau_s=0.85,
+        action_step_length_s=0.5,
+        accel_mps2=2.20,
+        decel_mps2=2.40,
+        emergency_decel_mps2=8.30,
+        max_speed_mps=15.60,
+        speed_factor=1.00,
+        speed_dev=0.02,
+        imperfection_sigma=0.00,
+        lc_cooperative=1.00,
+        max_lat_accel_mps2=2.40,
+        max_jerk_mps3=1.80,
+        is_autonomous=True,
+        is_emergency=False,
+        car_follow_model="IDM",
+        lane_change_model="LC2013",
     ),
     VehicleTypeSpec(
-        vtype_id="delivery_van",
+        vtype_id="av_sedan",
+        share=0.28,
+        length_m=4.72,
+        width_m=1.85,
+        wheelbase_m=2.87,
+        mass_kg=1760.0,
+        min_gap_m=1.80,
+        tau_s=0.90,
+        action_step_length_s=0.5,
+        accel_mps2=2.00,
+        decel_mps2=2.30,
+        emergency_decel_mps2=8.30,
+        max_speed_mps=15.60,
+        speed_factor=1.00,
+        speed_dev=0.02,
+        imperfection_sigma=0.00,
+        lc_cooperative=1.00,
+        max_lat_accel_mps2=2.30,
+        max_jerk_mps3=1.75,
+        is_autonomous=True,
+        is_emergency=False,
+        car_follow_model="IDM",
+        lane_change_model="LC2013",
+    ),
+    VehicleTypeSpec(
+        vtype_id="av_suv",
+        share=0.44,
+        length_m=4.75,
+        width_m=1.92,
+        wheelbase_m=2.89,
+        mass_kg=2040.0,
+        min_gap_m=2.00,
+        tau_s=1.00,
+        action_step_length_s=0.5,
+        accel_mps2=1.90,
+        decel_mps2=2.20,
+        emergency_decel_mps2=8.00,
+        max_speed_mps=15.60,
+        speed_factor=1.00,
+        speed_dev=0.02,
+        imperfection_sigma=0.00,
+        lc_cooperative=1.00,
+        max_lat_accel_mps2=2.15,
+        max_jerk_mps3=1.65,
+        is_autonomous=True,
+        is_emergency=False,
+        car_follow_model="IDM",
+        lane_change_model="LC2013",
+    ),
+    VehicleTypeSpec(
+        vtype_id="av_delivery_van",
         share=0.10,
-        length_m=6.2,
-        width_m=2.15,
-        min_gap_m=2.5,
-        tau_s=1.6,
-        accel_mps2=1.3,
-        decel_mps2=2.5,
-        emergency_decel_mps2=7.0,
-        max_speed_mps=12.5,
-        speed_dev=0.05,
+        length_m=6.30,
+        width_m=2.13,
+        wheelbase_m=3.66,
+        mass_kg=3150.0,
+        min_gap_m=2.40,
+        tau_s=1.25,
+        action_step_length_s=0.5,
+        accel_mps2=1.45,
+        decel_mps2=2.00,
+        emergency_decel_mps2=7.00,
+        max_speed_mps=13.90,
+        speed_factor=0.96,
+        speed_dev=0.03,
+        imperfection_sigma=0.00,
+        lc_cooperative=1.00,
+        max_lat_accel_mps2=1.80,
+        max_jerk_mps3=1.40,
+        is_autonomous=True,
+        is_emergency=False,
+        car_follow_model="IDM",
+        lane_change_model="LC2013",
+    ),
+    VehicleTypeSpec(
+        vtype_id="av_transit_bus",
+        share=0.02,
+        length_m=12.20,
+        width_m=2.59,
+        wheelbase_m=7.21,
+        mass_kg=14800.0,
+        min_gap_m=3.00,
+        tau_s=1.50,
+        action_step_length_s=0.5,
+        accel_mps2=1.20,
+        decel_mps2=1.50,
+        emergency_decel_mps2=6.00,
+        max_speed_mps=13.40,
+        speed_factor=0.92,
+        speed_dev=0.03,
+        imperfection_sigma=0.00,
+        lc_cooperative=1.00,
+        max_lat_accel_mps2=1.40,
+        max_jerk_mps3=1.00,
+        is_autonomous=True,
+        is_emergency=False,
+        car_follow_model="IDM",
+        lane_change_model="LC2013",
+    ),
+    VehicleTypeSpec(
+        vtype_id="av_emergency",
+        share=0.01,
+        length_m=6.70,
+        width_m=2.40,
+        wheelbase_m=4.01,
+        mass_kg=5600.0,
+        min_gap_m=2.20,
+        tau_s=0.95,
+        action_step_length_s=0.5,
+        accel_mps2=2.60,
+        decel_mps2=2.80,
+        emergency_decel_mps2=7.80,
+        max_speed_mps=20.10,
+        speed_factor=1.25,
+        speed_dev=0.04,
+        imperfection_sigma=0.00,
+        lc_cooperative=1.00,
+        max_lat_accel_mps2=2.50,
+        max_jerk_mps3=2.00,
+        is_autonomous=True,
+        is_emergency=True,
+        car_follow_model="IDM",
+        lane_change_model="LC2013",
     ),
 )
+
+# NGSIM / HighD / inD human driver behavioral clusters (exact sum = 1.0000).
+HUMAN_DRIVER_VEHICLE_TYPES: Final[tuple[VehicleTypeSpec, ...]] = (
+    VehicleTypeSpec(
+        vtype_id="human_cautious",
+        share=0.25,
+        length_m=4.70,
+        width_m=1.88,
+        wheelbase_m=2.82,
+        mass_kg=1850.0,
+        min_gap_m=2.80,
+        tau_s=1.75,
+        action_step_length_s=1.0,
+        accel_mps2=1.40,
+        decel_mps2=2.20,
+        emergency_decel_mps2=7.80,
+        max_speed_mps=14.30,
+        speed_factor=0.94,
+        speed_dev=0.06,
+        imperfection_sigma=0.45,
+        lc_cooperative=0.85,
+        max_lat_accel_mps2=2.00,
+        max_jerk_mps3=1.60,
+        is_autonomous=False,
+        is_emergency=False,
+        car_follow_model="Krauss",
+        lane_change_model="LC2013",
+    ),
+    VehicleTypeSpec(
+        vtype_id="human_nominal",
+        share=0.55,
+        length_m=4.65,
+        width_m=1.86,
+        wheelbase_m=2.84,
+        mass_kg=1820.0,
+        min_gap_m=2.10,
+        tau_s=1.30,
+        action_step_length_s=1.0,
+        accel_mps2=1.90,
+        decel_mps2=2.80,
+        emergency_decel_mps2=8.00,
+        max_speed_mps=15.60,
+        speed_factor=1.00,
+        speed_dev=0.09,
+        imperfection_sigma=0.50,
+        lc_cooperative=0.65,
+        max_lat_accel_mps2=2.40,
+        max_jerk_mps3=2.00,
+        is_autonomous=False,
+        is_emergency=False,
+        car_follow_model="Krauss",
+        lane_change_model="LC2013",
+    ),
+    VehicleTypeSpec(
+        vtype_id="human_aggressive",
+        share=0.20,
+        length_m=4.72,
+        width_m=1.89,
+        wheelbase_m=2.87,
+        mass_kg=1900.0,
+        min_gap_m=1.40,
+        tau_s=0.85,
+        action_step_length_s=0.5,
+        accel_mps2=2.75,
+        decel_mps2=3.60,
+        emergency_decel_mps2=8.50,
+        max_speed_mps=17.90,
+        speed_factor=1.10,
+        speed_dev=0.11,
+        imperfection_sigma=0.30,
+        lc_cooperative=0.20,
+        max_lat_accel_mps2=3.20,
+        max_jerk_mps3=2.80,
+        is_autonomous=False,
+        is_emergency=False,
+        car_follow_model="Krauss",
+        lane_change_model="LC2013",
+    ),
+)
+
+DEFAULT_VEHICLE_TYPES: Final[tuple[VehicleTypeSpec, ...]] = PURE_AV_VEHICLE_TYPES
+
+
+def build_regime_vehicle_types(
+    regime: TrafficRegime,
+    av_share: float = 1.0,
+) -> tuple[VehicleTypeSpec, ...]:
+    """Construct exact convex-simplex vehicle fleet for ``regime`` and ``av_share in [0, 1]``."""
+    if regime not in TRAFFIC_REGIMES:
+        raise ConfigValidationError(
+            f"Unknown traffic_regime {regime!r}; valid={list(TRAFFIC_REGIMES)}.",
+            context={"traffic_regime": regime},
+        )
+    alpha = _require_strict_float(av_share, "av_share")
+    if alpha < 0.0 or alpha > 1.0:
+        raise ConfigValidationError(f"av_share must lie in [0, 1], got {alpha}.")
+    if regime in ("pure_av_no_peds", "pure_av_with_peds"):
+        if abs(alpha - 1.0) > 1e-6:
+            raise ConfigValidationError(
+                f"Regime {regime!r} requires av_share=1.0, got {alpha}.",
+                context={"traffic_regime": regime, "av_share": alpha},
+            )
+        return PURE_AV_VEHICLE_TYPES
+
+    if alpha >= 1.0 - 1e-6:
+        return PURE_AV_VEHICLE_TYPES
+    if alpha <= 1e-6:
+        return HUMAN_DRIVER_VEHICLE_TYPES
+
+    fleet: list[VehicleTypeSpec] = [
+        replace(vt, share=round(alpha * vt.share, 8)) for vt in PURE_AV_VEHICLE_TYPES
+    ]
+    human_part: list[VehicleTypeSpec] = [
+        replace(vt, share=round((1.0 - alpha) * vt.share, 8)) for vt in HUMAN_DRIVER_VEHICLE_TYPES
+    ]
+    combined = fleet + human_part
+    residual = 1.0 - sum(v.share for v in combined[:-1])
+    combined[-1] = replace(combined[-1], share=max(1e-8, residual))
+    return tuple(combined)
+
+
+MIXED_50_50_VEHICLE_TYPES: Final[tuple[VehicleTypeSpec, ...]] = build_regime_vehicle_types(
+    "mixed_human_av_peds",
+    av_share=0.50,
+)
+
+
+@dataclass(frozen=True)
+class PedestrianConfig:
+    """HCM 7th Ed / MUTCD / Fitzpatrick (2006) empirically grounded pedestrian parameters."""
+
+    walk_speed_mean_mps: float = 1.34
+    walk_speed_std_mps: float = 0.26
+    walk_speed_min_mps: float = 0.80
+    walk_speed_max_mps: float = 2.10
+    jaywalk_speed_multiplier: float = 1.18
+    length_m: float = 0.35
+    width_m: float = 0.55
+    min_gap_m: float = 0.50
+    safety_buffer_s: float = 3.0
+    jaywalk_safety_buffer_s: float = 1.8
+
+    def __post_init__(self) -> None:
+        v_mean = _require_strict_float(self.walk_speed_mean_mps, "PedestrianConfig.walk_speed_mean_mps")
+        v_std = _require_strict_float(self.walk_speed_std_mps, "PedestrianConfig.walk_speed_std_mps")
+        v_min = _require_strict_float(self.walk_speed_min_mps, "PedestrianConfig.walk_speed_min_mps")
+        v_max = _require_strict_float(self.walk_speed_max_mps, "PedestrianConfig.walk_speed_max_mps")
+        jw_mult = _require_strict_float(
+            self.jaywalk_speed_multiplier, "PedestrianConfig.jaywalk_speed_multiplier"
+        )
+        plen = _require_strict_float(self.length_m, "PedestrianConfig.length_m")
+        pwid = _require_strict_float(self.width_m, "PedestrianConfig.width_m")
+        pgap = _require_strict_float(self.min_gap_m, "PedestrianConfig.min_gap_m")
+        sbuf = _require_strict_float(self.safety_buffer_s, "PedestrianConfig.safety_buffer_s")
+        jbuf = _require_strict_float(self.jaywalk_safety_buffer_s, "PedestrianConfig.jaywalk_safety_buffer_s")
+        if v_min <= 0.0 or not (v_min <= v_mean <= v_max) or v_std < 0.0 or jw_mult <= 0.0:
+            raise ConfigValidationError("Invalid walking speed bounds in PedestrianConfig.", context=asdict(self))
+        if min(plen, pwid, pgap, sbuf, jbuf) <= 0.0:
+            raise ConfigValidationError("Invalid physical buffers in PedestrianConfig.", context=asdict(self))
+
+
+@dataclass(frozen=True)
+class WeatherSpec:
+    """Observable tire-road friction ``grip_mu`` & visibility condition (AASHTO / FHWA wet-pavement data)."""
+
+    condition: WeatherCondition = "dry"
+    grip_mu: float = 0.85
+    start_time_s: float = 0.0
+    end_time_s: float | None = None
+    sensor_range_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.condition not in ("dry", "wet", "heavy_rain", "snow_slush"):
+            raise ConfigValidationError(f"Invalid WeatherSpec.condition={self.condition!r}.")
+        mu = _require_strict_float(self.grip_mu, "WeatherSpec.grip_mu")
+        if mu < 0.15 or mu > 1.20:
+            raise ConfigValidationError(f"WeatherSpec.grip_mu must lie in [0.15, 1.20], got {mu}.")
+        st = _require_strict_float(self.start_time_s, "WeatherSpec.start_time_s")
+        if st < 0.0:
+            raise ConfigValidationError("WeatherSpec.start_time_s must be >= 0.")
+        if self.end_time_s is not None:
+            et = _require_strict_float(self.end_time_s, "WeatherSpec.end_time_s")
+            if et <= st:
+                raise ConfigValidationError(f"WeatherSpec.end_time_s ({et}) must be > start_time_s ({st}).")
+        sr = _require_strict_float(self.sensor_range_scale, "WeatherSpec.sensor_range_scale")
+        if sr <= 0.1 or sr > 1.0:
+            raise ConfigValidationError(f"WeatherSpec.sensor_range_scale must lie in (0.1, 1.0], got {sr}.")
+
+
+@dataclass(frozen=True)
+class CurbDeliverySpec:
+    """Scheduled commercial curb-lane stop / double-parking dwell event (Goodchild et al. 2019)."""
+
+    edge_id: str
+    start_time_s: float
+    duration_s: float = 52.0
+    lane_index: int = 0
+    stop_pos_fraction: float = 0.55
+    passable_speed_mps: float = 4.5
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.edge_id, "CurbDeliverySpec.edge_id")
+        st = _require_strict_float(self.start_time_s, "CurbDeliverySpec.start_time_s")
+        dur = _require_strict_float(self.duration_s, "CurbDeliverySpec.duration_s")
+        lidx = _require_strict_int(self.lane_index, "CurbDeliverySpec.lane_index")
+        frac = _require_strict_float(self.stop_pos_fraction, "CurbDeliverySpec.stop_pos_fraction")
+        pspd = _require_strict_float(self.passable_speed_mps, "CurbDeliverySpec.passable_speed_mps")
+        if st < 0.0 or dur <= 0.0 or lidx < 0 or not (0.05 <= frac <= 0.95) or pspd < 0.0:
+            raise ConfigValidationError("Invalid parameters in CurbDeliverySpec.", context=asdict(self))
+
+
+@dataclass(frozen=True)
+class EmergencyVehicleSpec:
+    """Scheduled priority emergency vehicle dispatch (ambulance / fire rescue with siren beacon)."""
+
+    depart_time_s: float
+    from_edge_id: str | None = None
+    to_edge_id: str | None = None
+    vtype_id: str = "av_emergency"
+    max_speed_mps: float = 20.1
+
+    def __post_init__(self) -> None:
+        dt = _require_strict_float(self.depart_time_s, "EmergencyVehicleSpec.depart_time_s")
+        vmax = _require_strict_float(self.max_speed_mps, "EmergencyVehicleSpec.max_speed_mps")
+        _require_non_empty_str(self.vtype_id, "EmergencyVehicleSpec.vtype_id")
+        if self.from_edge_id is not None:
+            _require_non_empty_str(self.from_edge_id, "EmergencyVehicleSpec.from_edge_id")
+        if self.to_edge_id is not None:
+            _require_non_empty_str(self.to_edge_id, "EmergencyVehicleSpec.to_edge_id")
+        if dt < 0.0 or vmax <= 0.0:
+            raise ConfigValidationError("Invalid parameters in EmergencyVehicleSpec.", context=asdict(self))
+
+
+@dataclass(frozen=True)
+class WirelessDropoutBurstSpec:
+    """Scheduled urban-canyon NLOS wireless interference burst elevating V2X & sensor packet loss."""
+
+    start_time_s: float
+    end_time_s: float
+    v2x_dropout_prob: float = 0.65
+    sensor_dropout_prob: float = 0.35
+
+    def __post_init__(self) -> None:
+        st = _require_strict_float(self.start_time_s, "WirelessDropoutBurstSpec.start_time_s")
+        et = _require_strict_float(self.end_time_s, "WirelessDropoutBurstSpec.end_time_s")
+        vp = _require_strict_float(self.v2x_dropout_prob, "WirelessDropoutBurstSpec.v2x_dropout_prob")
+        sp = _require_strict_float(self.sensor_dropout_prob, "WirelessDropoutBurstSpec.sensor_dropout_prob")
+        if st < 0.0 or et <= st or not (0.0 <= vp < 1.0) or not (0.0 <= sp < 1.0):
+            raise ConfigValidationError("Invalid parameters in WirelessDropoutBurstSpec.", context=asdict(self))
 
 
 @dataclass(frozen=True)
@@ -409,7 +823,7 @@ class IncidentSpec:
 
 @dataclass(frozen=True)
 class ObservationConfig:
-    """Partial-observability radar, turn-indicator, budgeted V2X, and Kalman filter parameters."""
+    """Partial-observability radar, crosswalk sensor, budgeted V2X, Gilbert-Elliott, & Kalman parameters."""
 
     radar_range_m: float = 95.0
     pos_noise_std_m: float = 1.2
@@ -426,6 +840,14 @@ class ObservationConfig:
     kalman_process_pos_var: float = 0.60
     kalman_process_vel_var: float = 1.10
     intent_forgetting_rate: float = 0.04
+    crosswalk_pos_noise_std_m: float = 0.50
+    crosswalk_dropout_prob: float = 0.05
+    crosswalk_detection_accuracy: float = 0.94
+    v2x_ge_enabled: bool = False
+    v2x_ge_p_g2b: float = 0.05
+    v2x_ge_p_b2g: float = 0.35
+    v2x_ge_good_dropout_prob: float = 0.04
+    v2x_ge_bad_dropout_prob: float = 0.65
 
     def __post_init__(self) -> None:
         if _require_strict_float(self.radar_range_m, "ObservationConfig.radar_range_m") <= 0.0:
@@ -437,17 +859,28 @@ class ObservationConfig:
             "v2x_speed_noise_std_mps",
             "kalman_process_pos_var",
             "kalman_process_vel_var",
+            "crosswalk_pos_noise_std_m",
         ):
             if _require_strict_float(getattr(self, fname), f"ObservationConfig.{fname}") <= 0.0:
                 raise ConfigValidationError(f"ObservationConfig.{fname} must be > 0.")
-        for pname in ("sensor_dropout_prob", "v2x_dropout_prob", "intent_forgetting_rate"):
+        for pname in (
+            "sensor_dropout_prob",
+            "v2x_dropout_prob",
+            "intent_forgetting_rate",
+            "crosswalk_dropout_prob",
+            "v2x_ge_p_g2b",
+            "v2x_ge_p_b2g",
+            "v2x_ge_good_dropout_prob",
+            "v2x_ge_bad_dropout_prob",
+        ):
             pval = _require_strict_float(getattr(self, pname), f"ObservationConfig.{pname}")
             if pval < 0.0 or pval >= 1.0:
                 raise ConfigValidationError(f"ObservationConfig.{pname} must lie in [0, 1), got {pval}.")
-        for acc_name in ("turn_sensor_accuracy", "v2x_turn_accuracy"):
+        for acc_name in ("turn_sensor_accuracy", "v2x_turn_accuracy", "crosswalk_detection_accuracy"):
             aval = _require_strict_float(getattr(self, acc_name), f"ObservationConfig.{acc_name}")
             if aval <= 0.0 or aval > 1.0:
                 raise ConfigValidationError(f"ObservationConfig.{acc_name} must lie in (0, 1], got {aval}.")
+        _require_strict_bool(self.v2x_ge_enabled, "ObservationConfig.v2x_ge_enabled")
         if _require_strict_int(self.v2x_max_delay_steps, "ObservationConfig.v2x_max_delay_steps") < 0:
             raise ConfigValidationError("ObservationConfig.v2x_max_delay_steps must be >= 0.")
         if _require_strict_int(self.v2x_budget_per_step, "ObservationConfig.v2x_budget_per_step") < 0:
@@ -475,6 +908,9 @@ class DBNConfig:
     bic_penalty_weight: float = 0.50
     inference_device: ComputeDevice = "cpu"
     require_calibrated: bool = True
+    weaving_offset_max_s: float = 6.0
+    crosswalk_hazard_weight: float = 1.25
+    friction_hazard_weight: float = 0.65
 
     def __post_init__(self) -> None:
         get_model_preset(self.model_preset)
@@ -509,11 +945,17 @@ class DBNConfig:
             )
         if _require_strict_float(self.bic_penalty_weight, "DBNConfig.bic_penalty_weight") <= 0.0:
             raise ConfigValidationError("DBNConfig.bic_penalty_weight must be > 0.")
+        if _require_strict_float(self.weaving_offset_max_s, "DBNConfig.weaving_offset_max_s") <= 0.0:
+            raise ConfigValidationError("DBNConfig.weaving_offset_max_s must be > 0.")
+        if _require_strict_float(self.crosswalk_hazard_weight, "DBNConfig.crosswalk_hazard_weight") < 0.0:
+            raise ConfigValidationError("DBNConfig.crosswalk_hazard_weight must be >= 0.")
+        if _require_strict_float(self.friction_hazard_weight, "DBNConfig.friction_hazard_weight") < 0.0:
+            raise ConfigValidationError("DBNConfig.friction_hazard_weight must be >= 0.")
 
 
 @dataclass(frozen=True)
 class ControlConfig:
-    """Factored Damped Max-Sum, spillback backpressure, Eco-Glide, routing, and safety parameters."""
+    """Factored Damped Max-Sum, 2D Conflict-Cell Weaving, CBF Safety Shield, & Max-Pressure parameters."""
 
     maxsum_iterations: int = 5
     maxsum_damping: float = 0.50
@@ -539,6 +981,14 @@ class ControlConfig:
     idm_min_gap_m: float = 2.0
     uncertainty_safety_beta: float = 1.5
     zero_speed_deadzone_mps: float = 0.15
+    weaving_min_headway_s: float = 1.0
+    weaving_target_headway_s: float = 1.25
+    cbf_alpha: float = 1.4
+    cbf_conflict_margin_m: float = 1.8
+    crosswalk_yield_margin_m: float = 3.0
+    crosswalk_conflict_prob_threshold: float = 0.20
+    emergency_preempt_horizon_s: float = 10.0
+    max_pressure_min_green_s: float = 5.0
 
     def __post_init__(self) -> None:
         if _require_strict_int(self.maxsum_iterations, "ControlConfig.maxsum_iterations") < 1:
@@ -546,7 +996,7 @@ class ControlConfig:
         damp = _require_strict_float(self.maxsum_damping, "ControlConfig.maxsum_damping")
         if damp < 0.0 or damp >= 1.0:
             raise ConfigValidationError(f"ControlConfig.maxsum_damping must lie in [0, 1), got {damp}.")
-        for prob_field in ("spillback_threshold", "conflict_risk_threshold"):
+        for prob_field in ("spillback_threshold", "conflict_risk_threshold", "crosswalk_conflict_prob_threshold"):
             pv = _require_strict_float(getattr(self, prob_field), f"ControlConfig.{prob_field}")
             if pv <= 0.0 or pv >= 1.0:
                 raise ConfigValidationError(f"ControlConfig.{prob_field} must lie in (0, 1), got {pv}.")
@@ -562,6 +1012,9 @@ class ControlConfig:
             "reroute_flux_weight",
             "uncertainty_safety_beta",
             "zero_speed_deadzone_mps",
+            "cbf_conflict_margin_m",
+            "crosswalk_yield_margin_m",
+            "emergency_preempt_horizon_s",
         ):
             if _require_strict_float(getattr(self, nonneg_field), f"ControlConfig.{nonneg_field}") < 0.0:
                 raise ConfigValidationError(f"ControlConfig.{nonneg_field} must be >= 0.")
@@ -575,6 +1028,10 @@ class ControlConfig:
             "max_decel_mps2",
             "idm_time_headway_s",
             "idm_min_gap_m",
+            "weaving_min_headway_s",
+            "weaving_target_headway_s",
+            "cbf_alpha",
+            "max_pressure_min_green_s",
         ):
             if _require_strict_float(getattr(self, pos_field), f"ControlConfig.{pos_field}") <= 0.0:
                 raise ConfigValidationError(f"ControlConfig.{pos_field} must be > 0.")
@@ -589,6 +1046,10 @@ class ControlConfig:
             )
         if self.max_decel_mps2 < self.comfort_decel_mps2:
             raise ConfigValidationError("ControlConfig.max_decel_mps2 must be >= comfort_decel_mps2.")
+        if self.weaving_target_headway_s < self.weaving_min_headway_s:
+            raise ConfigValidationError(
+                "ControlConfig.weaving_target_headway_s must be >= weaving_min_headway_s."
+            )
 
 
 @dataclass(frozen=True)
@@ -614,6 +1075,8 @@ class TrainConfig:
     loss_w_spillback: float = 1.00
     loss_w_smooth: float = 0.15
     loss_w_l1: float = 0.02
+    loss_w_weaving_offset: float = 0.45
+    loss_w_clearance: float = 0.35
     dag_temp_start: float = 1.0
     dag_temp_end: float = 0.15
     early_stopping_patience: int = 8
@@ -651,6 +1114,8 @@ class TrainConfig:
             "loss_w_spillback",
             "loss_w_smooth",
             "loss_w_l1",
+            "loss_w_weaving_offset",
+            "loss_w_clearance",
         ):
             if _require_strict_float(getattr(self, wname), f"TrainConfig.{wname}") < 0.0:
                 raise ConfigValidationError(f"TrainConfig.{wname} must be >= 0.")
@@ -668,13 +1133,19 @@ class TrainConfig:
 
 @dataclass(frozen=True)
 class ScenarioConfig:
-    """Complete SUMO urban network, HCM demand regime, warmup/cohort/drain, and noise spec."""
+    """Complete SUMO multi-city network, traffic regime, junction control mode, ped/event, & noise spec."""
 
     scenario_id: str
     network_id: str
     net_xml_path: str
     poly_xml_path: str | None = None
+    city_name: str = "grid"
     sumo_backend: SumoBackend = "libsumo"
+    traffic_regime: TrafficRegime = "pure_av_no_peds"
+    junction_control_mode: JunctionControlMode = "regulated"
+    av_share: float = 1.0
+    pedestrian_rate_per_min: float = 0.0
+    jaywalk_prob: float = 0.0
     step_length_s: float = 0.5
     warmup_duration_s: float = 60.0
     cohort_duration_s: float = 240.0
@@ -683,8 +1154,14 @@ class ScenarioConfig:
     asymmetric_rush_wave: bool = False
     asymmetric_wave_fraction: float = 0.55
     min_od_euclidean_dist_m: float = 200.0
+    od_gravity_beta_per_s: float = 0.012
     is_ood_regime: bool = False
     incidents: tuple[IncidentSpec, ...] = ()
+    curb_deliveries: tuple[CurbDeliverySpec, ...] = ()
+    emergency_vehicles: tuple[EmergencyVehicleSpec, ...] = ()
+    wireless_bursts: tuple[WirelessDropoutBurstSpec, ...] = ()
+    weather: WeatherSpec = WeatherSpec()
+    pedestrian: PedestrianConfig = PedestrianConfig()
     vehicle_types: tuple[VehicleTypeSpec, ...] = DEFAULT_VEHICLE_TYPES
     observation: ObservationConfig = ObservationConfig()
 
@@ -692,18 +1169,55 @@ class ScenarioConfig:
         _require_non_empty_str(self.scenario_id, "ScenarioConfig.scenario_id")
         _require_non_empty_str(self.network_id, "ScenarioConfig.network_id")
         _require_non_empty_str(self.net_xml_path, "ScenarioConfig.net_xml_path")
+        _require_non_empty_str(self.city_name, "ScenarioConfig.city_name")
         if self.poly_xml_path is not None:
             _require_non_empty_str(self.poly_xml_path, "ScenarioConfig.poly_xml_path")
         if self.sumo_backend not in ("libsumo", "traci"):
             raise ConfigValidationError(
                 f"Invalid ScenarioConfig.sumo_backend={self.sumo_backend!r}; expected 'libsumo' or 'traci'."
             )
+        if self.traffic_regime not in TRAFFIC_REGIMES:
+            raise ConfigValidationError(
+                f"Invalid ScenarioConfig.traffic_regime={self.traffic_regime!r}; expected {list(TRAFFIC_REGIMES)}."
+            )
+        if self.junction_control_mode not in JUNCTION_CONTROL_MODES:
+            raise ConfigValidationError(
+                f"Invalid ScenarioConfig.junction_control_mode={self.junction_control_mode!r}; "
+                f"expected {list(JUNCTION_CONTROL_MODES)}."
+            )
+
+        av_sh = _require_strict_float(self.av_share, "ScenarioConfig.av_share")
+        ped_rate = _require_strict_float(self.pedestrian_rate_per_min, "ScenarioConfig.pedestrian_rate_per_min")
+        jw_prob = _require_strict_float(self.jaywalk_prob, "ScenarioConfig.jaywalk_prob")
+        if av_sh < 0.0 or av_sh > 1.0:
+            raise ConfigValidationError(f"ScenarioConfig.av_share must lie in [0, 1], got {av_sh}.")
+        if ped_rate < 0.0:
+            raise ConfigValidationError(
+                f"ScenarioConfig.pedestrian_rate_per_min must be >= 0, got {ped_rate}."
+            )
+        if jw_prob < 0.0 or jw_prob >= 1.0:
+            raise ConfigValidationError(f"ScenarioConfig.jaywalk_prob must lie in [0, 1), got {jw_prob}.")
+
+        if self.traffic_regime == "pure_av_no_peds":
+            if abs(av_sh - 1.0) > 1e-6 or ped_rate > 1e-9 or jw_prob > 1e-9:
+                raise ConfigValidationError(
+                    "traffic_regime='pure_av_no_peds' requires av_share=1.0, pedestrian_rate_per_min=0.0, and jaywalk_prob=0.0.",
+                    context={"av_share": av_sh, "pedestrian_rate_per_min": ped_rate, "jaywalk_prob": jw_prob},
+                )
+        elif self.traffic_regime == "pure_av_with_peds":
+            if abs(av_sh - 1.0) > 1e-6 or ped_rate <= 0.0:
+                raise ConfigValidationError(
+                    "traffic_regime='pure_av_with_peds' requires av_share=1.0 and pedestrian_rate_per_min > 0.0.",
+                    context={"av_share": av_sh, "pedestrian_rate_per_min": ped_rate},
+                )
+
         dt = _require_strict_float(self.step_length_s, "ScenarioConfig.step_length_s")
         warmup = _require_strict_float(self.warmup_duration_s, "ScenarioConfig.warmup_duration_s")
         cohort = _require_strict_float(self.cohort_duration_s, "ScenarioConfig.cohort_duration_s")
         drain = _require_strict_float(self.drain_duration_s, "ScenarioConfig.drain_duration_s")
         rate = _require_strict_float(self.demand_rate_veh_per_s, "ScenarioConfig.demand_rate_veh_per_s")
-        if dt <= 0.0 or cohort <= 0.0 or warmup < 0.0 or drain < 0.0 or rate <= 0.0:
+        grav_beta = _require_strict_float(self.od_gravity_beta_per_s, "ScenarioConfig.od_gravity_beta_per_s")
+        if dt <= 0.0 or cohort <= 0.0 or warmup < 0.0 or drain < 0.0 or rate <= 0.0 or grav_beta < 0.0:
             raise ConfigValidationError("Invalid timing or demand parameters in ScenarioConfig.", context=asdict(self))
         _require_strict_bool(self.asymmetric_rush_wave, "ScenarioConfig.asymmetric_rush_wave")
         _require_strict_bool(self.is_ood_regime, "ScenarioConfig.is_ood_regime")
@@ -712,6 +1226,14 @@ class ScenarioConfig:
             raise ConfigValidationError("ScenarioConfig.asymmetric_wave_fraction must lie in [0, 1].")
         if _require_strict_float(self.min_od_euclidean_dist_m, "ScenarioConfig.min_od_euclidean_dist_m") < 0.0:
             raise ConfigValidationError("ScenarioConfig.min_od_euclidean_dist_m must be >= 0.")
+
+        if self.traffic_regime == "mixed_human_av_peds" and self.vehicle_types == DEFAULT_VEHICLE_TYPES and av_sh < 1.0:
+            object.__setattr__(
+                self,
+                "vehicle_types",
+                build_regime_vehicle_types("mixed_human_av_peds", av_share=av_sh),
+            )
+
         if not self.vehicle_types:
             raise ConfigValidationError("ScenarioConfig.vehicle_types cannot be empty.")
         share_sum = sum(vt.share for vt in self.vehicle_types)
@@ -719,6 +1241,12 @@ class ScenarioConfig:
             raise ConfigValidationError(
                 f"ScenarioConfig.vehicle_types shares must sum to 1.0, got {share_sum}.",
                 context={"share_sum": share_sum},
+            )
+        auto_share_sum = sum(vt.share for vt in self.vehicle_types if vt.is_autonomous)
+        if abs(auto_share_sum - av_sh) > 1e-3:
+            raise ConfigValidationError(
+                f"ScenarioConfig.vehicle_types autonomous share sum ({auto_share_sum:.4f}) != av_share ({av_sh:.4f}).",
+                context={"autonomous_share_sum": auto_share_sum, "av_share": av_sh},
             )
 
     @property
@@ -1007,19 +1535,29 @@ def file_sha256(path: Path | str) -> str:
 
 __all__ = [
     "ControlConfig",
+    "CurbDeliverySpec",
     "DBNConfig",
     "DEFAULT_VEHICLE_TYPES",
+    "EmergencyVehicleSpec",
     "ExperimentConfig",
+    "HUMAN_DRIVER_VEHICLE_TYPES",
     "IncidentSpec",
+    "MIXED_50_50_VEHICLE_TYPES",
     "MODEL_PRESETS",
     "ModelPresetSpec",
     "ObservationConfig",
+    "PURE_AV_VEHICLE_TYPES",
+    "PedestrianConfig",
     "ScenarioConfig",
     "TEST_SEEDS",
     "TRAIN_SEEDS",
     "TrainConfig",
     "VAL_SEEDS",
     "VehicleTypeSpec",
+    "WeatherCondition",
+    "WeatherSpec",
+    "WirelessDropoutBurstSpec",
+    "build_regime_vehicle_types",
     "config_sha256",
     "config_to_dict",
     "dataclass_from_strict_dict",
