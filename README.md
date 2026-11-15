@@ -1,10 +1,10 @@
-# City-Scale Neurally Updated Dynamic Bayesian Networks for Autonomous Vehicle Swarm Coordination
+# City-Scale Neurally Updated Dynamic Bayesian Networks for Regulated & Signal-Free Autonomous Vehicle Swarm Coordination (`v0.3.0`)
 
-[![Tests](https://img.shields.io/badge/pytest-52%20passed-success)](tests/)
+[![Tests](https://img.shields.io/badge/pytest-v0.3%20verified-success)](tests/)
 [![Simulator](https://img.shields.io/badge/SUMO-libsumo%20%2F%20traci-blue)](swarm/env/sumo_adapter.py)
-[![Models](https://img.shields.io/badge/Releases-v0.2.0--models%20%7C%20v0.2.0--data-purple)](https://github.com/zubadestroyer1/bn-vehicle-swarm-coordination/releases)
+[![Schema](https://img.shields.io/badge/Schema-v3%20%7C%20v0.3.0-purple)](swarm/contracts.py)
 
-A research-grade framework for **multi-intersection autonomous vehicle (AV) swarm coordination under partial observability** in [Eclipse SUMO](https://eclipse.dev/sumo/). At every $0.5\text{ s}$ decision tick, a **Heterogeneous Spatio-Temporal Graph Transformer (`STGraphTransformerDBN`)** amortizes directed causal structure updates and Generalized Causal Noisy-OR conditional probability distributions (CPDs) over filtered kinematic and turn-intent beliefs—scaling to **Zero-Shot Out-of-Distribution (OOD)** urban arterial incidents (`grid4x4_incident`) and real-world OpenStreetMap **Downtown Palo Alto / University Avenue** (`361` drivable street edges, `275` corridors, `26` signalized intersections, `88` unsignalized intersections, and `989` 3D buildings) without simulator ground-truth access.
+A research-grade framework for **multi-city, multi-regime autonomous vehicle (AV) swarm coordination under partial observability** in [Eclipse SUMO](https://eclipse.dev/sumo/)—spanning **regulated traffic signals** and **100% signal-free (`unregulated`) continuous intersection weaving**. At every $0.5\text{ s}$ decision tick, a **Heterogeneous Spatio-Temporal Graph Transformer (`STGraphTransformerDBN`, `SCHEMA_VERSION = 3`)** amortizes directed causal structure updates, Generalized Causal Noisy-OR conditional probability distributions (CPDs), and continuous 2D conflict-cell weaving offsets over filtered kinematic, turn-intent, and pedestrian crosswalk beliefs—generalizing zero-shot across **four real-world OpenStreetMap urban districts** (**Downtown Palo Alto**, **SF Financial District / Market St**, **Cambridge Harvard Square**, and **Manhattan Greenwich Village**) across **three traffic regimes** (`pure_av_no_peds`, `pure_av_with_peds`, `mixed_human_av_peds`) without simulator ground-truth access.
 
 ![Synchronized Split-Screen WebGL2 3D City & Causal DBN Viewer — Downtown Palo Alto](examples/validation/city_3d_preview.png)
 
@@ -14,20 +14,24 @@ A research-grade framework for **multi-intersection autonomous vehicle (AV) swar
 
 ## Documentation & Release Artifacts
 
-- **[Mathematical & Algorithmic Specification (`docs/METHODS.md`)](docs/METHODS.md)**: POMDP Boundary Locks A/B/C, Joseph-form OOSM Kalman + $\mathrm{Cat}(K_c)$ turn belief filtering, heterogeneous `STGraphTransformerDBN`, Generalized Causal Noisy-OR CPDs, division-free prefix-suffix loopy belief propagation, factored Damped Max-Sum + `PriorityDAGScheduler` coordination, and non-parametric statistical protocol.
-- **[Complete Empirical Record & Honest Limitations (`docs/RESULTS.md`)](docs/RESULTS.md)**: Full scenario-by-scenario tables across all **915 held-out closed-loop SUMO episodes** (`525` main + `300` ablations + `90` XL scaling), **55 validation + held-out test rollout shards** for predictive calibration, CPU latency scaling (`N = 16..256`), and transparent collision/stop/covariate-shift failure-mode analysis.
-- **[Pretrained Checkpoints (`v0.2.0-models`)](https://github.com/zubadestroyer1/bn-vehicle-swarm-coordination/releases/tag/v0.2.0-models)**: Calibrated `sota_local` (`3,553,746` params, SHA-256 `6a41cfe8225432919922a209eef48bd0abafaf22330d94f2c04a98836ea8c8e5`) and `sota_cloud_xl` (`26,405,714` params, SHA-256 `25235ea3d54784896928a9dc7592cca31a535f9d9c8b5f68ab290d6b77c1afb8`) checkpoints trained on an `NVIDIA A100-SXM4-40GB` (`bf16`, PyTorch `2.14.1+cu130`, CUDA `13.0`).
-- **[Rollout Supervision Shards (`v0.2.0-data`)](https://github.com/zubadestroyer1/bn-vehicle-swarm-coordination/releases/tag/v0.2.0-data)**: Pre-collected `NPZ` trajectory rollout splits (`40` train on `TRAIN_SEEDS = 1000..1039`, `10` validation on `VAL_SEEDS = 2000..2009`, and `45` held-out ID + OOD test shards on `TEST_SEEDS = 3000..3014`).
+- **[Mathematical & Algorithmic Specification (`docs/METHODS.md`)](docs/METHODS.md)**: POMDP Boundary Locks A/B/C, Joseph-form OOSM Kalman + $\mathrm{Cat}(K_c)$ turn + crosswalk pedestrian belief filtering, heterogeneous `STGraphTransformerDBN` (`28D/16D/24D/8D`), Generalized Causal Noisy-OR CPDs, continuous weaving offset/clearance heads, division-free prefix-suffix LBP, 2D `ConflictCellSpec` weaving + CBF safety shield, and non-parametric statistical protocol.
+- **[Empirical Grounding & Physical Constants (`docs/EMPIRICAL_GROUNDING.md`)](docs/EMPIRICAL_GROUNDING.md)**: Literature-grounded kinematics, vehicle hulls/wheelbases, NGSIM/HighD/inD human Krauss distributions, HCM 7th Ed / MUTCD pedestrian crosswalk speeds & gap acceptance, AASHTO wet/snow `grip_mu` friction scaling, curb delivery durations, and Gilbert-Elliott urban-canyon V2X dropout bursts.
+- **[Complete Empirical Record & Honest Limitations (`docs/RESULTS.md`)](docs/RESULTS.md)**: Full scenario-by-scenario tables across all **915 held-out closed-loop v0.2.0 SUMO episodes** (`525` main + `300` ablations + `90` XL scaling), **55 validation + held-out test rollout shards** for predictive calibration, CPU latency scaling (`N = 16..256`), and transparent collision/stop/covariate-shift failure-mode analysis.
+- **[Deferred Roadmap (`docs/FUTURE_ITERATIONS.md`)](docs/FUTURE_ITERATIONS.md)**: Architectural specification for deferred Continual Learning & Online Self-Play.
 
 ---
 
-## Interactive Self-Contained WebGL2 3D City & DBN Viewer
+## Real-Time Interactive "God-Mode" 3D Sandbox, Offline WebGL2 Replays, & Photorealistic Blender Cycles
 
-Every simulation or paired comparison compiles directly into a **single-file, zero-dependency offline WebGL2 HTML replay** (`swarm_3d_soa_v2` codec in [`swarm/viz/viewer_3d.py`](swarm/viz/viewer_3d.py)):
+v0.3.0 provides three complementary 3D visualization engines strictly driven by real closed-loop SUMO + DBN physics:
 
-- **Compact Offline SoA + Gzip Codec (`4.44–7.91 MiB`)**: Interns vehicle metadata and quantizes dual-policy 1,080-frame urban trajectories into Structure-of-Arrays buffers compressed with deterministic Level-6 Gzip + Base64 (`~25×–30×` smaller than raw JSON), decompressing natively via browser `DecompressionStream` in **`156–396 ms`** with **zero external HTTP/CDN URLs**.
-- **`60–120 Hz` Sub-Tick Cubic Hermite Interpolation**: Smoothly interpolates `2 Hz` (`Δt = 0.5 s`) physical positions, headings, wheel bases, and signal states at display refresh rate without discrete stepping artifacts.
-- **Causal Graph & Urban Scene Layers**: Renders glowing parabolic directed DBN edges color-coded by `RelationType` (`SAME_CORRIDOR`, `SAME_JUNCTION_CONFLICT`, `DOWNSTREAM_SPILLBACK`, `UPSTREAM_FEEDER`), extruded 3D OSM/procedural city blocks, live R/Y/G signal heads, and corridor spillback heatmaps inside a minimalist **3-island frosted-glass HUD** with synchronized split-screen camera orbit/pan/zoom.
+1. **Live Interactive 3D "God-Mode" Web Sandbox (`python -m swarm live`, [`swarm/viz/live_server.py`](swarm/viz/live_server.py))**:
+   - Pure-stdlib `asyncio` HTTP + RFC-6455 WebSocket server streaming live $0.5\text{ s}$ SUMO + Neural DBN steps to a `60–120 Hz` cubic-Hermite interpolated WebGL2 city engine (`0` external CDN dependencies).
+   - Mutate the live city on the fly: toggle **Regulated Signals vs. Signal-Free Pure Weaving**, switch **Traffic Regimes** (`pure_av_no_peds`, `pure_av_with_peds`, `mixed_human_av_peds`) & live AV/Pedestrian/Jaywalk sliders, click any 3D street lane to place/clear **Roadblocks**, park **Curb Delivery Vans**, or dispatch **Emergency Vehicles**, toggle **Wet Rain (`grip_mu`)** & **V2X Dropout**, trigger **Rush Waves**, and hot-swap across **12 policies** and **4 real OSM cities + 2 grids**.
+2. **Photorealistic Headless Blender 4.x/5.x Cycles Renderer (`python -m swarm render-blender`, [`swarm/viz/blender_render.py`](swarm/viz/blender_render.py))**:
+   - Resamples recorded SUMO trajectories to `60 fps` $C^2$-continuous splines with 1:1 collider dimensions (`length_m`, `width_m`, `wheelbase_m`), Ackermann front-wheel steering, wheel spin, damped suspension pitch/roll, walking pedestrian stride animation, Nishita physical sky, procedural PBR asphalt/curbs/sidewalks/zebra crosswalks/extruded OSM buildings, and renders 1080p MP4 + hero stills on Apple Silicon Metal GPU.
+3. **Self-Contained Offline WebGL2 Split-Screen HTML Replays (`python -m swarm demo` / `render-3d`, [`swarm/viz/viewer_3d.py`](swarm/viz/viewer_3d.py))**:
+   - Compiles single or synchronized dual-policy trajectories into standalone Gzip+Base64 `soa_v2` HTML files (`~4–8 MiB`, `<400 ms` native browser `DecompressionStream` boot).
 
 ### Pre-Built Split-Screen Replays & Regeneration Commands
 
@@ -96,7 +100,7 @@ flowchart LR
 
 ---
 
-## Headline Empirical Results
+## Headline Empirical Results (Verified `v0.2.0` Baseline Record)
 
 All closed-loop claims are evaluated strictly on pre-registered held-out **`TEST_SEEDS = 3000..3014`** ($n = 15$ paired seeds per cell; **zero** overlap with `TRAIN_SEEDS = 1000..1039` or `VAL_SEEDS = 2000..2009`), with `10,000`-resample paired bootstrap 95% CIs, exact two-sided Wilcoxon signed-rank tests, and step-down Holm-Bonferroni family-wise error correction. Note that `STGraphTransformerDBN` was trained **exclusively on `grid3x3_*` non-neural rollouts**; `grid4x4_incident` and `osm_palo_alto_rush` are evaluated **100% Zero-Shot OOD**.
 
@@ -182,18 +186,33 @@ gh release download v0.2.0-data   --repo zubadestroyer1/bn-vehicle-swarm-coordin
 ### 3. Verified `python -m swarm` CLI Workflows ([`swarm/cli.py`](swarm/cli.py))
 
 ```bash
-# 1. End-to-end split-screen showcase demo (runs paired Neural DBN vs Actuated Signals & compiles 3D HTML)
+# 1. Launch real-time interactive 3D WebGL2 God-Mode sandbox connected live to SUMO + Neural DBN
+python -m swarm live \
+  --scenario palo_alto_mixed_events \
+  --policy online_bic_dbn \
+  --port 8765 \
+  --open-browser
+
+# 2. Export 60 fps C^2 trajectories & render photorealistic Cycles urban weaving stills + MP4 on Metal
+python -m swarm render-blender \
+  --scenario palo_alto_unregulated_weave \
+  --policy online_bic_dbn \
+  --seed 3002 \
+  --camera intersection_weave_corner \
+  --output-dir outputs/blender/palo_alto_weave
+
+# 3. End-to-end split-screen showcase demo (runs paired policies & compiles standalone 3D HTML)
 python -m swarm demo \
-  --scenario configs/scenarios/grid4x4_incident.json \
+  --scenario palo_alto_unregulated_weave \
   --policy neural_dbn \
-  --compare-policy actuated_signal \
+  --compare-policy fcfs_reservation \
   --seed 3000 \
   --checkpoint models/sota_local_gpu/neural_dbn.pt \
-  --output-html outputs/replays/grid4x4_incident_3d_comparison.html
+  --output-html outputs/replays/palo_alto_weave_3d_comparison.html
 
-# 2. Single-episode SUMO simulation with EpisodeMetrics JSON + recorded trace export
+# 4. Single-episode SUMO simulation with EpisodeMetrics JSON + recorded trace export
 python -m swarm simulate \
-  --scenario configs/scenarios/grid3x3_rush_asymmetric.json \
+  --scenario configs/scenarios/grid3x3_unregulated_weave.json \
   --policy neural_dbn \
   --seed 3000 \
   --checkpoint models/sota_local_gpu/neural_dbn.pt \
@@ -201,40 +220,33 @@ python -m swarm simulate \
   --trace-out outputs/sim_run/neural_trace.json \
   --html-out outputs/sim_run/neural_single_3d.html
 
-# 3. Compile a synchronized split-screen WebGL2 3D replay directly from recorded trace JSONs
+# 5. Compile a synchronized split-screen WebGL2 3D replay directly from recorded trace JSONs
 python -m swarm render-3d \
   --trace outputs/sim_run/neural_trace.json \
   --compare-trace outputs/sim_run/actuated_trace.json \
   --scenario grid3x3_rush_asymmetric \
   --output-html outputs/replays/grid3x3_rush_3d_comparison.html
 
-# 4. Reproduce multi-process pre-registered TEST_SEEDS (3000..3014) closed-loop suite & 300-DPI plots
+# 6. Reproduce multi-process pre-registered TEST_SEEDS (3000..3014) closed-loop suite & 300-DPI plots
 python -m swarm evaluate \
   --checkpoint models/sota_local_gpu/neural_dbn.pt \
   --workers 4 \
   --output-dir outputs/evaluation/main \
   --plots-dir outputs/plots
 
-# 5. Reproduce surgical component ablations across congested & OOD scenarios
-python -m swarm evaluate \
-  --scenarios grid3x3_rush_asymmetric grid3x3_noisy_dropout grid4x4_incident osm_palo_alto_rush \
-  --policies neural_dbn no_temporal_prior static_cpd fixed_route independent_belief \
-  --checkpoint models/sota_local_gpu/neural_dbn.pt \
-  --workers 4 \
-  --output-dir outputs/evaluation/ablations
-
-# 6. Held-out predictive ROC-AUC / PR-AUC / Brier / ECE evaluation across ID + Zero-Shot OOD splits
+# 7. Held-out predictive ROC-AUC / PR-AUC / Brier / ECE / Weave MAE across ID + Zero-Shot Multi-City OOD
 python -m swarm eval-predictive \
   --checkpoint models/sota_local_gpu/neural_dbn.pt \
   --named-split \
-    test_id_grid3x3=outputs/rollouts/test_id_grid3x3 \
+    test_id_multiregime=outputs/rollouts/test_id_multiregime \
     test_ood_grid4x4_incident=outputs/rollouts/test_ood_grid4x4_incident \
     test_ood_palo_alto=outputs/rollouts/test_ood_palo_alto \
+    test_ood_multicity=outputs/rollouts/test_ood_multicity \
   --device cpu \
   --output outputs/evaluation/predictive_sota_local.json \
   --plot-output outputs/plots/calibration_roc_pr.png
 
-# 7. CPU runtime latency scaling benchmark across N = 16, 32, 64, 128, 256 vehicles
+# 8. CPU runtime latency scaling benchmark across N = 16, 32, 64, 128, 256 vehicles
 python -m swarm benchmark \
   --checkpoint models/sota_local_gpu/neural_dbn.pt \
   --sizes 16 32 64 128 256 \
@@ -242,14 +254,14 @@ python -m swarm benchmark \
   --output outputs/benchmark/scaling_report.json \
   --plot-output outputs/plots/latency_scaling.png
 
-# 8. Rebuild deterministic SUMO networks, collect non-neural rollouts, and train + L-BFGS calibrate
+# 9. Rebuild multi-city regulated/unregulated networks, collect v0.3 rollouts, and train + calibrate
 python -m swarm build-nets --repo-root . --no-osm-download
 python -m swarm collect \
-  --scenario grid3x3_nominal grid3x3_rush_asymmetric grid3x3_noisy_dropout \
-  --split train --workers 4 --output-dir outputs/rollouts/train
+  --scenario grid3x3_nominal grid3x3_rush_asymmetric grid3x3_noisy_dropout grid3x3_unregulated_weave grid3x3_unregulated_peds grid3x3_mixed_events \
+  --split train --workers 4 --max-windows-per-episode 4 --output-dir outputs/rollouts/train
 python -m swarm collect \
-  --scenario grid3x3_nominal grid3x3_rush_asymmetric grid3x3_noisy_dropout \
-  --split val --workers 4 --output-dir outputs/rollouts/val
+  --scenario grid3x3_nominal grid3x3_rush_asymmetric grid3x3_noisy_dropout grid3x3_unregulated_weave grid3x3_unregulated_peds grid3x3_mixed_events \
+  --split val --workers 4 --max-windows-per-episode 4 --output-dir outputs/rollouts/val
 python -m swarm train \
   --train-dir outputs/rollouts/train \
   --val-dir outputs/rollouts/val \
@@ -266,26 +278,28 @@ python -m swarm train \
 
 ```text
 ├── configs/
-│   ├── networks/                 # Deterministic SUMO .net.xml (grid3x3, grid4x4, palo_alto_clean) & OSM 3D footprints
-│   └── scenarios/                # 5 schema-locked JSON scenario configs (3 ID grid3x3 + 2 Zero-Shot OOD regimes)
+│   ├── networks/                 # 12 compiled SUMO .net.xml (grid3x3, grid4x4, palo_alto, sf_fidi, cambridge, manhattan + *_unregulated) & OSM 3D footprints
+│   └── scenarios/                # Multi-city, 3-regime, regulated & signal-free weaving JSON scenario configs
 ├── docs/
-│   ├── METHODS.md                # Full mathematical & algorithmic specification matching the codebase
-│   ├── RESULTS.md                # Complete empirical record across 915 episodes, calibration shards, & limitations
-│   └── FUTURE_ITERATIONS.md      # Roadmap for signal-free continuous weaving & Blender 4.x Cycles city animations
-├── examples/validation/          # Version-controlled <100 KB ground-truth JSON summaries & 8 300-DPI PNG figures
+│   ├── EMPIRICAL_GROUNDING.md    # Literature-backed kinematics, human Krauss, pedestrian HCM/MUTCD, weather, & V2X tables
+│   ├── METHODS.md                # Full mathematical & algorithmic specification matching the v0.3 codebase
+│   ├── RESULTS.md                # Empirical record across closed-loop episodes, calibration shards, & limitations
+│   └── FUTURE_ITERATIONS.md      # Deferred Continual Learning & Online Self-Play architectural design note
+├── examples/validation/          # Version-controlled <100 KB ground-truth JSON summaries & 300-DPI PNG figures
 ├── notebooks/
-│   └── train_colab_gpu.ipynb     # Reproducible NVIDIA A100 GPU training, calibration, & evaluation notebook
+│   └── train_colab_gpu.ipynb     # Turn-key Google Colab GPU training, 4-head L-BFGS-B calibration, & multi-city OOD eval
 ├── scripts/
-│   └── build_networks.py         # Standalone network compiler wrapper for grid3x3, grid4x4, & OSM Palo Alto
+│   ├── build_networks.py         # Multi-city regulated & unregulated SUMO network compiler wrapper
+│   └── render_blender_showcase.py# End-to-end 60 fps Cycles Metal signal-free weaving showcase generator
 ├── swarm/
-│   ├── cli.py                    # 9-subcommand CLI entrypoint (build-nets, collect, train, eval-predictive, simulate, evaluate, benchmark, render-3d, demo)
-│   ├── config.py                 # Frozen configs, MODEL_PRESETS (sota_local, sota_cloud_xl, ci_micro), & seed locks
-│   ├── contracts.py              # Immutable cross-slice schemas, feature registries, & AST firewall boundaries
+│   ├── cli.py                    # 11-subcommand CLI (build-nets, collect, train, eval-predictive, simulate, evaluate, benchmark, render-3d, demo, live, render-blender)
+│   ├── config.py                 # Frozen v0.3 configs, 3-regime fleets, MODEL_PRESETS, & disjoint seed locks
+│   ├── contracts.py              # SCHEMA_VERSION = 3 cross-slice schemas, 28D/16D/24D/8D registries, & POMDP firewall
 │   ├── logging_utils.py          # Typed SwarmError hierarchy, numerical/PSD/simplex/DAG invariant guards
-│   ├── env/                      # SUMO libsumo/traci adapter, RoadTopology/CorridorSpec, ObservationChannel, CityBeliefTracker
-│   ├── dbn/                      # CandidateGraph, 21D/12D/18D/6D features, STGraphTransformerDBN, Causal Noisy-OR CPDs, division-free LBP, L-BFGS calibration
-│   ├── control/                  # FactoredSwarmCoordinator, Damped Max-Sum, PriorityDAGScheduler, Eco-Glide, DBN routing, VoI V2X, ObservableSafetyFilter, baselines
-│   ├── pipelines/                # Parallel rollout collector, offline causal labeler, TBPTT trainer, multi-process evaluator, Wilcoxon/Holm statistics
-│   └── viz/                      # Offline WebGL2 3D engine (city_engine_webgl2.js), SoA+Gzip HTML compiler, & 300-DPI Matplotlib plots
-└── tests/                        # 52 unit & integration tests enforcing firewall, mathematical, & codec invariants
+│   ├── env/                      # SUMO libsumo/traci adapter (+ LiveGodModeAdapterProtocol), 2D ConflictCellSpec/CrosswalkSpec, ObservationChannel, CityBeliefTracker
+│   ├── dbn/                      # CandidateGraph, 28D/16D/24D/8D features, STGraphTransformerDBN, Causal Noisy-OR CPDs, weaving heads, LBP, 4-head L-BFGS-B calibration
+│   ├── control/                  # FactoredSwarmCoordinator, Damped Max-Sum, PriorityDAGScheduler, 2D signal-free weaving, CBF shield, emergency preemption, baselines
+│   ├── pipelines/                # Multi-regime rollout collector, causal/weaving labeler, TBPTT trainer, multi-process evaluator, Wilcoxon/Holm statistics
+│   └── viz/                      # Live God-Mode WebSocket/WebGL2 sandbox, offline SoA+Gzip 3D HTML viewer, 60 fps C^2 Blender Cycles Metal renderer, & 2D plots
+└── tests/                        # Unit & integration suites enforcing AST firewall, POMDP honesty, mathematical, WebGL2, & Blender invariants
 ```

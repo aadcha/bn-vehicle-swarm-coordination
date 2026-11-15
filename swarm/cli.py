@@ -1,15 +1,17 @@
-"""Fail-loud command-line entrypoint for ``bn-vehicle-swarm-coordination``.
+"""Fail-loud command-line entrypoint for ``bn-vehicle-swarm-coordination`` (v0.3.0).
 
-Exposes 9 publication-grade pipeline commands:
-1. ``build-nets``      — Generate procedural 3x3/4x4 urban grids & Downtown Palo Alto OSM networks + scenario JSONs.
-2. ``collect``         — Collect leak-free mixed-policy SUMO rollouts + offline causal future supervision shards.
-3. ``train``           — Train ``STGraphTransformerDBN`` via unrolled BPTT + Boundary Lock B L-BFGS calibration.
-4. ``eval-predictive`` — Evaluate held-out ID & Zero-Shot OOD predictive structure/delay ROC-AUC, PR-AUC, & ECE.
-5. ``simulate``        — Execute one seeded SUMO episode with optional trace recording & offline WebGL2 3D HTML.
-6. ``evaluate``        — Run multi-process paired statistical evaluation (10,000-resample CIs + exact Wilcoxon).
-7. ``benchmark``       — Run warmed CPU DBN structure-update & LBP latency scaling benchmark across N=16..256.
-8. ``render-3d``       — Build self-contained offline WebGL2 3D City & DBN HTML viewer (single or split-screen).
-9. ``demo``            — End-to-end single/split-screen SUMO simulation + interactive 3D HTML replay generator.
+Exposes 11 publication-grade pipeline commands:
+1.  ``build-nets``      — Generate procedural 3x3/4x4 urban grids & 4 real OSM city regulated + signal-free networks + scenarios.
+2.  ``collect``         — Collect leak-free multi-city / multi-regime SUMO rollouts + offline causal supervision shards.
+3.  ``train``           — Train ``STGraphTransformerDBN`` via unrolled BPTT + Boundary Lock B 4-head L-BFGS-B calibration.
+4.  ``eval-predictive`` — Evaluate held-out ID & Zero-Shot Multi-City OOD predictive ROC-AUC, PR-AUC, ECE, & weave offset MAE.
+5.  ``simulate``        — Execute one seeded SUMO episode with optional trace recording & offline WebGL2 3D HTML.
+6.  ``evaluate``        — Run multi-process paired statistical evaluation (10,000-resample CIs + exact Wilcoxon).
+7.  ``benchmark``       — Run warmed CPU DBN structure-update & LBP latency scaling benchmark across N=16..256.
+8.  ``render-3d``       — Build self-contained offline WebGL2 3D City & DBN HTML viewer (single or split-screen).
+9.  ``demo``            — End-to-end single/split-screen SUMO simulation + interactive 3D HTML replay generator.
+10. ``live``            — Launch real-time interactive 3D WebGL2 God-Mode sandbox connected live to SUMO + Neural DBN.
+11. ``render-blender``  — Export 60 fps C^2 trajectories & render photorealistic Cycles urban weaving stills + MP4 on Metal.
 """
 
 from __future__ import annotations
@@ -107,10 +109,13 @@ def _atomic_write_json(path: Path, payload: Any) -> Path:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the top-level ``swarm`` CLI argument parser and all 9 subcommands."""
+    """Construct the top-level ``swarm`` CLI argument parser and all 11 subcommands."""
     parser = argparse.ArgumentParser(
         prog="swarm",
-        description="City-scale autonomous vehicle swarm coordination via neurally updated DBNs in SUMO.",
+        description=(
+            "Multi-city regulated & signal-free autonomous vehicle swarm coordination "
+            "via neurally updated Dynamic Bayesian Networks in SUMO."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
@@ -131,13 +136,13 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. build-nets
     p_nets = sub.add_parser(
         "build-nets",
-        help="Build procedural 3x3/4x4 SUMO urban grids & Downtown Palo Alto OSM networks + scenarios.",
+        help="Build procedural 3x3/4x4 urban grids & 4 real OSM city regulated + signal-free networks + scenarios.",
     )
     p_nets.add_argument("--repo-root", type=Path, default=Path("."), help="Repository root directory.")
     p_nets.add_argument(
         "--no-osm-download",
         action="store_true",
-        help="Require cached Palo Alto OSM XML rather than querying OpenStreetMap API.",
+        help="Require cached multi-city OSM XML extracts rather than querying Overpass/OpenStreetMap API.",
     )
     p_nets.add_argument(
         "--no-write-scenarios",
@@ -260,7 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scenarios",
         nargs="+",
         default=None,
-        help="Scenario JSON paths or canonical IDs (defaults to all 5 canonical scenarios).",
+        help="Scenario JSON paths or canonical IDs (defaults to all canonical multi-city scenarios).",
     )
     p_eval.add_argument(
         "--policies",
@@ -367,6 +372,129 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output self-contained 3D HTML path.",
     )
     p_demo.add_argument("--allow-ci-micro", action="store_true", help="Allow ci_micro preset (unit tests only).")
+
+    # 10. live
+    p_live = sub.add_parser(
+        "live",
+        help="Launch real-time interactive 3D WebGL2 God-Mode sandbox connected live to SUMO + Neural DBN.",
+    )
+    p_live.add_argument(
+        "--scenario",
+        default="palo_alto_mixed_events",
+        help="Initial scenario JSON path or canonical scenario ID.",
+    )
+    p_live.add_argument(
+        "--policy",
+        default="neural_dbn",
+        choices=tuple(sorted(POLICY_NAMES)),
+        help="Initial swarm coordination policy.",
+    )
+    p_live.add_argument("--checkpoint", type=Path, default=None, help="Optional calibrated neural DBN checkpoint.")
+    p_live.add_argument("--host", default="127.0.0.1", help="HTTP/WebSocket bind host.")
+    p_live.add_argument("--port", type=int, default=8765, help="HTTP/WebSocket bind port (0 for OS ephemeral port).")
+    p_live.add_argument("--backend", choices=("libsumo", "traci"), default="libsumo", help="SUMO backend.")
+    p_live.add_argument("--seed", type=int, default=3000, help="Initial deterministic episode seed.")
+    p_live.add_argument("--repo-root", type=Path, default=None, help="Optional repository root override.")
+    p_live.add_argument("--open-browser", action="store_true", help="Automatically open the viewer URL in a browser.")
+    p_live.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional finite step budget before clean server shutdown (useful for smoke/integration checks).",
+    )
+
+    # 11. render-blender
+    p_bl = sub.add_parser(
+        "render-blender",
+        help="Export 60 fps C^2 trajectories & render photorealistic Cycles urban weaving stills + MP4 on Metal.",
+    )
+    p_bl.add_argument(
+        "--trace",
+        type=Path,
+        default=None,
+        help="Existing EpisodeTraceRecorder JSON path (if omitted, runs a live episode for --scenario).",
+    )
+    p_bl.add_argument(
+        "--scenario",
+        default=None,
+        help="Scenario JSON path or canonical ID (used to simulate if --trace omitted or resolve network XML).",
+    )
+    p_bl.add_argument(
+        "--policy",
+        default=None,
+        choices=tuple(sorted(POLICY_NAMES)),
+        help="Policy when simulating without --trace (defaults to neural_dbn if --checkpoint given, else online_bic_dbn).",
+    )
+    p_bl.add_argument("--seed", type=int, default=3000, help="Episode seed when simulating without --trace.")
+    p_bl.add_argument("--checkpoint", type=Path, default=None, help="Optional calibrated neural DBN checkpoint.")
+    p_bl.add_argument("--backend", choices=("libsumo", "traci"), default=None, help="SUMO backend override.")
+    p_bl.add_argument(
+        "--duration-s",
+        type=float,
+        default=None,
+        help="Optional cohort duration override in seconds when simulating without --trace.",
+    )
+    p_bl.add_argument("--allow-ci-micro", action="store_true", help="Allow ci_micro preset (unit tests only).")
+    p_bl.add_argument("--net-xml", type=Path, default=None, help="Explicit SUMO .net.xml path override.")
+    p_bl.add_argument("--poly-xml", type=Path, default=None, help="Optional SUMO/OSM .poly.xml buildings path override.")
+    p_bl.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Destination directory for rendered Cycles stills, 60 fps MP4, and render_manifest JSON.",
+    )
+    p_bl.add_argument(
+        "--export-package-out",
+        type=Path,
+        default=None,
+        help="Optional output path to persist the 60 fps C^2 Blender export JSON package.",
+    )
+    p_bl.add_argument(
+        "--export-only",
+        action="store_true",
+        help="Export the 60 fps Blender package JSON without invoking headless Blender Cycles.",
+    )
+    p_bl.add_argument(
+        "--camera",
+        default="intersection_weave_corner",
+        choices=(
+            "intersection_weave_corner",
+            "intersection_overhead_angle",
+            "street_chase_weave",
+            "city_hero_orbit",
+        ),
+        help="Cinematic camera rig preset.",
+    )
+    p_bl.add_argument("--fps", type=int, default=60, help="Target C^2 trajectory resampling FPS.")
+    p_bl.add_argument(
+        "--clip-duration-s",
+        type=float,
+        default=10.0,
+        help="Target peak-weaving clip duration in seconds (pass <=0 to export full trace).",
+    )
+    p_bl.add_argument("--t-start-s", type=float, default=None, help="Optional explicit clip start time (s).")
+    p_bl.add_argument("--t-end-s", type=float, default=None, help="Optional explicit clip end time (s).")
+    p_bl.add_argument("--width", type=int, default=1920, help="Render width in pixels.")
+    p_bl.add_argument("--height", type=int, default=1080, help="Render height in pixels.")
+    p_bl.add_argument("--samples", type=int, default=48, help="Cycles animation path-tracing samples per frame.")
+    p_bl.add_argument("--still-samples", type=int, default=96, help="Cycles hero still path-tracing samples.")
+    p_bl.add_argument(
+        "--time-of-day",
+        default="golden_afternoon",
+        choices=("golden_afternoon", "crisp_daylight", "dusk_twilight"),
+        help="Nishita physical sky lighting preset.",
+    )
+    p_bl.add_argument(
+        "--weather",
+        default=None,
+        choices=("dry", "wet"),
+        help="Optional asphalt surface override ('dry' or 'wet' rain-slicked reflections).",
+    )
+    p_bl.add_argument("--show-dbn-arcs", action="store_true", help="Render translucent 3D Neural DBN causal arcs.")
+    p_bl.add_argument("--no-video", action="store_true", help="Skip rendering the 60 fps H.264 MP4 animation.")
+    p_bl.add_argument("--no-stills", action="store_true", help="Skip rendering high-resolution PNG hero stills.")
+    p_bl.add_argument("--save-blend", action="store_true", help="Save the generated .blend scene file in --output-dir.")
+    p_bl.add_argument("--blender-bin", type=Path, default=None, help="Explicit path to Blender 4.x/5.x executable.")
 
     return parser
 
@@ -531,12 +659,15 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
         write_city_3d_viewer(scene, trace_data, args.html_out)
 
     _LOG.info(
-        "Simulated %s | policy=%s seed=%d -> mean_total_delay=%.2fs throughput=%.1f veh/h",
+        "Simulated %s | regime=%s ctrl=%s policy=%s seed=%d -> mean_total_delay=%.2fs throughput=%.1f veh/h nonstop_weave=%.2f",
         scenario.scenario_id,
+        scenario.traffic_regime,
+        scenario.junction_control_mode,
         args.policy,
         args.seed,
         metrics.cohort_mean_total_delay_s,
         metrics.throughput_veh_per_hr,
+        metrics.weaving_nonstop_traversal_rate,
     )
     return 0
 
@@ -717,6 +848,160 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_live(args: argparse.Namespace) -> int:
+    from .viz.live_server import run_live_server
+
+    summary = run_live_server(
+        scenario=args.scenario,
+        policy_name=args.policy,
+        checkpoint_path=args.checkpoint,
+        host=args.host,
+        port=args.port,
+        sumo_backend=args.backend,
+        seed=args.seed,
+        repo_root=args.repo_root,
+        open_browser=bool(args.open_browser),
+        max_steps=args.max_steps,
+    )
+    _LOG.info(
+        "Stopped live God-Mode server at %s (scenario=%s, policy=%s, steps_streamed=%d)",
+        summary["url"],
+        summary["scenario_id"],
+        summary["policy_name"],
+        summary["steps_streamed"],
+    )
+    return 0
+
+
+def _cmd_render_blender(args: argparse.Namespace) -> int:
+    from .viz.blender_export import BlenderExportConfig, export_blender_package
+    from .viz.blender_render import BlenderRenderConfig, render_blender_scene
+    from .viz.trace_recorder import load_trace_json
+
+    resolved_scenario: ScenarioConfig | None = None
+    if args.trace is not None:
+        trace_payload: dict[str, Any] = load_trace_json(args.trace)
+        if args.scenario is not None:
+            resolved_scenario = _resolve_scenario_arg(args.scenario, backend_override=args.backend)
+        elif args.net_xml is None:
+            scen_id = trace_payload.get("scenario_id")
+            if not isinstance(scen_id, str) or not scen_id:
+                raise ConfigValidationError(
+                    "render-blender requires --scenario or --net-xml when --trace lacks scenario_id."
+                )
+            resolved_scenario = _resolve_scenario_arg(scen_id, backend_override=args.backend)
+    else:
+        if args.scenario is None:
+            raise ConfigValidationError(
+                "render-blender requires either --trace or --scenario to simulate an episode."
+            )
+        resolved_scenario = _resolve_scenario_arg(args.scenario, backend_override=args.backend)
+        if args.duration_s is not None:
+            resolved_scenario = replace(
+                resolved_scenario,
+                warmup_duration_s=min(resolved_scenario.warmup_duration_s, 20.0),
+                cohort_duration_s=float(args.duration_s),
+                drain_duration_s=min(resolved_scenario.drain_duration_s, 45.0),
+            )
+        policy = args.policy or ("neural_dbn" if args.checkpoint is not None else "online_bic_dbn")
+        preset = "ci_micro" if args.allow_ci_micro else "sota_local"
+        if args.checkpoint is not None:
+            from .dbn.updater import load_dbn_checkpoint
+
+            ckpt_file = (
+                args.checkpoint / "neural_dbn.pt"
+                if args.checkpoint.is_dir() and (args.checkpoint / "neural_dbn.pt").is_file()
+                else args.checkpoint
+            )
+            bundle = load_dbn_checkpoint(ckpt_file, require_calibrated=True, device="cpu")
+            preset = bundle.model.preset_name
+
+        exp_cfg = ExperimentConfig(
+            scenario=resolved_scenario,
+            dbn=DBNConfig(model_preset=preset),  # type: ignore[arg-type]
+            control=ControlConfig(),
+        )
+        _, raw_trace = run_single_episode(
+            exp_cfg=exp_cfg,
+            policy_name=policy,
+            seed=args.seed,
+            checkpoint_path=args.checkpoint,
+            allow_ci_micro=bool(args.allow_ci_micro),
+            record_trace=True,
+        )
+        if raw_trace is None:
+            raise ConfigValidationError("render-blender simulation produced no trajectory trace.")
+        trace_payload = raw_trace
+
+    if args.net_xml is not None:
+        net_xml_path = args.net_xml.expanduser().resolve()
+        poly_xml_path = args.poly_xml.expanduser().resolve() if args.poly_xml is not None else None
+    elif resolved_scenario is not None:
+        net_xml_path, poly_xml_path = resolved_scenario.resolve_paths(must_exist=True)
+        if args.poly_xml is not None:
+            poly_xml_path = args.poly_xml.expanduser().resolve()
+    else:
+        raise ConfigValidationError("render-blender could not resolve --net-xml.")
+
+    clip_dur = float(args.clip_duration_s) if args.clip_duration_s is not None and args.clip_duration_s > 0.0 else None
+    export_cfg = BlenderExportConfig(
+        target_fps=args.fps,
+        t_start_s=args.t_start_s,
+        t_end_s=args.t_end_s,
+        clip_duration_s=clip_dur,
+        include_dbn_arcs=bool(args.show_dbn_arcs),
+    )
+    out_dir = args.output_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pkg_out_path = args.export_package_out
+    if pkg_out_path is None and bool(args.export_only):
+        pkg_out_path = out_dir / "blender_package_60fps.json"
+
+    scen_dict = asdict(resolved_scenario) if resolved_scenario is not None else None
+    package = export_blender_package(
+        trace_payload,
+        net_xml_path=net_xml_path,
+        poly_xml_path=poly_xml_path,
+        config=export_cfg,
+        scenario_config=scen_dict,
+        output_json_path=pkg_out_path,
+    )
+    if bool(args.export_only):
+        _LOG.info(
+            "Exported 60 fps Blender package (%d frames) to %s",
+            package["frame_count"],
+            pkg_out_path,
+        )
+        return 0
+
+    render_cfg = BlenderRenderConfig(
+        camera_preset=args.camera,  # type: ignore[arg-type]
+        resolution_x=args.width,
+        resolution_y=args.height,
+        samples=args.samples,
+        still_samples=args.still_samples,
+        render_video=not bool(args.no_video),
+        render_stills=not bool(args.no_stills),
+        weather_override=args.weather,
+        time_of_day=args.time_of_day,  # type: ignore[arg-type]
+        show_dbn_arcs=bool(args.show_dbn_arcs),
+        save_blend_file=bool(args.save_blend),
+        blender_executable=str(args.blender_bin) if args.blender_bin is not None else None,
+    )
+    manifest = render_blender_scene(
+        pkg_out_path if pkg_out_path is not None else package,
+        out_dir,
+        config=render_cfg,
+    )
+    _LOG.info(
+        "Rendered Blender Cycles showcase (%s) into %s in %.2fs",
+        args.camera,
+        out_dir,
+        float(manifest.get("total_subprocess_wall_s", 0.0)),
+    )
+    return 0
+
+
 @fail_loud_entrypoint(_resolve_error_report_dir)
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute the ``swarm`` CLI with fail-loud crash diagnostics."""
@@ -735,6 +1020,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "benchmark": _cmd_benchmark,
         "render-3d": _cmd_render_3d,
         "demo": _cmd_demo,
+        "live": _cmd_live,
+        "render-blender": _cmd_render_blender,
     }
     handler = dispatch.get(args.command)
     if handler is None:
