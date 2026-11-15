@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .live_server import LiveGodModeServer, run_live_server
 from .plots_2d import (
     POLICY_COLORS,
     POLICY_LABELS,
@@ -32,6 +33,7 @@ from .viewer_3d import (
 
 __all__ = [
     "EpisodeTraceRecorder",
+    "LiveGodModeServer",
     "PAYLOAD_FORMAT_VERSION",
     "POLICY_COLORS",
     "POLICY_LABELS",
@@ -49,6 +51,7 @@ __all__ = [
     "plot_paired_forest",
     "plot_scenario_comparison",
     "render_publication_plots",
+    "run_live_server",
     "synthesize_procedural_blocks_for_scene",
     "triangulate_polygon_2d",
     "unpack_viewer_payload",

@@ -58,7 +58,10 @@
     const frames = new Array(pFrames.length);
 
     for (let f = 0; f < pFrames.length; f++) {
-      const [t, vCols, eCols, hCols, tlsVals, pollV, kArr] = pFrames[f];
+      const pf = pFrames[f];
+      const [t, vCols, eCols, hCols, tlsVals, pollV, kArr] = pf;
+      const pCols = pf.length > 7 ? pf[7] : null;
+      const closedS = pf.length > 8 ? pf[8] : null;
       const vehicles = [];
       if (vCols && vCols.length > 0) {
         const [vIdx, xCm, yCm, yawMr, vCms, aCms, corrS, sBits, dPm, psiPm, stdCm] = vCols;
@@ -70,9 +73,15 @@
           const vm = vehMeta[vIdx[i]];
           const sb = sBits[i];
           const dp = hasD ? dPm[i] * 0.001 : 0.0;
+          const vtStr = strings[vm[1]] || "";
+          const vtLow = vtStr.toLowerCase();
+          const isAv = vm.length > 5 ? Boolean(vm[5]) : vtLow.indexOf("human") !== 0;
+          const isEm = vm.length > 6 ? Boolean(vm[6]) : vtLow.indexOf("emerg") >= 0;
           vehicles.push({
             id: vm[0],
-            vtype: strings[vm[1]],
+            vtype: vtStr,
+            is_av: isAv,
+            is_emerg: isEm,
             x: xCm[i] * 0.01,
             y: yCm[i] * 0.01,
             yaw: yawMr[i] * 0.001,
@@ -93,6 +102,28 @@
             psi: hasPsi ? psiPm[i] * 0.001 : 0.0,
             r_score: 0.0,
           });
+        }
+      }
+      const pedestrians = [];
+      if (pCols && pCols.length >= 6) {
+        const [pSidx, pxCm, pyCm, pyawMr, pvCms, pFlags] = pCols;
+        for (let i = 0, n = pSidx.length; i < n; i++) {
+          const fb = pFlags[i] | 0;
+          pedestrians.push({
+            id: strings[pSidx[i]] || String(i),
+            x: pxCm[i] * 0.01,
+            y: pyCm[i] * 0.01,
+            yaw: pyawMr[i] * 0.001,
+            v: pvCms[i] * 0.01,
+            jaywalk: Boolean(fb & 1),
+            in_crosswalk: Boolean(fb & 2),
+          });
+        }
+      }
+      const closed_lanes = [];
+      if (closedS && closedS.length > 0) {
+        for (let i = 0; i < closedS.length; i++) {
+          closed_lanes.push(strings[closedS[i]]);
         }
       }
       const dbn_edges = [];
@@ -132,15 +163,26 @@
       for (let i = 0; i < v2x_polls.length; i++) {
         v2x_polls[i] = vehMeta[pollV[i]][0];
       }
+      const activePeds = kArr.length > 10 ? kArr[10] : pedestrians.length;
+      const avVeh = kArr.length > 11 ? kArr[11] : vehicles.length;
+      const gripMu = kArr.length > 12 ? kArr[12] : 0.85;
+      const sigFree = kArr.length > 13 ? Boolean(kArr[13]) : false;
       frames[f] = {
         t,
         vehicles,
+        pedestrians,
+        closed_lanes,
+        grip_mu: gripMu,
+        signal_free: sigFree,
         dbn_edges,
         corridor_heat,
         tls,
         v2x_polls,
         kpi: {
           active_veh: kArr[0],
+          av_veh: avVeh,
+          human_veh: Math.max(0, kArr[0] - avVeh),
+          active_peds: activePeds,
           halted_veh: kArr[1],
           mean_speed_mps: kArr[2],
           active_edges: kArr[3],
@@ -150,6 +192,8 @@
           cum_emerg_brakes: kArr[7],
           cum_reroutes: kArr[8],
           dbn_ms: kArr[9],
+          grip_mu: gripMu,
+          signal_free: sigFree,
         },
       };
     }
@@ -418,10 +462,66 @@
   // 3. Vehicle Palette: Cyan-Teal (#22d3ee) -> Soft Gold (#fbbf24) -> Coral (#f43f5e)
   // ===========================================================================
 
-  function writeVehicleColorRGB(outArr, offset, vMps, dPost, modeInt) {
+  function classifyVehicleArchetype(vtype, lenM, isAvHint, isEmergHint) {
+    const vt = String(vtype || "").toLowerCase();
+    const isEmerg = Boolean(isEmergHint) || vt.indexOf("emerg") >= 0 || vt.indexOf("ambulance") >= 0 || vt.indexOf("fire") >= 0;
+    const isAv = vt.indexOf("human") === 0 ? false : (isAvHint !== undefined ? Boolean(isAvHint) : true);
+    if (isEmerg) {
+      return { classKind: 4, isVan: 1, isAv: isAv ? 1 : 0, isEmerg: 1, heightM: 2.38 };
+    }
+    if (vt.indexOf("bus") >= 0 || lenM >= 9.0) {
+      return { classKind: 3, isVan: 1, isAv: isAv ? 1 : 0, isEmerg: 0, heightM: 3.02 };
+    }
+    if (vt.indexOf("van") >= 0 || vt.indexOf("delivery") >= 0 || vt.indexOf("truck") >= 0 || lenM >= 5.5) {
+      return { classKind: 2, isVan: 1, isAv: isAv ? 1 : 0, isEmerg: 0, heightM: 2.36 };
+    }
+    if (!isAv) {
+      return { classKind: 5, isVan: 0, isAv: 0, isEmerg: 0, heightM: 1.50 };
+    }
+    if (vt.indexOf("suv") >= 0) {
+      return { classKind: 1, isVan: 0, isAv: 1, isEmerg: 0, heightM: 1.68 };
+    }
+    return { classKind: 0, isVan: 0, isAv: 1, isEmerg: 0, heightM: 1.48 };
+  }
+
+  function writeVehicleColorRGB(outArr, offset, vMps, dPost, modeInt, isAv, isEmerg, classKind) {
+    if (isEmerg || classKind === 4) {
+      outArr[offset] = 0.95;
+      outArr[offset + 1] = 0.96;
+      outArr[offset + 2] = 0.99;
+      return;
+    }
+
     const speedStress = 1.0 - Math.max(0.0, Math.min(1.0, (vMps - 0.7) / 9.8));
     const postStress = Math.max(0.0, Math.min(1.0, dPost * 1.15));
     let s = Math.max(speedStress * 0.88, postStress * 0.86);
+
+    if (isAv === 0 || classKind === 5) {
+      // Human-driven Krauss cars: neutral architectural slate-silver -> warm bronze when delayed
+      const hs = Math.max(0.0, Math.min(1.0, s));
+      outArr[offset] = 0.54 + (0.84 - 0.54) * hs;
+      outArr[offset + 1] = 0.59 + (0.53 - 0.59) * hs;
+      outArr[offset + 2] = 0.67 + (0.36 - 0.67) * hs;
+      return;
+    }
+
+    if (classKind === 3) {
+      // Transit bus: municipal cobalt-silver modulated by delay stress
+      const bs = Math.max(0.0, Math.min(1.0, s * 0.7));
+      outArr[offset] = 0.34 + 0.42 * bs;
+      outArr[offset + 1] = 0.60 - 0.10 * bs;
+      outArr[offset + 2] = 0.86 - 0.32 * bs;
+      return;
+    }
+
+    if (classKind === 2) {
+      // Delivery van: clean titanium-sand commercial finish
+      const vs = Math.max(0.0, Math.min(1.0, s * 0.8));
+      outArr[offset] = 0.72 + 0.20 * vs;
+      outArr[offset + 1] = 0.74 - 0.16 * vs;
+      outArr[offset + 2] = 0.76 - 0.38 * vs;
+      return;
+    }
 
     if (modeInt === 0 && vMps > 1.8) {
       // GO_WAVE: crisp cyan-teal bias
@@ -491,6 +591,7 @@
   uniform vec3 u_sceneCenter;
   uniform float u_fogScale;
   uniform float u_occludeRadius;
+  uniform float u_wetness;
   uniform int u_passMode;
 
   out vec4 fragColor;
@@ -631,10 +732,15 @@
     vec3 ambient = mix(vec3(0.24, 0.28, 0.36), vec3(0.52, 0.60, 0.72), hemi);
     vec3 lit = base * (ambient + 0.66 * ndotl);
 
-    // Subtle twilight sheen on asphalt lanes & junctions
+    // Subtle twilight sheen on asphalt lanes & junctions (boosted cleanly when wet/rain mu < 0.75)
     if (matKind > 0.35 && matKind < 0.45 && N.z > 0.9) {
-      float spec = pow(max(dot(N, H), 0.0), 28.0);
-      lit += vec3(0.035, 0.050, 0.075) * spec;
+      float wet = clamp(u_wetness, 0.0, 1.0);
+      lit *= (1.0 - 0.22 * wet);
+      float specPow = mix(28.0, 74.0, wet);
+      float spec = pow(max(dot(N, H), 0.0), specPow);
+      float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.2);
+      lit += mix(vec3(0.035, 0.050, 0.075), vec3(0.16, 0.24, 0.36), wet) * spec;
+      lit += vec3(0.05, 0.09, 0.15) * fres * wet;
     }
 
     float dist = length(v_worldPos.xy - u_sceneCenter.xy);
@@ -653,7 +759,7 @@
 
   // Per-instance attributes (divisor = 1)
   layout(location = 3) in vec4 a_iPose;  // x, y, yaw, speed
-  layout(location = 4) in vec4 a_iDims;  // L, W, H, flags (bit0=isVan, bit1=isSelected)
+  layout(location = 4) in vec4 a_iDims;  // L, W, H, flags (bit0=isVan, bit1=isSelected, bit2=isAV, bit3=isEmerg)
   layout(location = 5) in vec4 a_iColor; // r, g, b, brakeIntensity
 
   uniform mat4 u_mvp;
@@ -664,17 +770,38 @@
   out float v_partId;
   out float v_brake;
   out float v_selected;
+  out float v_isAv;
+  out float v_isEmerg;
+  out float v_localY;
 
   void main() {
     int flags = int(a_iDims.w + 0.5);
     bool isVan = (flags & 1) != 0;
     v_selected = (flags & 2) != 0 ? 1.0 : 0.0;
+    bool isAv = (flags & 4) != 0;
+    bool isEmerg = (flags & 8) != 0;
+    v_isAv = isAv ? 1.0 : 0.0;
+    v_isEmerg = isEmerg ? 1.0 : 0.0;
+    v_localY = a_localPos.y;
 
     vec3 lp = a_localPos;
-    // Morph sedan cabin into full-length high-roof van greenhouse when isVan is set
+    // Morph sedan cabin into full-length high-roof van/bus greenhouse when isVan is set
     if (isVan && a_partId > 0.5 && a_partId < 1.5 && lp.z > 0.54) {
-      lp.x = lp.x < 0.0 ? max(-0.47, lp.x * 1.38) : min(0.32, lp.x * 1.25);
+      lp.x = lp.x < 0.0 ? max(-0.47, lp.x * 1.38) : min(0.34, lp.x * 1.28);
       lp.y *= 1.15;
+    }
+    // Part 5: Roof LiDAR puck (AV) vs Full Emergency Lightbar vs Hidden (Human car)
+    if (a_partId > 4.5) {
+      if (isEmerg) {
+        lp.x = lp.x * 0.95 + 0.08;
+        lp.y *= 1.05;
+      } else if (isAv) {
+        lp.x *= 0.58;
+        lp.y *= 0.36;
+        lp.z = 1.00 + (lp.z - 1.00) * 0.56;
+      } else {
+        lp = vec3(0.0, 0.0, 0.45);
+      }
     }
 
     vec3 scaled = vec3(lp.x * a_iDims.x, lp.y * a_iDims.y, lp.z * a_iDims.z);
@@ -715,11 +842,31 @@
   in float v_partId;
   in float v_brake;
   in float v_selected;
+  in float v_isAv;
+  in float v_isEmerg;
+  in float v_localY;
 
   uniform vec3 u_eyePos;
+  uniform float u_animTime;
   out vec4 fragColor;
 
   void main() {
+    // Part 5: Roof Emergency Red/Blue Strobe Bar OR Minimalist AV LiDAR Puck
+    if (v_partId > 4.5) {
+      if (v_isEmerg > 0.5) {
+        float phase = fract(u_animTime * 3.8);
+        bool leftSide = v_localY >= 0.0;
+        bool activeHalf = leftSide ? (phase < 0.5) : (phase >= 0.5);
+        vec3 baseSide = leftSide ? vec3(1.0, 0.13, 0.22) : vec3(0.14, 0.52, 1.0);
+        vec3 strobe = activeHalf ? baseSide : baseSide * 0.28;
+        fragColor = vec4(strobe, 1.0);
+        return;
+      }
+      vec3 Np = normalize(v_norm);
+      vec3 puck = mix(vec3(0.10, 0.15, 0.22), vec3(0.16, 0.84, 0.96), clamp(1.0 - abs(Np.z), 0.0, 1.0) * 0.72);
+      fragColor = vec4(puck, 1.0);
+      return;
+    }
     // Part 2: Warm-white LED headlight blades
     if (v_partId > 1.5 && v_partId < 2.5) {
       fragColor = vec4(0.98, 0.99, 1.0, 1.0);
@@ -1250,6 +1397,9 @@
     // 6. Full-Width Rear Ruby LED Tail/Brake Light Bar (partId = 3)
     pushBox(-0.508, -0.474, -0.44, 0.44, 0.39, 0.49, 3.0, true);
 
+    // 7. Roof Sensor Puck (AV) / Emergency Lightbar Pod (partId = 5)
+    pushBox(-0.14, 0.05, -0.32, 0.32, 1.00, 1.12, 5.0, true);
+
     const floatData = new Float32Array(verts);
     return {
       data: floatData,
@@ -1273,6 +1423,7 @@
 
   function buildStaticCityBuffers(scene) {
     const roadBuilder = new LitMeshBuilder(262144);
+    const signalInfraBuilder = new LitMeshBuilder(32768);
     const buildingBuilder = new LitMeshBuilder(524288);
 
     const b = scene.bounds;
@@ -1307,9 +1458,11 @@
       }
     }
 
-    // 3. Multi-lane rich dark asphalt + crisp sidewalk curbs
+    // 3. Multi-lane rich dark asphalt + crisp sidewalk curbs + pre-indexed raycast pick segments
     const lanes = scene.lanes || [];
     const laneById = new Map();
+    const laneMidpointById = new Map();
+    const lanePickSegments = [];
     const curbCol = [0.17, 0.22, 0.30, 1.0];
     const asphaltCol = [0.105, 0.132, 0.185, 1.0];
     for (let i = 0; i < lanes.length; i++) {
@@ -1317,6 +1470,69 @@
       laneById.set(ln.lane_id, ln);
       roadBuilder.pushRibbon2D(ln.shape, ln.width_m + 0.62, 0.025, curbCol, 0.4, false);
       roadBuilder.pushRibbon2D(ln.shape, ln.width_m * 0.985, 0.045, asphaltCol, 0.4, false);
+
+      const shp = ln.shape || [];
+      if (shp.length >= 2) {
+        let totalLen = 0.0;
+        for (let k = 0; k < shp.length - 1; k++) {
+          const ax = shp[k][0], ay = shp[k][1];
+          const bx = shp[k + 1][0], by = shp[k + 1][1];
+          const segLen = Math.hypot(bx - ax, by - ay);
+          if (segLen < 0.05) continue;
+          const yaw = Math.atan2(by - ay, bx - ax);
+          lanePickSegments.push({
+            laneId: ln.lane_id,
+            edgeId: ln.edge_id,
+            corridorId: ln.corridor_id || "",
+            laneIndex: ln.index | 0,
+            streetName: ln.street_name || ln.edge_id,
+            widthM: ln.width_m || 3.3,
+            lengthM: ln.length_m || segLen,
+            ax,
+            ay,
+            bx,
+            by,
+            segLen,
+            yaw,
+            shape: shp,
+          });
+          totalLen += segLen;
+        }
+        const halfTarget = 0.5 * totalLen;
+        let acc = 0.0;
+        let midX = shp[0][0], midY = shp[0][1];
+        let midYaw = Math.atan2(shp[1][1] - shp[0][1], shp[1][0] - shp[0][0]);
+        for (let k = 0; k < shp.length - 1; k++) {
+          const ax = shp[k][0], ay = shp[k][1];
+          const bx = shp[k + 1][0], by = shp[k + 1][1];
+          const segLen = Math.hypot(bx - ax, by - ay);
+          if (acc + segLen >= halfTarget || k === shp.length - 2) {
+            const frac = segLen > 1e-4 ? Math.max(0.0, Math.min(1.0, (halfTarget - acc) / segLen)) : 0.5;
+            midX = ax + (bx - ax) * frac;
+            midY = ay + (by - ay) * frac;
+            midYaw = Math.atan2(by - ay, bx - ax);
+            break;
+          }
+          acc += segLen;
+        }
+        const desc = {
+          laneId: ln.lane_id,
+          edgeId: ln.edge_id,
+          corridorId: ln.corridor_id || "",
+          laneIndex: ln.index | 0,
+          streetName: ln.street_name || ln.edge_id,
+          widthM: ln.width_m || 3.3,
+          lengthM: ln.length_m || totalLen,
+          midX,
+          midY,
+          midYaw,
+          shape: shp,
+        };
+        laneMidpointById.set(ln.lane_id, desc);
+        if (!laneMidpointById.has(ln.edge_id)) {
+          laneMidpointById.set(ln.edge_id, desc);
+        }
+      }
     }
 
     // 4. Triangulated junction asphalt boxes
@@ -1337,7 +1553,7 @@
       }
     }
 
-    // 5. Crisp lane dividers (shader UV-dashed white + warm amber center lines), stop bars, crosswalks, arrows
+    // 5. Crisp lane dividers (shader UV-dashed white + warm amber center lines), crosswalks, arrows
     const dividers = scene.lane_dividers || [];
     for (let i = 0; i < dividers.length; i++) {
       const dv = dividers[i];
@@ -1349,10 +1565,11 @@
       }
     }
 
+    // Stop bars go into signalInfraBuilder so toggling Signal-Free Pure Weaving hides stop-lines too
     const stopBars = scene.stop_bars || [];
     for (let i = 0; i < stopBars.length; i++) {
       const sb = stopBars[i];
-      roadBuilder.pushRibbon2D([sb.p0, sb.p1], 0.36, 0.072, [0.58, 0.66, 0.78, 1.0], 0.4, false);
+      signalInfraBuilder.pushRibbon2D([sb.p0, sb.p1], 0.36, 0.072, [0.58, 0.66, 0.78, 1.0], 0.4, false);
     }
 
     const crosswalks = scene.crosswalks || [];
@@ -1438,7 +1655,7 @@
       for (let p = 0; p < poles.length; p++) {
         const pl = poles[p];
         poleByEdge.set(pl.edge_id, pl);
-        roadBuilder.pushOrientedBox(
+        signalInfraBuilder.pushOrientedBox(
           pl.base_xy[0],
           pl.base_xy[1],
           0.0,
@@ -1457,13 +1674,12 @@
       for (let l = 0; l < links.length; l++) {
         const lk = links[l];
         const hx = lk.head_xyz[0], hy = lk.head_xyz[1], hz = lk.head_xyz[2];
-        roadBuilder.pushOrientedBox(hx, hy, hz - 0.30, hz + 0.30, lk.yaw_ccw_rad, 0.18, 0.26, housingCol, 0.4, 1.0);
+        signalInfraBuilder.pushOrientedBox(hx, hy, hz - 0.30, hz + 0.30, lk.yaw_ccw_rad, 0.18, 0.26, housingCol, 0.4, 1.0);
 
         let group = byInLane.get(lk.in_lane_id);
         if (!group) {
           const lnObj = laneById.get(lk.in_lane_id);
           const widthM = lnObj ? lnObj.width_m : 3.3;
-          // Incoming travel heading is opposite of signal face yaw
           const travelYaw = lk.yaw_ccw_rad - Math.PI;
           group = {
             tlsId: sig.tls_id,
@@ -1481,7 +1697,6 @@
         group.linkIndices.push(lk.link_index);
       }
 
-      // Draw sleek overhead cantilever mast arm from curbside pole out to farthest controlled lane head
       const groupsArr = Array.from(byInLane.values());
       for (let g = 0; g < groupsArr.length; g++) {
         signalLaneDescriptors.push(groupsArr[g]);
@@ -1503,7 +1718,7 @@
           const mx = 0.5 * (pl.base_xy[0] + farthest.cx);
           const my = 0.5 * (pl.base_xy[1] + farthest.cy);
           const armYaw = Math.atan2(farthest.cy - pl.base_xy[1], farthest.cx - pl.base_xy[0]);
-          roadBuilder.pushOrientedBox(mx, my, 5.42, 5.56, armYaw, 0.5 * maxDist + 0.15, 0.08, poleCol, 0.4, 1.0);
+          signalInfraBuilder.pushOrientedBox(mx, my, 5.42, 5.56, armYaw, 0.5 * maxDist + 0.15, 0.08, poleCol, 0.4, 1.0);
         }
       }
     }
@@ -1563,7 +1778,6 @@
       const cid = rEntries[i][0];
       const shapes = rEntries[i][1];
       if (!shapes || shapes.length === 0) continue;
-      // Pick outermost right/left lanes of the corridor for clean border glow
       const outerShapes = shapes.length > 1 ? [shapes[0], shapes[shapes.length - 1]] : [shapes[0]];
       corridorBorders.set(cid, outerShapes);
     }
@@ -1571,24 +1785,234 @@
     return {
       roadFloats: roadBuilder.data.subarray(0, roadBuilder.len),
       roadVertexCount: roadBuilder.vertexCount,
+      signalInfraFloats: signalInfraBuilder.data.subarray(0, signalInfraBuilder.len),
+      signalInfraVertexCount: signalInfraBuilder.vertexCount,
       buildingFloats: buildingBuilder.data.subarray(0, buildingBuilder.len),
       buildingVertexCount: buildingBuilder.vertexCount,
       signalLaneDescriptors,
       corridorBorders,
+      laneById,
+      laneMidpointById,
+      lanePickSegments,
+      conflictCells: scene.conflict_cells || [],
     };
   }
 
   // ===========================================================================
-  // 7. Zero-Allocation Pre-Indexed Vehicle Slot Table (60-120 Hz Interpolation)
+  // 7. Zero-Allocation Pre-Indexed Vehicle & Pedestrian Slot Tables (60-120 Hz)
   // ===========================================================================
 
-  function buildIndexedTrace(trace) {
+  function hashStringPhase(str) {
+    let h = 2166136261 >>> 0;
+    const s = String(str || "");
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return ((h & 1023) / 1024.0) * Math.PI * 2.0;
+  }
+
+  function createSlotRegistry() {
     const idToSlot = new Map();
     const slotIds = [];
     const slotVtypes = [];
     const slotIsVan = [];
+    const slotIsAv = [];
+    const slotIsEmerg = [];
+    const slotClassKind = [];
+    const slotHeightM = [];
 
-    // Fast zero-object-allocation path for @viz-codec's columnar Structure-of-Arrays (soa_v2) format
+    const pedIdToSlot = new Map();
+    const pedSlotIds = [];
+    const pedSlotPhase = [];
+
+    function ensureVehSlot(id, vtype, lenM, isAvHint, isEmergHint) {
+      let s = idToSlot.get(id);
+      if (s === undefined) {
+        s = slotIds.length;
+        idToSlot.set(id, s);
+        slotIds.push(id);
+        slotVtypes.push(vtype || "passenger");
+        const arch = classifyVehicleArchetype(vtype, lenM || 4.5, isAvHint, isEmergHint);
+        slotIsVan.push(arch.isVan);
+        slotIsAv.push(arch.isAv);
+        slotIsEmerg.push(arch.isEmerg);
+        slotClassKind.push(arch.classKind);
+        slotHeightM.push(arch.heightM);
+      } else if (isEmergHint && !slotIsEmerg[s]) {
+        slotIsEmerg[s] = 1;
+        slotClassKind[s] = 4;
+        slotIsVan[s] = 1;
+        slotHeightM[s] = 2.38;
+      }
+      return s;
+    }
+
+    function ensurePedSlot(pedId) {
+      let ps = pedIdToSlot.get(pedId);
+      if (ps === undefined) {
+        ps = pedSlotIds.length;
+        pedIdToSlot.set(pedId, ps);
+        pedSlotIds.push(pedId);
+        pedSlotPhase.push(hashStringPhase(pedId));
+      }
+      return ps;
+    }
+
+    return {
+      idToSlot,
+      slotIds,
+      slotVtypes,
+      slotIsVan,
+      slotIsAv,
+      slotIsEmerg,
+      slotClassKind,
+      slotHeightM,
+      pedIdToSlot,
+      pedSlotIds,
+      pedSlotPhase,
+      ensureVehSlot,
+      ensurePedSlot,
+    };
+  }
+
+  const EMPTY_I32 = new Int32Array(0);
+  const EMPTY_F32 = new Float32Array(0);
+  const EMPTY_I8 = new Int8Array(0);
+  const EMPTY_U8 = new Uint8Array(0);
+
+  function indexPlainFrameObject(f, reg) {
+    const vs = f.vehicles || [];
+    const n = vs.length;
+
+    const slot = n > 0 ? new Int32Array(n) : EMPTY_I32;
+    const x = n > 0 ? new Float32Array(n) : EMPTY_F32;
+    const y = n > 0 ? new Float32Array(n) : EMPTY_F32;
+    const yaw = n > 0 ? new Float32Array(n) : EMPTY_F32;
+    const v = n > 0 ? new Float32Array(n) : EMPTY_F32;
+    const L = n > 0 ? new Float32Array(n) : EMPTY_F32;
+    const W = n > 0 ? new Float32Array(n) : EMPTY_F32;
+    const dPost = n > 0 ? new Float32Array(n) : EMPTY_F32;
+    const psi = n > 0 ? new Float32Array(n) : EMPTY_F32;
+    const mode = n > 0 ? new Int8Array(n) : EMPTY_I8;
+    const brake = n > 0 ? new Uint8Array(n) : EMPTY_U8;
+
+    for (let i = 0; i < n; i++) {
+      const veh = vs[i];
+      const lenM = veh.L || 4.5;
+      const s = reg.ensureVehSlot(veh.id, veh.vtype, lenM, veh.is_av, veh.is_emerg);
+      slot[i] = s;
+      x[i] = veh.x;
+      y[i] = veh.y;
+      yaw[i] = veh.yaw;
+      v[i] = veh.v;
+      L[i] = lenM;
+      W[i] = veh.W || 1.85;
+      dPost[i] = veh.d_post || 0.0;
+      psi[i] = veh.psi || 0.0;
+      mode[i] = veh.mode !== undefined ? veh.mode : -1;
+      brake[i] = veh.brake ? 1 : 0;
+    }
+
+    const peds = f.pedestrians || [];
+    const pCount = peds.length;
+    const pedSlot = pCount > 0 ? new Int32Array(pCount) : EMPTY_I32;
+    const pedX = pCount > 0 ? new Float32Array(pCount) : EMPTY_F32;
+    const pedY = pCount > 0 ? new Float32Array(pCount) : EMPTY_F32;
+    const pedYaw = pCount > 0 ? new Float32Array(pCount) : EMPTY_F32;
+    const pedV = pCount > 0 ? new Float32Array(pCount) : EMPTY_F32;
+    const pedFlags = pCount > 0 ? new Uint8Array(pCount) : EMPTY_U8;
+    for (let p = 0; p < pCount; p++) {
+      const pd = peds[p];
+      pedSlot[p] = reg.ensurePedSlot(pd.id !== undefined ? pd.id : String(p));
+      pedX[p] = pd.x || 0.0;
+      pedY[p] = pd.y || 0.0;
+      pedYaw[p] = pd.yaw || 0.0;
+      pedV[p] = pd.v !== undefined ? pd.v : 1.2;
+      pedFlags[p] = (pd.jaywalk ? 1 : 0) | (pd.in_crosswalk ? 2 : 0);
+    }
+
+    const rawEdges = f.dbn_edges ? f.dbn_edges.slice() : [];
+    if (rawEdges.length > 1) {
+      rawEdges.sort((a, b) => (b.omega || 0.0) - (a.omega || 0.0));
+    }
+    const m = rawEdges.length;
+    const eSrc = m > 0 ? new Int32Array(m) : EMPTY_I32;
+    const eDst = m > 0 ? new Int32Array(m) : EMPTY_I32;
+    const eRel = m > 0 ? new Uint8Array(m) : EMPTY_U8;
+    const eOmega = m > 0 ? new Float32Array(m) : EMPTY_F32;
+    const eGamma = m > 0 ? new Float32Array(m) : EMPTY_F32;
+    let validEdges = 0;
+    for (let e = 0; e < m; e++) {
+      const ed = rawEdges[e];
+      const sSlot = reg.idToSlot.get(ed.src);
+      const dSlot = reg.idToSlot.get(ed.dst);
+      if (sSlot === undefined || dSlot === undefined) continue;
+      eSrc[validEdges] = sSlot;
+      eDst[validEdges] = dSlot;
+      eRel[validEdges] = Math.max(0, Math.min(3, ed.rel | 0));
+      eOmega[validEdges] = ed.omega || 0.0;
+      eGamma[validEdges] = ed.gamma !== undefined ? ed.gamma : ed.omega || 0.5;
+      validEdges++;
+    }
+
+    const heatArr = [];
+    if (f.corridor_heat) {
+      const hEntries = Object.entries(f.corridor_heat);
+      for (let h = 0; h < hEntries.length; h++) {
+        const cid = hEntries[h][0];
+        const hv = hEntries[h][1];
+        const spill = Math.max(hv.spill || 0.0, (hv.tail || 0.0) * 0.92);
+        if (spill > 0.35) {
+          heatArr.push({ cid, spill });
+        }
+      }
+    }
+
+    const gripMu = f.grip_mu !== undefined ? Number(f.grip_mu) : (f.kpi && f.kpi.grip_mu !== undefined ? Number(f.kpi.grip_mu) : 0.85);
+    const signalFree = Boolean(f.signal_free || (f.kpi && f.kpi.signal_free));
+
+    return {
+      raw: f,
+      t: Number(f.t) || 0.0,
+      n,
+      slot,
+      x,
+      y,
+      yaw,
+      v,
+      L,
+      W,
+      dPost,
+      psi,
+      mode,
+      brake,
+      pedCount: pCount,
+      pedSlot,
+      pedX,
+      pedY,
+      pedYaw,
+      pedV,
+      pedFlags,
+      closedLanes: Array.isArray(f.closed_lanes) ? f.closed_lanes : [],
+      gripMu,
+      signalFree,
+      edgeCount: validEdges,
+      eSrc,
+      eDst,
+      eRel,
+      eOmega,
+      eGamma,
+      heatArr,
+      tls: f.tls || {},
+      kpi: f.kpi || null,
+    };
+  }
+
+  function buildIndexedTrace(trace) {
+    const reg = createSlotRegistry();
+
+    // Fast zero-object-allocation path for columnar Structure-of-Arrays (soa_v2) format
     if (!Array.isArray(trace.frames) && trace.encoding === "soa_v2" && Array.isArray(trace.packed_frames)) {
       const strings = trace.strings || [];
       const vehMeta = trace.veh_meta || [];
@@ -1600,17 +2024,11 @@
         const id = vm[0];
         const vtype = strings[vm[1]] || "passenger";
         const lenM = vm[2] || 4.5;
-        idToSlot.set(id, s);
-        slotIds.push(id);
-        slotVtypes.push(vtype);
-        const vt = String(vtype).toLowerCase();
-        slotIsVan.push(lenM > 5.4 || vt.indexOf("van") >= 0 || vt.indexOf("truck") >= 0 || vt.indexOf("bus") >= 0 ? 1 : 0);
+        const vtLow = String(vtype).toLowerCase();
+        const isAv = vm.length > 5 ? Boolean(vm[5]) : vtLow.indexOf("human") !== 0;
+        const isEm = vm.length > 6 ? Boolean(vm[6]) : vtLow.indexOf("emerg") >= 0;
+        reg.ensureVehSlot(id, vtype, lenM, isAv, isEm);
       }
-
-      const emptyI32 = new Int32Array(0);
-      const emptyF32 = new Float32Array(0);
-      const emptyI8 = new Int8Array(0);
-      const emptyU8 = new Uint8Array(0);
 
       const indexedFrames = new Array(pFrames.length);
       for (let fIdx = 0; fIdx < pFrames.length; fIdx++) {
@@ -1621,11 +2039,13 @@
         const hCols = pf[3];
         const tlsVals = pf[4];
         const kArr = pf[6];
+        const pCols = pf.length > 7 ? pf[7] : null;
+        const closedS = pf.length > 8 ? pf[8] : null;
 
         let n = 0;
-        let slot = emptyI32, x = emptyF32, y = emptyF32, yaw = emptyF32, v = emptyF32;
-        let L = emptyF32, W = emptyF32, dPost = emptyF32, psi = emptyF32;
-        let mode = emptyI8, brake = emptyU8;
+        let slot = EMPTY_I32, x = EMPTY_F32, y = EMPTY_F32, yaw = EMPTY_F32, v = EMPTY_F32;
+        let L = EMPTY_F32, W = EMPTY_F32, dPost = EMPTY_F32, psi = EMPTY_F32;
+        let mode = EMPTY_I8, brake = EMPTY_U8;
 
         if (vCols && vCols.length > 0) {
           const vIdx = vCols[0];
@@ -1670,8 +2090,37 @@
           }
         }
 
+        let pedCount = 0;
+        let pedSlot = EMPTY_I32, pedX = EMPTY_F32, pedY = EMPTY_F32, pedYaw = EMPTY_F32, pedV = EMPTY_F32, pedFlags = EMPTY_U8;
+        if (pCols && pCols.length >= 6 && pCols[0].length > 0) {
+          const [pSidx, pxCm, pyCm, pyawMr, pvCms, pFl] = pCols;
+          pedCount = pSidx.length;
+          pedSlot = new Int32Array(pedCount);
+          pedX = new Float32Array(pedCount);
+          pedY = new Float32Array(pedCount);
+          pedYaw = new Float32Array(pedCount);
+          pedV = new Float32Array(pedCount);
+          pedFlags = new Uint8Array(pedCount);
+          for (let p = 0; p < pedCount; p++) {
+            const pid = strings[pSidx[p]] || String(p);
+            pedSlot[p] = reg.ensurePedSlot(pid);
+            pedX[p] = pxCm[p] * 0.01;
+            pedY[p] = pyCm[p] * 0.01;
+            pedYaw[p] = pyawMr[p] * 0.001;
+            pedV[p] = pvCms[p] * 0.01;
+            pedFlags[p] = pFl[p] & 3;
+          }
+        }
+
+        const closedLanes = [];
+        if (closedS && closedS.length > 0) {
+          for (let c = 0; c < closedS.length; c++) {
+            if (strings[closedS[c]]) closedLanes.push(strings[closedS[c]]);
+          }
+        }
+
         let validEdges = 0;
-        let eSrc = emptyI32, eDst = emptyI32, eRel = emptyU8, eOmega = emptyF32, eGamma = emptyF32;
+        let eSrc = EMPTY_I32, eDst = EMPTY_I32, eRel = EMPTY_U8, eOmega = EMPTY_F32, eGamma = EMPTY_F32;
         if (eCols && eCols.length > 0) {
           const eSrcCol = eCols[0];
           const eDstCol = eCols[1];
@@ -1718,8 +2167,16 @@
           }
         }
 
+        const activePeds = kArr && kArr.length > 10 ? kArr[10] : pedCount;
+        const avVeh = kArr && kArr.length > 11 ? kArr[11] : n;
+        const gripMu = kArr && kArr.length > 12 ? kArr[12] : 0.85;
+        const signalFree = kArr && kArr.length > 13 ? Boolean(kArr[13]) : false;
+
         const kpi = kArr && kArr.length >= 10 ? {
           active_veh: kArr[0],
+          av_veh: avVeh,
+          human_veh: Math.max(0, kArr[0] - avVeh),
+          active_peds: activePeds,
           halted_veh: kArr[1],
           mean_speed_mps: kArr[2],
           active_edges: kArr[3],
@@ -1729,6 +2186,8 @@
           cum_emerg_brakes: kArr[7],
           cum_reroutes: kArr[8],
           dbn_ms: kArr[9],
+          grip_mu: gripMu,
+          signal_free: signalFree,
         } : null;
 
         indexedFrames[fIdx] = {
@@ -1746,6 +2205,16 @@
           psi,
           mode,
           brake,
+          pedCount,
+          pedSlot,
+          pedX,
+          pedY,
+          pedYaw,
+          pedV,
+          pedFlags,
+          closedLanes,
+          gripMu,
+          signalFree,
           edgeCount: validEdges,
           eSrc,
           eDst,
@@ -1765,11 +2234,19 @@
       return {
         raw: trace,
         frames: indexedFrames,
-        numSlots: Math.max(1, slotIds.length),
-        idToSlot,
-        slotIds,
-        slotVtypes,
-        slotIsVan: new Uint8Array(slotIsVan),
+        numSlots: Math.max(1, reg.slotIds.length),
+        numPedSlots: Math.max(1, reg.pedSlotIds.length),
+        idToSlot: reg.idToSlot,
+        slotIds: reg.slotIds,
+        slotVtypes: reg.slotVtypes,
+        slotIsVan: reg.slotIsVan,
+        slotIsAv: reg.slotIsAv,
+        slotIsEmerg: reg.slotIsEmerg,
+        slotClassKind: reg.slotClassKind,
+        slotHeightM: reg.slotHeightM,
+        pedIdToSlot: reg.pedIdToSlot,
+        pedSlotIds: reg.pedSlotIds,
+        pedSlotPhase: reg.pedSlotPhase,
         tStart,
         tEnd,
         duration: Math.max(0.0, tEnd - tStart),
@@ -1778,117 +2255,9 @@
     }
 
     const frames = trace.frames || [];
-    const ensureSlot = (id, vtype, L) => {
-      let s = idToSlot.get(id);
-      if (s === undefined) {
-        s = slotIds.length;
-        idToSlot.set(id, s);
-        slotIds.push(id);
-        slotVtypes.push(vtype || "passenger");
-        const vt = String(vtype || "").toLowerCase();
-        slotIsVan.push(L > 5.4 || vt.indexOf("van") >= 0 || vt.indexOf("truck") >= 0 || vt.indexOf("bus") >= 0 ? 1 : 0);
-      }
-      return s;
-    };
-
     const indexedFrames = new Array(frames.length);
     for (let fIdx = 0; fIdx < frames.length; fIdx++) {
-      const f = frames[fIdx];
-      const vs = f.vehicles || [];
-      const n = vs.length;
-
-      const slot = new Int32Array(n);
-      const x = new Float32Array(n);
-      const y = new Float32Array(n);
-      const yaw = new Float32Array(n);
-      const v = new Float32Array(n);
-      const L = new Float32Array(n);
-      const W = new Float32Array(n);
-      const dPost = new Float32Array(n);
-      const psi = new Float32Array(n);
-      const mode = new Int8Array(n);
-      const brake = new Uint8Array(n);
-
-      for (let i = 0; i < n; i++) {
-        const veh = vs[i];
-        const lenM = veh.L || 4.5;
-        const s = ensureSlot(veh.id, veh.vtype, lenM);
-        slot[i] = s;
-        x[i] = veh.x;
-        y[i] = veh.y;
-        yaw[i] = veh.yaw;
-        v[i] = veh.v;
-        L[i] = lenM;
-        W[i] = veh.W || 1.85;
-        dPost[i] = veh.d_post || 0.0;
-        psi[i] = veh.psi || 0.0;
-        mode[i] = veh.mode !== undefined ? veh.mode : -1;
-        brake[i] = veh.brake ? 1 : 0;
-      }
-
-      const rawEdges = f.dbn_edges ? f.dbn_edges.slice() : [];
-      if (rawEdges.length > 1) {
-        rawEdges.sort((a, b) => (b.omega || 0.0) - (a.omega || 0.0));
-      }
-      const m = rawEdges.length;
-      const eSrc = new Int32Array(m);
-      const eDst = new Int32Array(m);
-      const eRel = new Uint8Array(m);
-      const eOmega = new Float32Array(m);
-      const eGamma = new Float32Array(m);
-      let validEdges = 0;
-      for (let e = 0; e < m; e++) {
-        const ed = rawEdges[e];
-        const sSlot = idToSlot.get(ed.src);
-        const dSlot = idToSlot.get(ed.dst);
-        if (sSlot === undefined || dSlot === undefined) continue;
-        eSrc[validEdges] = sSlot;
-        eDst[validEdges] = dSlot;
-        eRel[validEdges] = Math.max(0, Math.min(3, ed.rel | 0));
-        eOmega[validEdges] = ed.omega || 0.0;
-        eGamma[validEdges] = ed.gamma !== undefined ? ed.gamma : ed.omega || 0.5;
-        validEdges++;
-      }
-
-      // Flatten corridor spillback entries to avoid Object.entries() allocation per frame
-      const heatArr = [];
-      if (f.corridor_heat) {
-        const hEntries = Object.entries(f.corridor_heat);
-        for (let h = 0; h < hEntries.length; h++) {
-          const cid = hEntries[h][0];
-          const hv = hEntries[h][1];
-          const spill = Math.max(hv.spill || 0.0, (hv.tail || 0.0) * 0.92);
-          if (spill > 0.35) {
-            heatArr.push({ cid, spill });
-          }
-        }
-      }
-
-      indexedFrames[fIdx] = {
-        raw: f,
-        t: f.t,
-        n,
-        slot,
-        x,
-        y,
-        yaw,
-        v,
-        L,
-        W,
-        dPost,
-        psi,
-        mode,
-        brake,
-        edgeCount: validEdges,
-        eSrc,
-        eDst,
-        eRel,
-        eOmega,
-        eGamma,
-        heatArr,
-        tls: f.tls || {},
-        kpi: f.kpi || null,
-      };
+      indexedFrames[fIdx] = indexPlainFrameObject(frames[fIdx], reg);
     }
 
     const tStart = indexedFrames.length > 0 ? indexedFrames[0].t : 0.0;
@@ -1898,16 +2267,101 @@
     return {
       raw: trace,
       frames: indexedFrames,
-      numSlots: Math.max(1, slotIds.length),
-      idToSlot,
-      slotIds,
-      slotVtypes,
-      slotIsVan: new Uint8Array(slotIsVan),
+      numSlots: Math.max(1, reg.slotIds.length),
+      numPedSlots: Math.max(1, reg.pedSlotIds.length),
+      idToSlot: reg.idToSlot,
+      slotIds: reg.slotIds,
+      slotVtypes: reg.slotVtypes,
+      slotIsVan: reg.slotIsVan,
+      slotIsAv: reg.slotIsAv,
+      slotIsEmerg: reg.slotIsEmerg,
+      slotClassKind: reg.slotClassKind,
+      slotHeightM: reg.slotHeightM,
+      pedIdToSlot: reg.pedIdToSlot,
+      pedSlotIds: reg.pedSlotIds,
+      pedSlotPhase: reg.pedSlotPhase,
       tStart,
       tEnd,
       duration: Math.max(0.0, tEnd - tStart),
       dt,
     };
+  }
+
+  function createLiveTraceStream(maxHistoryFrames, defaultDt) {
+    const cap = Math.max(16, maxHistoryFrames || 240);
+    let reg = createSlotRegistry();
+    const frames = [];
+
+    const stream = {
+      raw: null,
+      frames,
+      numSlots: 1,
+      numPedSlots: 1,
+      idToSlot: reg.idToSlot,
+      slotIds: reg.slotIds,
+      slotVtypes: reg.slotVtypes,
+      slotIsVan: reg.slotIsVan,
+      slotIsAv: reg.slotIsAv,
+      slotIsEmerg: reg.slotIsEmerg,
+      slotClassKind: reg.slotClassKind,
+      slotHeightM: reg.slotHeightM,
+      pedIdToSlot: reg.pedIdToSlot,
+      pedSlotIds: reg.pedSlotIds,
+      pedSlotPhase: reg.pedSlotPhase,
+      tStart: 0.0,
+      tEnd: 0.0,
+      duration: 0.0,
+      dt: defaultDt || 0.5,
+      resetStream(nextDt) {
+        reg = createSlotRegistry();
+        frames.length = 0;
+        stream.idToSlot = reg.idToSlot;
+        stream.slotIds = reg.slotIds;
+        stream.slotVtypes = reg.slotVtypes;
+        stream.slotIsVan = reg.slotIsVan;
+        stream.slotIsAv = reg.slotIsAv;
+        stream.slotIsEmerg = reg.slotIsEmerg;
+        stream.slotClassKind = reg.slotClassKind;
+        stream.slotHeightM = reg.slotHeightM;
+        stream.pedIdToSlot = reg.pedIdToSlot;
+        stream.pedSlotIds = reg.pedSlotIds;
+        stream.pedSlotPhase = reg.pedSlotPhase;
+        stream.numSlots = 1;
+        stream.numPedSlots = 1;
+        stream.tStart = 0.0;
+        stream.tEnd = 0.0;
+        stream.duration = 0.0;
+        if (nextDt && nextDt > 0.01) stream.dt = nextDt;
+      },
+      pushStepFrame(rawFrame) {
+        if (!rawFrame || typeof rawFrame !== "object") return null;
+        if (frames.length > 0 && Number(rawFrame.t) < frames[frames.length - 1].t - 1e-3) {
+          stream.resetStream(rawFrame.dt);
+        }
+        const idxF = indexPlainFrameObject(rawFrame, reg);
+        if (frames.length > 0 && Math.abs(frames[frames.length - 1].t - idxF.t) < 1e-5) {
+          frames[frames.length - 1] = idxF;
+        } else {
+          frames.push(idxF);
+          if (frames.length > cap) {
+            frames.shift();
+          }
+        }
+        if (rawFrame.dt && rawFrame.dt > 0.01) {
+          stream.dt = Number(rawFrame.dt);
+        } else if (frames.length >= 2) {
+          const stepDiff = frames[frames.length - 1].t - frames[frames.length - 2].t;
+          if (stepDiff > 0.01 && stepDiff < 5.0) stream.dt = stepDiff;
+        }
+        stream.numSlots = Math.max(1, reg.slotIds.length);
+        stream.numPedSlots = Math.max(1, reg.pedSlotIds.length);
+        stream.tStart = frames[0].t;
+        stream.tEnd = frames[frames.length - 1].t;
+        stream.duration = Math.max(0.0, stream.tEnd - stream.tStart);
+        return idxF;
+      },
+    };
+    return stream;
   }
 
   // ===========================================================================
@@ -1933,6 +2387,7 @@
         throw new Error("WebGL2 context creation failed. Please enable hardware acceleration in your browser.");
       }
       this.gl = gl;
+      this._staticResources = [];
 
       // Track CSS box dimensions via ResizeObserver (zero layout thrashing inside rAF)
       this._cssW = 0;
@@ -1959,6 +2414,7 @@
         sceneCenter: gl.getUniformLocation(this.litProg, "u_sceneCenter"),
         fogScale: gl.getUniformLocation(this.litProg, "u_fogScale"),
         occludeRadius: gl.getUniformLocation(this.litProg, "u_occludeRadius"),
+        wetness: gl.getUniformLocation(this.litProg, "u_wetness"),
         passMode: gl.getUniformLocation(this.litProg, "u_passMode"),
       };
 
@@ -1966,6 +2422,7 @@
       this.vehU = {
         mvp: gl.getUniformLocation(this.vehProg, "u_mvp"),
         eyePos: gl.getUniformLocation(this.vehProg, "u_eyePos"),
+        animTime: gl.getUniformLocation(this.vehProg, "u_animTime"),
       };
 
       this.decalProg = createProgram(gl, DECAL_VS, DECAL_FS);
@@ -1980,27 +2437,24 @@
       };
 
       // Static Geometry VAOs
-      this.roadVao = this._createStaticLitVao(staticBuffers.roadFloats);
-      this.roadVerts = staticBuffers.roadVertexCount;
-      this.bldgVao = this._createStaticLitVao(staticBuffers.buildingFloats);
-      this.bldgVerts = staticBuffers.buildingVertexCount;
+      this._uploadStaticSceneBuffers(staticBuffers);
 
-      // Dynamic Signal Stop-Bars VAO
-      this.sigLitBuilder = new LitMeshBuilder(32768);
-      const sigStream = this._createStreamLitVao(32768);
+      // Dynamic Signal Stop-Bars, 3D Pedestrians & Roadblocks VAO
+      this.sigLitBuilder = new LitMeshBuilder(65536);
+      const sigStream = this._createStreamLitVao(65536);
       this.sigVao = sigStream.vao;
       this.sigVbo = sigStream.vbo;
-      this.sigVboCapFloats = 32768;
+      this.sigVboCapFloats = 65536;
 
-      // Dynamic Luminous Arcs & Asphalt Light Pools VAO
-      this.arcBuilder = new ArcMeshBuilder(98304);
-      const arcStream = this._createStreamArcVao(98304);
+      // Dynamic Luminous Arcs, Conflict Cells & Asphalt Light Pools VAO
+      this.arcBuilder = new ArcMeshBuilder(131072);
+      const arcStream = this._createStreamArcVao(131072);
       this.arcVao = arcStream.vao;
       this.arcVbo = arcStream.vbo;
-      this.arcVboCapFloats = 98304;
+      this.arcVboCapFloats = 131072;
 
       // GPU-Instanced Vehicle + Decal VAOs sharing one pre-allocated Float32Array instance buffer
-      this.maxInstances = Math.max(512, indexedTrace.numSlots + 32);
+      this.maxInstances = Math.max(512, indexedTrace.numSlots + 64);
       this.vehInstanceData = new Float32Array(this.maxInstances * 12);
       this.vehTemplateVerts = sharedVehicleMesh.vertexCount;
 
@@ -2011,26 +2465,20 @@
       this.vehVao = this._createInstancedVehicleVao(sharedVehicleMesh.data, this.vehInstanceVbo);
       this.decalVao = this._createInstancedDecalVao(sharedDecalQuads, this.vehInstanceVbo);
 
-      // Zero-GC Sub-Tick Interpolation Slot Buffers
-      const V = indexedTrace.numSlots;
-      this.slotX = new Float32Array(V);
-      this.slotY = new Float32Array(V);
-      this.slotYaw = new Float32Array(V);
-      this.slotV = new Float32Array(V);
-      this.slotDPost = new Float32Array(V);
-      this.slotPsi = new Float32Array(V);
-      this.slotMode = new Int8Array(V);
-      this.slotActiveGen = new Int32Array(V);
+      // Zero-GC Sub-Tick Interpolation Slot Buffers (dynamically growable for live streams)
+      this._slotCap = 0;
       this._activeGen = 1;
-
-      this._f1SlotGen = new Int32Array(V);
-      this._f1SlotIdx = new Int32Array(V);
       this._f1Gen = 1;
-      this._cachedIdx1 = -1;
-      this._srcArcGen = new Int32Array(V);
-      this._srcArcCount = new Uint8Array(V);
+      this._cachedF1Ref = null;
       this._arcPassGen = 1;
       this._edgeDrawnMask = new Uint8Array(256);
+      this.ensureSlotCapacity(Math.max(256, indexedTrace.numSlots));
+
+      // Zero-GC Pedestrian Sub-Tick Interpolation Buffers
+      this._pedCap = 0;
+      this._f1PedGen = 1;
+      this.activePedCount = 0;
+      this.ensurePedCapacity(Math.max(128, indexedTrace.numPedSlots || 64));
 
       this.activeInstanceCount = 0;
       this.currentFrameObj = null;
@@ -2042,6 +2490,102 @@
       this.lastMvp = mat4Identity();
       this._eyeVec = new Float32Array(3);
       this._targetVec = new Float32Array(3);
+    }
+
+    _uploadStaticSceneBuffers(staticBuffers) {
+      const gl = this.gl;
+      if (this._staticResources && this._staticResources.length > 0) {
+        for (let i = 0; i < this._staticResources.length; i++) {
+          const r = this._staticResources[i];
+          if (r.vao) gl.deleteVertexArray(r.vao);
+          if (r.vbo) gl.deleteBuffer(r.vbo);
+        }
+        this._staticResources.length = 0;
+      }
+      this.roadVerts = staticBuffers.roadVertexCount || 0;
+      this.roadVao = this.roadVerts > 0 ? this._createStaticLitVao(staticBuffers.roadFloats) : null;
+      this.signalInfraVerts = staticBuffers.signalInfraVertexCount || 0;
+      this.signalInfraVao = this.signalInfraVerts > 0 ? this._createStaticLitVao(staticBuffers.signalInfraFloats) : null;
+      this.bldgVerts = staticBuffers.buildingVertexCount || 0;
+      this.bldgVao = this.bldgVerts > 0 ? this._createStaticLitVao(staticBuffers.buildingFloats) : null;
+    }
+
+    setSceneAndTrace(nextScene, nextStaticBuffers, nextIndexedTrace) {
+      this.scene = nextScene;
+      this.staticBuffers = nextStaticBuffers;
+      this.idxTrace = nextIndexedTrace;
+      this._uploadStaticSceneBuffers(nextStaticBuffers);
+      this._cachedF1Ref = null;
+      this.activeInstanceCount = 0;
+      this.activePedCount = 0;
+      this.currentFrameObj = null;
+      this.currentSimTime = nextIndexedTrace.tStart || 0.0;
+      this.ensureSlotCapacity(Math.max(256, nextIndexedTrace.numSlots || 1));
+      this.ensurePedCapacity(Math.max(128, nextIndexedTrace.numPedSlots || 1));
+    }
+
+    ensureSlotCapacity(minSlots) {
+      if (minSlots <= this._slotCap) return;
+      const nextCap = Math.max(256, minSlots * 2);
+      const growF32 = (old) => {
+        const arr = new Float32Array(nextCap);
+        if (old) arr.set(old);
+        return arr;
+      };
+      const growI32 = (old) => {
+        const arr = new Int32Array(nextCap);
+        if (old) arr.set(old);
+        return arr;
+      };
+      const growI8 = (old) => {
+        const arr = new Int8Array(nextCap);
+        if (old) arr.set(old);
+        return arr;
+      };
+      const growU8 = (old) => {
+        const arr = new Uint8Array(nextCap);
+        if (old) arr.set(old);
+        return arr;
+      };
+
+      this.slotX = growF32(this.slotX);
+      this.slotY = growF32(this.slotY);
+      this.slotYaw = growF32(this.slotYaw);
+      this.slotV = growF32(this.slotV);
+      this.slotDPost = growF32(this.slotDPost);
+      this.slotPsi = growF32(this.slotPsi);
+      this.slotMode = growI8(this.slotMode);
+      this.slotActiveGen = growI32(this.slotActiveGen);
+      this._f1SlotGen = growI32(this._f1SlotGen);
+      this._f1SlotIdx = growI32(this._f1SlotIdx);
+      this._srcArcGen = growI32(this._srcArcGen);
+      this._srcArcCount = growU8(this._srcArcCount);
+      this._slotCap = nextCap;
+      this._cachedF1Ref = null;
+    }
+
+    ensureInstanceCapacity(minInstances) {
+      if (minInstances <= this.maxInstances) return;
+      const gl = this.gl;
+      this.maxInstances = Math.max(512, minInstances * 2);
+      this.vehInstanceData = new Float32Array(this.maxInstances * 12);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vehInstanceVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, this.vehInstanceData.byteLength, gl.DYNAMIC_DRAW);
+    }
+
+    ensurePedCapacity(minPeds) {
+      if (minPeds <= this._pedCap) return;
+      const nextCap = Math.max(128, minPeds * 2);
+      this.pedX = new Float32Array(nextCap);
+      this.pedY = new Float32Array(nextCap);
+      this.pedYaw = new Float32Array(nextCap);
+      this.pedV = new Float32Array(nextCap);
+      this.pedFlags = new Uint8Array(nextCap);
+      this.pedPhase = new Float32Array(nextCap);
+      this._f1PedSlotGen = new Int32Array(nextCap);
+      this._f1PedSlotIdx = new Int32Array(nextCap);
+      this._pedCap = nextCap;
+      this._cachedF1Ref = null;
     }
 
     _createStaticLitVao(floats) {
@@ -2061,6 +2605,7 @@
       gl.enableVertexAttribArray(3);
       gl.vertexAttribPointer(3, 2, gl.FLOAT, false, stride, 10 * 4);
       gl.bindVertexArray(null);
+      this._staticResources.push({ vao, vbo });
       return vao;
     }
 
@@ -2188,15 +2733,19 @@
       const nFrames = frames.length;
       if (nFrames === 0) {
         this.activeInstanceCount = 0;
+        this.activePedCount = 0;
         this.currentFrameObj = null;
         return;
       }
+
+      this.ensureSlotCapacity(tr.numSlots);
+      this.ensurePedCapacity(Math.max(tr.numPedSlots || 1, 64));
 
       const clampedSim = Math.max(tr.tStart, Math.min(tr.tEnd, simTime));
       this.currentSimTime = clampedSim;
 
       // Fast O(1) uniform-dt lookup with monotonicity adjustment
-      let idx0 = Math.min(nFrames - 1, Math.max(0, Math.floor((clampedSim - tr.tStart) / tr.dt)));
+      let idx0 = Math.min(nFrames - 1, Math.max(0, Math.floor((clampedSim - tr.tStart) / Math.max(0.02, tr.dt))));
       while (idx0 < nFrames - 1 && frames[idx0 + 1].t <= clampedSim) idx0++;
       while (idx0 > 0 && frames[idx0].t > clampedSim) idx0--;
       const idx1 = Math.min(nFrames - 1, idx0 + 1);
@@ -2206,8 +2755,12 @@
       const spanT = f1.t - f0.t;
       const alpha = spanT > 1e-6 ? Math.max(0.0, Math.min(1.0, (clampedSim - f0.t) / spanT)) : 0.0;
 
-      // Refresh frame[idx1] slot index lookup only when idx1 advances (at 2 Hz)
-      if (this._cachedIdx1 !== idx1) {
+      if (f0.n > this.maxInstances) {
+        this.ensureInstanceCapacity(f0.n);
+      }
+
+      // Refresh f1 slot index lookup by object reference so live ring-buffer shifts remain O(1) & bug-free
+      if (this._cachedF1Ref !== f1) {
         const g1 = ++this._f1Gen;
         const s1 = f1.slot;
         for (let j = 0; j < f1.n; j++) {
@@ -2215,7 +2768,17 @@
           this._f1SlotGen[sl] = g1;
           this._f1SlotIdx[sl] = j;
         }
-        this._cachedIdx1 = idx1;
+        const gp1 = ++this._f1PedGen;
+        const ps1 = f1.pedSlot;
+        const pCnt1 = f1.pedCount || 0;
+        for (let j = 0; j < pCnt1; j++) {
+          const psl = ps1[j];
+          if (psl < this._pedCap) {
+            this._f1PedSlotGen[psl] = gp1;
+            this._f1PedSlotIdx[psl] = j;
+          }
+        }
+        this._cachedF1Ref = f1;
       }
 
       const actGen = ++this._activeGen;
@@ -2253,7 +2816,6 @@
             const dYaw = Math.atan2(Math.sin(yaw1 - iyaw), Math.cos(yaw1 - iyaw));
 
             if (Math.abs(dYaw) > 0.06 && chord > 0.35 && iv > 0.8 && v1 > 0.8) {
-              // Curvature-clamped Hermite arc so turning vehicles round corners smoothly without overshoot
               const t0Mag = Math.min(iv * spanT, chord * 1.05);
               const t1Mag = Math.min(v1 * spanT, chord * 1.05);
               ix = h00 * ix + h10 * Math.cos(iyaw) * t0Mag + h01 * x1 + h11 * Math.cos(yaw1) * t1Mag;
@@ -2271,7 +2833,11 @@
 
         const modeInt = alpha < 0.5 ? f0.mode[i] : (idx1 !== idx0 && this._f1SlotGen[s] === f1Gen ? f1.mode[this._f1SlotIdx[s]] : f0.mode[i]);
         const isBraking = f0.brake[i] !== 0 || iv < 0.6;
-        const isVan = tr.slotIsVan[s];
+        const isVan = tr.slotIsVan[s] ? 1 : 0;
+        const isAv = tr.slotIsAv ? (tr.slotIsAv[s] ? 1 : 0) : 1;
+        const isEmerg = tr.slotIsEmerg ? (tr.slotIsEmerg[s] ? 1 : 0) : 0;
+        const classKind = tr.slotClassKind ? tr.slotClassKind[s] : 0;
+        const heightM = tr.slotHeightM ? tr.slotHeightM[s] : (isVan ? 2.22 : 1.52);
         const isSelected = s === selectedSlot ? 1 : 0;
 
         this.slotX[s] = ix;
@@ -2291,20 +2857,68 @@
 
         inst[base + 4] = f0.L[i];
         inst[base + 5] = f0.W[i];
-        inst[base + 6] = isVan ? 2.22 : 1.52;
-        inst[base + 7] = (isVan ? 1 : 0) | (isSelected ? 2 : 0);
+        inst[base + 6] = heightM;
+        inst[base + 7] = (isVan ? 1 : 0) | (isSelected ? 2 : 0) | (isAv ? 4 : 0) | (isEmerg ? 8 : 0);
 
-        writeVehicleColorRGB(inst, base + 8, iv, idPost, modeInt);
+        writeVehicleColorRGB(inst, base + 8, iv, idPost, modeInt, isAv, isEmerg, classKind);
         inst[base + 11] = isBraking ? 1.0 : 0.24;
 
         outCount++;
       }
 
+      // Smooth 60-120 Hz Sub-Tick Pedestrian Interpolation
+      const pCnt0 = f0.pedCount || 0;
+      if (pCnt0 > this._pedCap) {
+        this.ensurePedCapacity(pCnt0);
+      }
+      const f1PedGen = this._f1PedGen;
+      const pSlotPhaseArr = tr.pedSlotPhase;
+      let pOut = 0;
+      for (let p = 0; p < pCnt0 && pOut < this._pedCap; p++) {
+        const ps = f0.pedSlot[p];
+        let px = f0.pedX[p];
+        let py = f0.pedY[p];
+        let pyaw = f0.pedYaw[p];
+        let pv = f0.pedV[p];
+        const pfl = f0.pedFlags[p];
+
+        if (idx1 !== idx0 && ps < this._pedCap && this._f1PedSlotGen[ps] === f1PedGen) {
+          const j = this._f1PedSlotIdx[ps];
+          const px1 = f1.pedX[j], py1 = f1.pedY[j];
+          const dx = px1 - px, dy = py1 - py;
+          if (Math.hypot(dx, dy) < 12.0) {
+            px += dx * alpha;
+            py += dy * alpha;
+            const dYaw = Math.atan2(Math.sin(f1.pedYaw[j] - pyaw), Math.cos(f1.pedYaw[j] - pyaw));
+            pyaw += dYaw * alpha;
+            pv += (f1.pedV[j] - pv) * alpha;
+          }
+        }
+        this.pedX[pOut] = px;
+        this.pedY[pOut] = py;
+        this.pedYaw[pOut] = pyaw;
+        this.pedV[pOut] = pv;
+        this.pedFlags[pOut] = pfl;
+        this.pedPhase[pOut] = pSlotPhaseArr && ps < pSlotPhaseArr.length ? pSlotPhaseArr[ps] : p * 1.7;
+        pOut++;
+      }
+
       this.activeInstanceCount = outCount;
+      this.activePedCount = pOut;
       this.currentFrameObj = alpha < 0.5 ? f0 : f1;
     }
 
-    buildSignalAndOverlayMeshes(eyePos, targetPos, cameraDistance, opts, selectedSlot) {
+    isCurrentFrameSignalFree(opts) {
+      if (opts && opts.forceSignalFree !== undefined && opts.forceSignalFree !== null) {
+        return Boolean(opts.forceSignalFree);
+      }
+      if (this.currentFrameObj && this.currentFrameObj.signalFree !== undefined) {
+        return Boolean(this.currentFrameObj.signalFree);
+      }
+      return Boolean(this.scene && this.scene.default_signal_free);
+    }
+
+    buildSignalAndOverlayMeshes(eyePos, targetPos, cameraDistance, opts, selectedSlot, wallSec) {
       const sigLit = this.sigLitBuilder;
       const arc = this.arcBuilder;
       sigLit.clear();
@@ -2313,67 +2927,202 @@
       const frame = this.currentFrameObj;
       if (!frame) return;
 
-      // 1. Vivid 3D Glowing Traffic Signal Stop-Bars + Overhead Signal Lenses + Soft Asphalt Light Pools
-      const tlsStates = frame.tls;
-      const sigDescs = this.staticBuffers.signalLaneDescriptors;
-      for (let i = 0; i < sigDescs.length; i++) {
-        const d = sigDescs[i];
-        const stateStr = tlsStates[d.tlsId] || "";
-        let hasGreen = false;
-        let hasYellow = false;
-        const idxs = d.linkIndices;
-        for (let k = 0; k < idxs.length; k++) {
-          const ch = stateStr.charAt(idxs[k]);
-          if (ch === "G" || ch === "g") {
-            hasGreen = true;
-            break;
-          } else if (ch === "y" || ch === "Y") {
-            hasYellow = true;
+      const isSignalFree = this.isCurrentFrameSignalFree(opts);
+
+      // 1A. Regulated Traffic Signal Stop-Bars + Overhead Signal Lenses + Asphalt Light Pools
+      // Automatically hidden when toggled to Signal-Free Pure Weaving!
+      if (!isSignalFree) {
+        const tlsStates = frame.tls;
+        const sigDescs = this.staticBuffers.signalLaneDescriptors;
+        for (let i = 0; i < sigDescs.length; i++) {
+          const d = sigDescs[i];
+          const stateStr = tlsStates[d.tlsId] || "";
+          let hasGreen = false;
+          let hasYellow = false;
+          const idxs = d.linkIndices;
+          for (let k = 0; k < idxs.length; k++) {
+            const ch = stateStr.charAt(idxs[k]);
+            if (ch === "G" || ch === "g") {
+              hasGreen = true;
+              break;
+            } else if (ch === "y" || ch === "Y") {
+              hasYellow = true;
+            }
+          }
+
+          let r = 0.937, g = 0.267, b = 0.267;
+          let poolAlpha = 0.24;
+          if (hasGreen) {
+            r = 0.063; g = 0.785; b = 0.535;
+            poolAlpha = 0.26;
+          } else if (hasYellow) {
+            r = 0.961; g = 0.620; b = 0.043;
+            poolAlpha = 0.25;
+          }
+
+          const bulbCol = [r, g, b, 1.0];
+          sigLit.pushOrientedBox(
+            d.cx,
+            d.cy,
+            0.075,
+            0.165,
+            d.travelYaw,
+            0.28,
+            0.46 * d.widthM,
+            bulbCol,
+            3.0,
+            0.92
+          );
+          sigLit.pushOrientedBox(
+            d.cx,
+            d.cy,
+            d.headZ - 0.18,
+            d.headZ + 0.18,
+            d.faceYaw,
+            0.22,
+            0.20,
+            bulbCol,
+            3.0,
+            1.0
+          );
+          const poolShiftX = d.cx + Math.cos(d.travelYaw) * 1.3;
+          const poolShiftY = d.cy + Math.sin(d.travelYaw) * 1.3;
+          arc.pushLightPoolDisc(poolShiftX, poolShiftY, 0.078, Math.max(3.6, d.widthM * 1.35), [r, g, b, poolAlpha]);
+        }
+      }
+
+      // 1B. 2D Intersection Conflict-Cell Overlays (shown in Signal-Free Weaving or when explicitly enabled)
+      const showCells = opts && opts.showConflictCells !== undefined ? Boolean(opts.showConflictCells) : isSignalFree;
+      if (showCells) {
+        const cells = this.staticBuffers.conflictCells || [];
+        const tx = targetPos[0], ty = targetPos[1];
+        const cellRadiusLimit = Math.max(210.0, cameraDistance * 1.05);
+        let cellCount = 0;
+        for (let c = 0; c < cells.length && cellCount < 140; c++) {
+          const cell = cells[c];
+          const cxy = cell.xy;
+          if (!cxy) continue;
+          if (Math.hypot(cxy[0] - tx, cxy[1] - ty) > cellRadiusLimit) continue;
+          const isMerge = cell.kind === "merge";
+          const ringCol = isMerge ? [0.98, 0.75, 0.18, 0.30] : [0.16, 0.84, 0.94, 0.32];
+          arc.pushRing2D(cxy[0], cxy[1], 0.074, 0.92, 1.28, 16, ringCol);
+          cellCount++;
+        }
+      }
+
+      // 1C. Walking 3D Pedestrians on Crosswalks & Jaywalking
+      if ((!opts || opts.showPedestrians !== false) && this.activePedCount > 0) {
+        const legCol = [0.20, 0.25, 0.34, 1.0];
+        const headCol = [0.88, 0.78, 0.68, 1.0];
+        const cwTorsoCol = [0.76, 0.88, 0.98, 1.0];
+        const jayTorsoCol = [0.98, 0.56, 0.24, 1.0];
+        for (let p = 0; p < this.activePedCount; p++) {
+          const px = this.pedX[p];
+          const py = this.pedY[p];
+          const pyaw = this.pedYaw[p];
+          const pv = this.pedV[p];
+          const isJay = (this.pedFlags[p] & 1) !== 0;
+          const cy = Math.cos(pyaw), sy = Math.sin(pyaw);
+          const nx = -sy, ny = cy;
+          const stride = Math.min(1.0, pv / 1.1) * Math.sin((wallSec || 0.0) * 6.5 + this.pedPhase[p]) * 0.19;
+
+          // Left & right walking legs
+          sigLit.pushOrientedBox(
+            px + cy * stride + nx * 0.11,
+            py + sy * stride + ny * 0.11,
+            0.05,
+            0.80,
+            pyaw,
+            0.10,
+            0.08,
+            legCol,
+            0.4,
+            0.90
+          );
+          sigLit.pushOrientedBox(
+            px - cy * stride - nx * 0.11,
+            py - sy * stride - ny * 0.11,
+            0.05,
+            0.80,
+            pyaw,
+            0.10,
+            0.08,
+            legCol,
+            0.4,
+            0.90
+          );
+          // Minimalist articulated torso & head
+          sigLit.pushOrientedBox(
+            px,
+            py,
+            0.78,
+            1.44,
+            pyaw,
+            0.15,
+            0.22,
+            isJay ? jayTorsoCol : cwTorsoCol,
+            0.4,
+            0.96
+          );
+          sigLit.pushOrientedBox(px, py, 1.45, 1.70, pyaw, 0.12, 0.12, headCol, 0.4, 1.0);
+
+          if (isJay) {
+            arc.pushRing2D(px, py, 0.082, 0.65, 0.92, 14, [0.98, 0.56, 0.20, 0.56]);
           }
         }
+      }
 
-        // #10b981 Emerald Green, #f59e0b Amber, #ef4444 Ruby Red
-        let r = 0.937, g = 0.267, b = 0.267;
-        let poolAlpha = 0.24;
-        if (hasGreen) {
-          r = 0.063; g = 0.785; b = 0.535;
-          poolAlpha = 0.26;
-        } else if (hasYellow) {
-          r = 0.961; g = 0.620; b = 0.043;
-          poolAlpha = 0.25;
+      // 1D. 3D Roadblock Markers (Lane Closures & Curb Obstructions)
+      const closedList = opts && Array.isArray(opts.closedLanesOverride) ? opts.closedLanesOverride : (frame.closedLanes || []);
+      if (closedList.length > 0 && this.staticBuffers.laneMidpointById) {
+        const stanchionCol = [0.16, 0.20, 0.28, 1.0];
+        const railRed = [0.96, 0.24, 0.30, 1.0];
+        const railWhite = [0.94, 0.96, 0.99, 1.0];
+        for (let c = 0; c < closedList.length; c++) {
+          const lid = closedList[c];
+          const desc = this.staticBuffers.laneMidpointById.get(lid) || this.staticBuffers.laneMidpointById.get(lid + "_0");
+          if (!desc) continue;
+          const mx = desc.midX, my = desc.midY, yaw = desc.midYaw;
+          const halfSpan = Math.max(1.1, 0.42 * desc.widthM);
+          const nx = -Math.sin(yaw), ny = Math.cos(yaw);
+          sigLit.pushOrientedBox(mx + nx * halfSpan * 0.82, my + ny * halfSpan * 0.82, 0.05, 1.08, yaw, 0.12, 0.12, stanchionCol, 0.4, 0.92);
+          sigLit.pushOrientedBox(mx - nx * halfSpan * 0.82, my - ny * halfSpan * 0.82, 0.05, 1.08, yaw, 0.12, 0.12, stanchionCol, 0.4, 0.92);
+          sigLit.pushOrientedBox(mx, my, 0.62, 0.98, yaw, 0.14, halfSpan, railRed, 3.0, 1.0);
+          sigLit.pushOrientedBox(mx, my, 0.74, 0.86, yaw, 0.15, halfSpan * 0.52, railWhite, 3.0, 1.0);
+          arc.pushRing2D(mx, my, 0.084, halfSpan * 0.95, halfSpan * 1.28, 18, [0.96, 0.26, 0.32, 0.58]);
         }
+      }
 
-        const bulbCol = [r, g, b, 1.0];
-        // Raised 3D glowing signal stop-bar across the incoming lane
-        sigLit.pushOrientedBox(
-          d.cx,
-          d.cy,
-          0.075,
-          0.165,
-          d.travelYaw,
-          0.28,
-          0.46 * d.widthM,
-          bulbCol,
-          3.0,
-          0.92
-        );
-        // Overhead glowing signal lens
-        sigLit.pushOrientedBox(
-          d.cx,
-          d.cy,
-          d.headZ - 0.18,
-          d.headZ + 0.18,
-          d.faceYaw,
-          0.22,
-          0.20,
-          bulbCol,
-          3.0,
-          1.0
-        );
-        // Soft colored light pool bathing the asphalt at the intersection approach
-        const poolShiftX = d.cx + Math.cos(d.travelYaw) * 1.3;
-        const poolShiftY = d.cy + Math.sin(d.travelYaw) * 1.3;
-        arc.pushLightPoolDisc(poolShiftX, poolShiftY, 0.078, Math.max(3.6, d.widthM * 1.35), [r, g, b, poolAlpha]);
+      // 1E. Live God-Mode Hovered Lane Raycast Preview Ribbon
+      if (opts && opts.hoveredLane && opts.hoveredLane.shape && opts.hoveredLane.shape.length >= 2) {
+        const hl = opts.hoveredLane;
+        const tool = opts.activeMapTool || "roadblock";
+        let hlCol = [0.98, 0.68, 0.18, 0.34];
+        if (tool === "emergency") {
+          hlCol = [0.98, 0.24, 0.38, 0.38];
+        } else if (tool === "delivery") {
+          hlCol = [0.22, 0.84, 0.96, 0.34];
+        }
+        const pts = hl.shape;
+        const hw = Math.max(1.1, (hl.widthM || 3.3) * 0.46);
+        for (let k = 0; k < pts.length - 1; k++) {
+          const p0 = pts[k], p1 = pts[k + 1];
+          const dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+          const slen = Math.hypot(dx, dy);
+          if (slen < 0.1) continue;
+          const ux = -dy / slen, uy = dx / slen;
+          arc.pushQuadUV(
+            [p0[0] - ux * hw, p0[1] - uy * hw, 0.088],
+            [p1[0] - ux * hw, p1[1] - uy * hw, 0.088],
+            [p1[0] + ux * hw, p1[1] + uy * hw, 0.088],
+            [p0[0] + ux * hw, p0[1] + uy * hw, 0.088],
+            0.0,
+            1.0,
+            hlCol,
+            0.85,
+            -1.0
+          );
+        }
       }
 
       // 2. Subtle Warm Amber/Crimson Corridor Border Glow when spill > 0.35
@@ -2413,9 +3162,9 @@
         }
       }
 
-      // 3. Selected / Chased Vehicle Crisp Cyan-Gold Target Halo
+      // 3. Selected / Chased Vehicle Crisp Cyan-Gold Target Halo + Emergency Vehicle Asphalt Strobe Pool
       const actGen = this._activeGen;
-      if (selectedSlot >= 0 && this.slotActiveGen[selectedSlot] === actGen) {
+      if (selectedSlot >= 0 && selectedSlot < this._slotCap && this.slotActiveGen[selectedSlot] === actGen) {
         arc.pushRing2D(
           this.slotX[selectedSlot],
           this.slotY[selectedSlot],
@@ -2427,8 +3176,19 @@
         );
       }
 
+      const tr = this.idxTrace;
+      if (tr.slotIsEmerg) {
+        const strobePhase = ((wallSec || 0.0) * 3.8) % 1.0;
+        const sCol = strobePhase < 0.5 ? [1.0, 0.15, 0.24, 0.34] : [0.16, 0.52, 1.0, 0.34];
+        for (let s = 0; s < tr.numSlots && s < this._slotCap; s++) {
+          if (tr.slotIsEmerg[s] && this.slotActiveGen[s] === actGen) {
+            arc.pushLightPoolDisc(this.slotX[s], this.slotY[s], 0.082, 6.2, sCol);
+          }
+        }
+      }
+
       // 4. Sleek Elevated 3D Parabolic Causal DBN Arcs (omega >= 0.18, spatially balanced & distance-scaled)
-      if (opts.showDBN && frame.edgeCount > 0) {
+      if ((!opts || opts.showDBN !== false) && frame.edgeCount > 0) {
         const maxArcs = 56;
         const eCount = frame.edgeCount;
         if (this._edgeDrawnMask.length < eCount) {
@@ -2450,6 +3210,7 @@
           const omega = frame.eOmega[e];
           const sSlot = frame.eSrc[e];
           const dSlot = frame.eDst[e];
+          if (sSlot >= this._slotCap || dSlot >= this._slotCap) return;
           const touchesSelected = selectedSlot >= 0 && (sSlot === selectedSlot || dSlot === selectedSlot);
           if (omega < 0.18 && !(touchesSelected && omega >= 0.10)) return;
           if (this.slotActiveGen[sSlot] !== actGen || this.slotActiveGen[dSlot] !== actGen) return;
@@ -2495,7 +3256,6 @@
           drawn++;
         };
 
-        // Pass A: Selected vehicle causal neighborhood
         if (selectedSlot >= 0) {
           for (let e = 0; e < eCount && drawn < maxArcs; e++) {
             if (frame.eSrc[e] === selectedSlot || frame.eDst[e] === selectedSlot) {
@@ -2503,11 +3263,9 @@
             }
           }
         }
-        // Pass B: High-confidence diverse edges inside the active viewport focus
         for (let e = 0; e < eCount && drawn < maxArcs; e++) {
           tryEmitArc(e, true, 2);
         }
-        // Pass C: Fill remaining budget across wider scene
         for (let e = 0; e < eCount && drawn < maxArcs; e++) {
           tryEmitArc(e, false, 3);
         }
@@ -2520,7 +3278,6 @@
 
       const gl = this.gl;
       gl.viewport(0, 0, sz.width, sz.height);
-      // Deep obsidian-navy clear (#080c14)
       gl.clearColor(0.031, 0.047, 0.078, 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.DEPTH_TEST);
@@ -2537,13 +3294,19 @@
       }
       mat4Multiply(this.lastMvp, this._projMat, this._viewMat);
 
-      this.buildSignalAndOverlayMeshes(eye, target, cameraDistance, opts, selectedSlot);
+      this.buildSignalAndOverlayMeshes(eye, target, cameraDistance, opts, selectedSlot, wallSec);
 
       const b = this.scene.bounds;
       const fogScale = Math.max(320.0, 0.90 * Math.hypot(b.span_x, b.span_y));
       const occludeRadius = enableBuildingFade ? Math.max(12.0, Math.min(22.0, cameraDistance * 0.14)) : 0.0;
+      const isSignalFree = this.isCurrentFrameSignalFree(opts);
 
-      // Pass 1: Opaque Urban Scene (Ground, Parks, Roads, Signal Stop-Bars, 3D Buildings)
+      const gripMu = opts && Number.isFinite(opts.gripMuOverride)
+        ? opts.gripMuOverride
+        : (this.currentFrameObj && Number.isFinite(this.currentFrameObj.gripMu) ? this.currentFrameObj.gripMu : 0.85);
+      const wetness = Math.max(0.0, Math.min(1.0, (0.82 - gripMu) / 0.34));
+
+      // Pass 1: Opaque Urban Scene (Ground, Parks, Roads, Optional Signal Infra, 3D Buildings, Dynamic Lit Actors)
       gl.disable(gl.BLEND);
       gl.disable(gl.CULL_FACE);
       gl.depthMask(true);
@@ -2554,12 +3317,20 @@
       gl.uniform3f(this.litU.sceneCenter, b.center_x, b.center_y, 0.0);
       gl.uniform1f(this.litU.fogScale, fogScale);
       gl.uniform1f(this.litU.occludeRadius, occludeRadius);
+      gl.uniform1f(this.litU.wetness, wetness);
       gl.uniform1i(this.litU.passMode, 0);
 
-      gl.bindVertexArray(this.roadVao);
-      gl.drawArrays(gl.TRIANGLES, 0, this.roadVerts);
+      if (this.roadVao && this.roadVerts > 0) {
+        gl.bindVertexArray(this.roadVao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.roadVerts);
+      }
 
-      if (opts.showBuildings && this.bldgVerts > 0) {
+      if (!isSignalFree && this.signalInfraVao && this.signalInfraVerts > 0) {
+        gl.bindVertexArray(this.signalInfraVao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.signalInfraVerts);
+      }
+
+      if ((!opts || opts.showBuildings !== false) && this.bldgVao && this.bldgVerts > 0) {
         gl.bindVertexArray(this.bldgVao);
         gl.drawArrays(gl.TRIANGLES, 0, this.bldgVerts);
       }
@@ -2591,18 +3362,19 @@
         gl.bindVertexArray(this.decalVao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 18, nVeh);
 
-        // Pass 1C: Opaque GPU-Instanced Sculpted 3D Vehicles
+        // Pass 1C: Opaque GPU-Instanced Sculpted 3D Vehicles (AV / Human / Van / Bus / Emergency)
         gl.disable(gl.BLEND);
         gl.depthMask(true);
         gl.useProgram(this.vehProg);
         gl.uniformMatrix4fv(this.vehU.mvp, false, this.lastMvp);
         gl.uniform3f(this.vehU.eyePos, eye[0], eye[1], eye[2]);
+        gl.uniform1f(this.vehU.animTime, wallSec || 0.0);
         gl.bindVertexArray(this.vehVao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, this.vehTemplateVerts, nVeh);
       }
 
       // Pass 2: Ghosted X-Ray Shell for Tall Buildings Blocking the Camera Ray
-      if (opts.showBuildings && occludeRadius > 0.5 && this.bldgVerts > 0) {
+      if ((!opts || opts.showBuildings !== false) && occludeRadius > 0.5 && this.bldgVao && this.bldgVerts > 0) {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.enable(gl.CULL_FACE);
@@ -2614,7 +3386,7 @@
         gl.disable(gl.CULL_FACE);
       }
 
-      // Pass 3: Luminous Additive 3D Parabolic Causal DBN Arcs & Signal Light Pools
+      // Pass 3: Luminous Additive 3D Parabolic Causal DBN Arcs, Conflict Cells & Light Pools
       const arcVerts = this.arcBuilder.vertexCount;
       if (arcVerts > 0) {
         gl.enable(gl.BLEND);
@@ -2622,7 +3394,7 @@
         gl.depthMask(false);
         gl.useProgram(this.arcProg);
         gl.uniformMatrix4fv(this.arcU.mvp, false, this.lastMvp);
-        gl.uniform1f(this.arcU.animTime, wallSec);
+        gl.uniform1f(this.arcU.animTime, wallSec || 0.0);
 
         gl.bindVertexArray(this.arcVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.arcVbo);
@@ -2640,6 +3412,62 @@
       return true;
     }
 
+    pickLaneAtClientXY(clientX, clientY, eye, target, cameraDistance, isOrtho) {
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return null;
+      const ndcX = ((clientX - rect.left) / rect.width) * 2.0 - 1.0;
+      const ndcY = 1.0 - ((clientY - rect.top) / rect.height) * 2.0;
+      const aspect = rect.width / Math.max(1.0, rect.height);
+      const hit = intersectCursorGroundZ0(
+        ndcX,
+        ndcY,
+        eye,
+        target,
+        (44.0 * Math.PI) / 180.0,
+        aspect,
+        Boolean(isOrtho),
+        cameraDistance * 0.52
+      );
+      if (!hit) return null;
+
+      const wx = hit[0], wy = hit[1];
+      const segs = this.staticBuffers.lanePickSegments || [];
+      const maxSnapM = Math.max(9.5, Math.min(28.0, cameraDistance * 0.048));
+      let best = null;
+      let bestDistSq = maxSnapM * maxSnapM;
+
+      for (let i = 0; i < segs.length; i++) {
+        const sg = segs[i];
+        const vx = sg.bx - sg.ax;
+        const vy = sg.by - sg.ay;
+        const lenSq = sg.segLen * sg.segLen;
+        const t = lenSq > 1e-6 ? Math.max(0.0, Math.min(1.0, ((wx - sg.ax) * vx + (wy - sg.ay) * vy) / lenSq)) : 0.0;
+        const px = sg.ax + vx * t;
+        const py = sg.ay + vy * t;
+        const dSq = (wx - px) * (wx - px) + (wy - py) * (wy - py);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          best = {
+            laneId: sg.laneId,
+            edgeId: sg.edgeId,
+            corridorId: sg.corridorId,
+            laneIndex: sg.laneIndex,
+            streetName: sg.streetName,
+            widthM: sg.widthM,
+            lengthM: sg.lengthM,
+            worldX: wx,
+            worldY: wy,
+            snapX: px,
+            snapY: py,
+            yaw: sg.yaw,
+            distM: Math.sqrt(dSq),
+            shape: sg.shape,
+          };
+        }
+      }
+      return best;
+    }
+
     pickVehicleAtClientXY(clientX, clientY) {
       const rect = this.canvas.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2) return null;
@@ -2655,7 +3483,7 @@
 
       let bestId = null;
       let bestDistPx = 32.0 * dpr;
-      const nSlots = tr.numSlots;
+      const nSlots = Math.min(tr.numSlots, this._slotCap);
       for (let s = 0; s < nSlots; s++) {
         if (this.slotActiveGen[s] !== actGen) continue;
         const x = this.slotX[s], y = this.slotY[s], z = 1.0;
@@ -2686,6 +3514,7 @@
           if (frame.eOmega[e] < 0.18) continue;
           const s0 = frame.eSrc[e];
           const s1 = frame.eDst[e];
+          if (s0 >= this._slotCap || s1 >= this._slotCap) continue;
           if (srcGen[s0] !== edgeTouchGen) { srcGen[s0] = edgeTouchGen; srcCnt[s0] = 0; }
           if (srcGen[s1] !== edgeTouchGen) { srcGen[s1] = edgeTouchGen; srcCnt[s1] = 0; }
           if (srcCnt[s0] < 10) srcCnt[s0]++;
@@ -2695,23 +3524,26 @@
 
       let bestId = null;
       let bestScore = -1e9;
-      for (let s = 0; s < tr.numSlots; s++) {
+      const nSlots = Math.min(tr.numSlots, this._slotCap);
+      for (let s = 0; s < nSlots; s++) {
         if (this.slotActiveGen[s] !== actGen) continue;
         const x = this.slotX[s], y = this.slotY[s];
         const v = this.slotV[s];
         const distCenter = Math.hypot(x - focusX, y - focusY);
 
-        // Strongly prefer moving vehicles inside the urban signalized core
         const speedTerm = v >= 2.5 ? 6.5 + Math.min(4.0, v * 0.42) : (v >= 1.2 ? 1.5 : -8.5);
         const coreTerm = distCenter <= 220.0 ? 4.8 * (1.0 - distCenter / 220.0) : -Math.min(9.0, (distCenter - 220.0) * 0.035);
         const deg = srcGen[s] === edgeTouchGen ? srcCnt[s] : 0;
         const dbnTerm = Math.min(4.5, deg * 1.35);
 
-        // In split-screen, favor locations where comparison viewport also has active nearby vehicles
         let peerTerm = 0.0;
         if (peerViewport) {
           const pIdSlot = peerViewport.idxTrace.idToSlot.get(tr.slotIds[s]);
-          if (pIdSlot !== undefined && peerViewport.slotActiveGen[pIdSlot] === peerViewport._activeGen) {
+          if (
+            pIdSlot !== undefined &&
+            pIdSlot < peerViewport._slotCap &&
+            peerViewport.slotActiveGen[pIdSlot] === peerViewport._activeGen
+          ) {
             const pd = Math.hypot(peerViewport.slotX[pIdSlot] - x, peerViewport.slotY[pIdSlot] - y);
             peerTerm += pd < 48.0 ? 4.0 : 1.2;
           }
@@ -2729,10 +3561,12 @@
     getVehicleSnapshotById(vehId) {
       if (!vehId) return null;
       const slot = this.idxTrace.idToSlot.get(vehId);
-      if (slot === undefined || this.slotActiveGen[slot] !== this._activeGen) return null;
+      if (slot === undefined || slot >= this._slotCap || this.slotActiveGen[slot] !== this._activeGen) return null;
       return {
         id: vehId,
         vtype: this.idxTrace.slotVtypes[slot],
+        is_av: this.idxTrace.slotIsAv ? Boolean(this.idxTrace.slotIsAv[slot]) : true,
+        is_emerg: this.idxTrace.slotIsEmerg ? Boolean(this.idxTrace.slotIsEmerg[slot]) : false,
         x: this.slotX[slot],
         y: this.slotY[slot],
         yaw: this.slotYaw[slot],
@@ -2747,10 +3581,14 @@
       const out = [];
       const actGen = this._activeGen;
       const tr = this.idxTrace;
-      for (let s = 0; s < tr.numSlots; s++) {
+      const nSlots = Math.min(tr.numSlots, this._slotCap);
+      for (let s = 0; s < nSlots; s++) {
         if (this.slotActiveGen[s] !== actGen) continue;
         out.push({
           id: tr.slotIds[s],
+          vtype: tr.slotVtypes[s],
+          is_av: tr.slotIsAv ? Boolean(tr.slotIsAv[s]) : true,
+          is_emerg: tr.slotIsEmerg ? Boolean(tr.slotIsEmerg[s]) : false,
           x: this.slotX[s],
           y: this.slotY[s],
           yaw: this.slotYaw[s],
@@ -2770,11 +3608,15 @@
 
   function formatScenarioTitle(scenarioId, networkId) {
     const key = String(scenarioId || networkId || "").toLowerCase();
-    if (key.indexOf("palo_alto") >= 0) return "Downtown Palo Alto";
-    if (key.indexOf("grid4x4_incident") >= 0) return "4×4 Incident Grid";
-    if (key.indexOf("grid4x4") >= 0) return "4×4 Urban Grid";
-    if (key.indexOf("grid3x3_noisy") >= 0) return "3×3 V2X Dropout Grid";
-    if (key.indexOf("grid3x3") >= 0) return "3×3 Rush Grid";
+    const unregSuffix = key.indexOf("unregulated") >= 0 ? " · Signal-Free" : "";
+    if (key.indexOf("palo_alto") >= 0) return "Downtown Palo Alto" + unregSuffix;
+    if (key.indexOf("sf_") >= 0 || key.indexOf("san_francisco") >= 0 || key === "osm_sf") return "San Francisco" + unregSuffix;
+    if (key.indexOf("cambridge") >= 0) return "Cambridge" + unregSuffix;
+    if (key.indexOf("manhattan") >= 0) return "Manhattan" + unregSuffix;
+    if (key.indexOf("grid4x4_incident") >= 0) return "4×4 Incident Grid" + unregSuffix;
+    if (key.indexOf("grid4x4") >= 0) return "4×4 Urban Grid" + unregSuffix;
+    if (key.indexOf("grid3x3_noisy") >= 0) return "3×3 V2X Dropout Grid" + unregSuffix;
+    if (key.indexOf("grid3x3") >= 0) return "3×3 Rush Grid" + unregSuffix;
     const raw = String(scenarioId || networkId || "Urban Network").replace(/_/g, " ");
     return raw.replace(/\b\w/g, (c) => c.toUpperCase());
   }
@@ -2782,8 +3624,10 @@
   function formatPolicyTitle(policyName, fallback) {
     const p = String(policyName || "").toLowerCase();
     if (p === "neural_dbn") return "Neural DBN Swarm";
+    if (p === "max_pressure_signal") return "Max-Pressure Signals";
     if (p === "actuated_signal") return "Actuated Signals";
     if (p === "fixed_signal") return "Fixed-Time Signals";
+    if (p === "unregulated_unsignalized" || p === "unregulated_fifo") return "Unregulated Weaving";
     if (p === "online_bic_dbn") return "Online BIC DBN";
     if (p === "heuristic_radius_dbn") return "Radius DBN";
     if (p === "independent_belief") return "Independent Belief";
@@ -3467,14 +4311,34 @@
         return;
       }
       chipEl.hidden = false;
-      if (chipIdEl) chipIdEl.textContent = snap.id;
+      if (chipIdEl) {
+        const clsTag = snap.is_emerg ? "EMERG" : (snap.is_av === false ? "HUMAN" : "AV");
+        chipIdEl.textContent = snap.id + " · " + clsTag;
+      }
       if (chipModeEl) {
-        const meta = MODE_META[String(snap.mode)] || MODE_META["1"];
-        chipModeEl.textContent = meta.label;
-        chipModeEl.dataset.mode = meta.slug;
+        if (snap.is_av === false) {
+          chipModeEl.textContent = "HUMAN";
+          chipModeEl.dataset.mode = "follow";
+        } else {
+          const meta = MODE_META[String(snap.mode)] || MODE_META["1"];
+          chipModeEl.textContent = meta.label;
+          chipModeEl.dataset.mode = meta.slug;
+        }
       }
       if (chipSpeedEl) chipSpeedEl.textContent = snap.v.toFixed(1) + " m/s";
       if (chipDelayEl) chipDelayEl.textContent = Math.round(snap.d_post * 100.0) + "% risk";
+    }
+
+    function formatLiveKpiLine(k) {
+      let s = k.active_veh + " veh";
+      if (k.human_veh && k.human_veh > 0) {
+        s += " (" + k.av_veh + " AV/" + k.human_veh + " H)";
+      }
+      if (k.active_peds && k.active_peds > 0) {
+        s += " · " + k.active_peds + " peds";
+      }
+      s += " · " + k.mean_speed_mps.toFixed(1) + " m/s";
+      return s;
     }
 
     function updateLiveHUD() {
@@ -3482,23 +4346,25 @@
       const fP = vpPrimary.currentFrameObj;
       if (fP && fP.kpi) {
         const k = fP.kpi;
-        const liveStr = k.active_veh + " active · " + k.mean_speed_mps.toFixed(1) + " m/s";
+        const liveStr = formatLiveKpiLine(k);
         if (kpiPLive && liveStr !== prevLiveP) {
           kpiPLive.textContent = liveStr;
           prevLiveP = liveStr;
         }
         if (!primaryTrace.summary_metrics && kpiPDelay) {
+          if (kpiPDelay.previousElementSibling) kpiPDelay.previousElementSibling.textContent = "Mean Speed";
           kpiPDelay.textContent = k.mean_speed_mps.toFixed(1) + " m/s";
         }
       }
       if (vpCompare && vpCompare.currentFrameObj && vpCompare.currentFrameObj.kpi) {
         const kC = vpCompare.currentFrameObj.kpi;
-        const liveCStr = kC.active_veh + " active · " + kC.mean_speed_mps.toFixed(1) + " m/s";
+        const liveCStr = formatLiveKpiLine(kC);
         if (kpiCLive && liveCStr !== prevLiveC) {
           kpiCLive.textContent = liveCStr;
           prevLiveC = liveCStr;
         }
         if (compareTrace && !compareTrace.summary_metrics && kpiCDelay) {
+          if (kpiCDelay.previousElementSibling) kpiCDelay.previousElementSibling.textContent = "Mean Speed";
           kpiCDelay.textContent = kC.mean_speed_mps.toFixed(1) + " m/s";
         }
       }
@@ -3706,6 +4572,22 @@
     window.mountCityDBNViewer = mountCityDBNViewer;
     window.decodeSwarmPayload = decodeSwarmPayload;
     window.unpackSoATrace = unpackSoATrace;
+    window.SwarmCityEngine = {
+      CityWebGL2Viewport,
+      buildStaticCityBuffers,
+      buildSculptedVehicleTemplate,
+      buildDecalQuadBuffer,
+      buildIndexedTrace,
+      createLiveTraceStream,
+      computeSmartFocusBounds,
+      intersectCursorGroundZ0,
+      wrapAngle,
+      formatScenarioTitle,
+      formatPolicyTitle,
+      formatMMSS,
+      showFatalErrorBanner,
+      MODE_META,
+    };
 
     const autoStart = () => {
       const hasGz = document.getElementById("swarm-payload-gz");

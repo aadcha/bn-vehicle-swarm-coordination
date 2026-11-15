@@ -52,6 +52,9 @@ from ..logging_utils import (  # noqa: E402
 POLICY_COLORS: Final[dict[str, str]] = {
     "fixed_signal": "#7f8c8d",
     "actuated_signal": "#5c6bc0",
+    "max_pressure_signal": "#882255",
+    "unregulated_unsignalized": "#b45309",
+    "unregulated_fifo": "#b45309",
     "fcfs_reservation": "#e69f00",
     "independent_belief": "#cc79a7",
     "heuristic_radius_dbn": "#56b4e9",
@@ -67,6 +70,9 @@ POLICY_COLORS: Final[dict[str, str]] = {
 POLICY_LABELS: Final[dict[str, str]] = {
     "fixed_signal": "Fixed-Time TLS",
     "actuated_signal": "Actuated TLS",
+    "max_pressure_signal": "Max-Pressure TLS",
+    "unregulated_unsignalized": "Signal-Free Unregulated",
+    "unregulated_fifo": "Signal-Free Unregulated",
     "fcfs_reservation": "AIM FCFS Reservation",
     "independent_belief": "Independent Belief",
     "heuristic_radius_dbn": "Heuristic-Radius DBN",
@@ -81,18 +87,56 @@ POLICY_LABELS: Final[dict[str, str]] = {
 
 SCENARIO_ORDER: Final[tuple[str, ...]] = (
     "grid3x3_nominal",
+    "grid3x3_unregulated_weave",
+    "grid3x3_unregulated",
     "grid3x3_rush_asymmetric",
     "grid3x3_noisy_dropout",
     "grid4x4_incident",
     "osm_palo_alto_rush",
+    "palo_alto_pure_av_peds",
+    "palo_alto_mixed_events",
+    "palo_alto_unregulated_weave",
+    "osm_palo_alto_unregulated",
+    "sf_fidi_mixed_canyon_events",
+    "sf_fidi_unregulated_weave",
+    "osm_sf_angled",
+    "osm_sf_angled_rush",
+    "osm_sf_unregulated",
+    "cambridge_harvard_mixed_rain",
+    "cambridge_harvard_unregulated_peds",
+    "osm_cambridge_rush",
+    "osm_cambridge_unregulated",
+    "manhattan_village_mixed_rush",
+    "manhattan_village_unregulated_weave",
+    "osm_manhattan_rush",
+    "osm_manhattan_unregulated",
 )
 
 SCENARIO_LABELS: Final[dict[str, str]] = {
     "grid3x3_nominal": "3x3 Nominal\n[ID]",
+    "grid3x3_unregulated_weave": "3x3 Signal-Free\n[Weaving]",
+    "grid3x3_unregulated": "3x3 Signal-Free\n[Weaving]",
     "grid3x3_rush_asymmetric": "3x3 Rush Wave\n[ID Spillback]",
     "grid3x3_noisy_dropout": "3x3 Sensor/V2X Drop\n[ID Stress]",
     "grid4x4_incident": "4x4 Grid + Closure\n[Zero-Shot OOD]",
-    "osm_palo_alto_rush": "Downtown Palo Alto\n[Real-World OOD]",
+    "osm_palo_alto_rush": "Downtown Palo Alto\n[100% AV]",
+    "palo_alto_pure_av_peds": "Palo Alto AV + Peds\n[Crosswalks]",
+    "palo_alto_mixed_events": "Palo Alto Mixed\n[AV + Human + Peds]",
+    "palo_alto_unregulated_weave": "Palo Alto Signal-Free\n[Continuous Weave]",
+    "osm_palo_alto_unregulated": "Palo Alto Signal-Free\n[Real-World Weaving]",
+    "sf_fidi_mixed_canyon_events": "SF FiDi Canyon\n[Angled Mixed]",
+    "sf_fidi_unregulated_weave": "SF FiDi Signal-Free\n[Angled Weave]",
+    "osm_sf_angled": "San Francisco Angled\n[Real-World OOD]",
+    "osm_sf_angled_rush": "San Francisco Angled\n[Real-World OOD]",
+    "osm_sf_unregulated": "SF Signal-Free\n[Angled Weaving]",
+    "cambridge_harvard_mixed_rain": "Cambridge Harvard Sq\n[Mixed + Wet Rain]",
+    "cambridge_harvard_unregulated_peds": "Cambridge Signal-Free\n[Weave + Peds]",
+    "osm_cambridge_rush": "Cambridge Irregular\n[Real-World OOD]",
+    "osm_cambridge_unregulated": "Cambridge Signal-Free\n[Real-World Weaving]",
+    "manhattan_village_mixed_rush": "Manhattan Village\n[Mixed Rush]",
+    "manhattan_village_unregulated_weave": "Manhattan Signal-Free\n[Diagonal Weave]",
+    "osm_manhattan_rush": "Midtown Manhattan\n[Real-World OOD]",
+    "osm_manhattan_unregulated": "Manhattan Signal-Free\n[Real-World Weaving]",
 }
 
 ABLATION_ORDER: Final[tuple[str, ...]] = (
@@ -146,8 +190,11 @@ def _ordered_scenarios(keys: Sequence[str]) -> list[str]:
 def _scenario_label(scen_id: str) -> str:
     if scen_id in SCENARIO_LABELS:
         return SCENARIO_LABELS[scen_id]
-    clean = scen_id.replace("_", " ").title()
-    if "ood" in scen_id.lower() or "4x4" in scen_id.lower() or "palo_alto" in scen_id.lower():
+    clean = scen_id.replace("osm_", "").replace("_", " ").title()
+    lower = scen_id.lower()
+    if "unregulated" in lower or "signal_free" in lower:
+        return f"{clean}\n[Signal-Free]"
+    if any(tok in lower for tok in ("ood", "4x4", "osm_", "palo_alto", "sf", "cambridge", "manhattan")):
         return f"{clean}\n[Zero-Shot OOD]"
     return clean
 
@@ -367,7 +414,8 @@ def plot_scenario_comparison(
 
         # Highlight Zero-Shot OOD regime columns with a soft tint band
         for s_idx, sid in enumerate(scen_ids):
-            if "4x4" in sid or "palo_alto" in sid or "ood" in sid.lower():
+            s_low = sid.lower()
+            if any(tok in s_low for tok in ("4x4", "osm_", "palo_alto", "sf", "cambridge", "manhattan", "ood")):
                 ax.axvspan(s_idx - 0.46, s_idx + 0.46, color="#eef2ff", alpha=0.65, zorder=0)
 
         for p_idx, pol in enumerate(ordered_policies):

@@ -600,6 +600,14 @@ def synthesize_procedural_blocks_for_scene(
                 lx = sum(float(lk["head_xyz"][0]) for lk in links) / len(links)
                 ly = sum(float(lk["head_xyz"][1]) for lk in links) / len(links)
                 tls_coords.append((lx, ly))
+    if len(tls_coords) < 4:
+        tls_coords = [
+            (float(j["coord_xy"][0]), float(j["coord_xy"][1]))
+            for j in junctions
+            if int(j.get("incoming_edge_count", 0)) >= 3
+            and j.get("coord_xy")
+            and len(j["coord_xy"]) >= 2
+        ]
 
     road_segments: list[tuple[float, float, float, float, float]] = []
     for ln in lanes:
@@ -656,6 +664,13 @@ def compute_scene_focus_bounds(
     if len(tls_pts) < 4:
         for junc in junctions:
             if "traffic_light" in str(junc.get("node_type", "")).lower():
+                coord = junc.get("coord_xy")
+                if coord and len(coord) >= 2:
+                    tls_pts.append((float(coord[0]), float(coord[1])))
+
+    if len(tls_pts) < 4:
+        for junc in junctions:
+            if int(junc.get("incoming_edge_count", 0)) >= 3:
                 coord = junc.get("coord_xy")
                 if coord and len(coord) >= 2:
                     tls_pts.append((float(coord[0]), float(coord[1])))
@@ -826,15 +841,22 @@ def export_scene_3d_from_files(
             corridor_ribbons.setdefault(corridor_id, []).append(shape_rounded)
 
             # Stop-bar segment & directional turn arrows at controlled/multi-arm intersections
+            # Omit painted stop bars on statically unregulated signal-free weaving junctions.
             end_heading = _polyline_heading_end(pts)
             ex, ey = pts[-1]
             nx, ny = -math.sin(end_heading), math.cos(end_heading)
             outgoing_conns = lane.getOutgoing()
-            if outgoing_conns and ("traffic_light" in to_node_type or len(edge.getToNode().getIncoming()) >= 2):
+            is_unreg_target = "unregulated" in to_node_type.lower()
+            if (
+                outgoing_conns
+                and not is_unreg_target
+                and ("traffic_light" in to_node_type or len(edge.getToNode().getIncoming()) >= 2)
+            ):
                 hw = 0.46 * width
                 stop_bars_out.append(
                     {
                         "lane_id": lane.getID(),
+                        "junction_id": to_id,
                         "corridor_id": corridor_id,
                         "p0": [round(ex - nx * hw, 3), round(ey - ny * hw, 3)],
                         "p1": [round(ex + nx * hw, 3), round(ey + ny * hw, 3)],
@@ -915,9 +937,55 @@ def export_scene_3d_from_files(
                 }
             )
 
-    # Junction polygons
+    # Extract explicit SUMO pedestrian crossing edges (:J_c...) and deduplicate synthesized crosswalks
+    explicit_crosswalks: list[dict[str, Any]] = []
+    for sp_edge in net.getEdges():
+        if not sp_edge.isSpecial():
+            continue
+        func_name = sp_edge.getFunction() if hasattr(sp_edge, "getFunction") else ""
+        if func_name != "crossing":
+            continue
+        sp_lanes = sp_edge.getLanes()
+        if not sp_lanes:
+            continue
+        c_pts = [(float(p[0]), float(p[1])) for p in sp_lanes[0].getShape()]
+        if len(c_pts) < 2:
+            continue
+        cx = 0.5 * (c_pts[0][0] + c_pts[-1][0])
+        cy = 0.5 * (c_pts[0][1] + c_pts[-1][1])
+        require_finite(cx, f"crossing[{sp_edge.getID()}].x")
+        require_finite(cy, f"crossing[{sp_edge.getID()}].y")
+        walk_len = sum(
+            math.hypot(c_pts[k + 1][0] - c_pts[k][0], c_pts[k + 1][1] - c_pts[k][1])
+            for k in range(len(c_pts) - 1)
+        )
+        if walk_len < 1.5:
+            continue
+        walk_h = _polyline_heading_start(c_pts)
+        road_yaw = _wrap_angle_rad(walk_h - 0.5 * math.pi)
+        explicit_crosswalks.append(
+            {
+                "edge_id": sp_edge.getID(),
+                "xy": [round(cx, 3), round(cy, 3)],
+                "yaw_ccw_rad": round(road_yaw, 4),
+                "width_m": round(max(2.4, walk_len * 0.94), 3),
+                "depth_m": round(max(2.0, float(sp_lanes[0].getWidth())), 3),
+            }
+        )
+
+    if explicit_crosswalks:
+        kept_synth: list[dict[str, Any]] = []
+        for cw in crosswalks_out:
+            cwx, cwy = float(cw["xy"][0]), float(cw["xy"][1])
+            if all(math.hypot(cwx - float(ec["xy"][0]), cwy - float(ec["xy"][1])) > 6.5 for ec in explicit_crosswalks):
+                kept_synth.append(cw)
+        crosswalks_out = explicit_crosswalks + kept_synth
+
+    # Junction polygons + geometric 2D weaving conflict cells
     junctions_out: list[dict[str, Any]] = []
     junction_coords: list[tuple[float, float]] = []
+    conflict_cells_out: list[dict[str, Any]] = []
+
     for node in net.getNodes():
         nid = node.getID()
         if nid.startswith(":"):
@@ -929,6 +997,10 @@ def export_scene_3d_from_files(
         all_xs.append(nx_c)
         all_ys.append(ny_c)
 
+        inc_normal = [e for e in node.getIncoming() if not e.isSpecial() and e.allows("passenger")]
+        if not inc_normal:
+            inc_normal = [e for e in node.getIncoming() if not e.isSpecial()]
+
         raw_j_shape = node.getShape()
         ring = _clean_polygon_ring(raw_j_shape, min_edge_m=0.04) if raw_j_shape else []
         tri_indices = triangulate_polygon_2d(ring) if len(ring) >= 3 else []
@@ -936,11 +1008,98 @@ def export_scene_3d_from_files(
             {
                 "junction_id": nid,
                 "node_type": node.getType() or "priority",
+                "incoming_edge_count": len(inc_normal),
                 "coord_xy": [round(nx_c, 3), round(ny_c, 3)],
                 "polygon": [[round(x, 3), round(y, 3)] for x, y in ring],
                 "triangles": tri_indices,
             }
         )
+
+        # Extract 2D internal lane-crossing conflict cells on multi-arm junctions
+        if len(inc_normal) >= 2:
+            via_entries: list[tuple[str, str, list[tuple[float, float]]]] = []
+            seen_vias: set[str] = set()
+            for conn in node.getConnections():
+                in_lane = conn.getFromLane()
+                out_lane = conn.getToLane()
+                if in_lane is None or out_lane is None:
+                    continue
+                in_e = in_lane.getEdge()
+                out_e = out_lane.getEdge()
+                if in_e.isSpecial() or out_e.isSpecial():
+                    continue
+                via_id = conn.getViaLaneID() or ""
+                v_pts: list[tuple[float, float]] = []
+                if via_id and via_id not in seen_vias:
+                    seen_vias.add(via_id)
+                    via_lane = net.getLane(via_id) if hasattr(net, "getLane") else None
+                    if via_lane is not None:
+                        v_pts = [(float(p[0]), float(p[1])) for p in via_lane.getShape()]
+                if len(v_pts) < 2:
+                    p_start = in_lane.getShape()[-1]
+                    p_end = out_lane.getShape()[0]
+                    v_pts = [(float(p_start[0]), float(p_start[1])), (float(p_end[0]), float(p_end[1]))]
+                via_entries.append((in_e.getID(), out_e.getID(), v_pts))
+
+            cell_clusters: list[tuple[float, float, set[str]]] = []
+            for idx_a in range(len(via_entries)):
+                in_a, out_a, pts_a = via_entries[idx_a]
+                for idx_b in range(idx_a + 1, len(via_entries)):
+                    in_b, out_b, pts_b = via_entries[idx_b]
+                    if in_a == in_b:
+                        continue
+                    # Find closest or intersecting segment pair inside junction
+                    best_d2 = float("inf")
+                    best_xy: tuple[float, float] | None = None
+                    for sa in range(len(pts_a) - 1):
+                        ax0, ay0 = pts_a[sa]
+                        ax1, ay1 = pts_a[sa + 1]
+                        ux, uy = ax1 - ax0, ay1 - ay0
+                        for sb in range(len(pts_b) - 1):
+                            bx0, by0 = pts_b[sb]
+                            bx1, by1 = pts_b[sb + 1]
+                            vx, vy = bx1 - bx0, by1 - by0
+                            denom = ux * vy - uy * vx
+                            if abs(denom) > 1e-6:
+                                wx, wy = bx0 - ax0, by0 - ay0
+                                ta = (wx * vy - wy * vx) / denom
+                                tb = (wx * uy - wy * ux) / denom
+                                if -0.05 <= ta <= 1.05 and -0.05 <= tb <= 1.05:
+                                    best_d2 = 0.0
+                                    best_xy = (ax0 + max(0.0, min(1.0, ta)) * ux, ay0 + max(0.0, min(1.0, ta)) * uy)
+                                    break
+                            mx_ab = 0.5 * (0.5 * (ax0 + ax1) + 0.5 * (bx0 + bx1))
+                            my_ab = 0.5 * (0.5 * (ay0 + ay1) + 0.5 * (by0 + by1))
+                            d2 = _point_to_segment_dist_sq(mx_ab, my_ab, ax0, ay0, ax1, ay1) + _point_to_segment_dist_sq(
+                                mx_ab, my_ab, bx0, by0, bx1, by1
+                            )
+                            if d2 < best_d2:
+                                best_d2 = d2
+                                best_xy = (mx_ab, my_ab)
+                        if best_d2 == 0.0:
+                            break
+                    if best_xy is not None and best_d2 <= 2.6:
+                        cx_i, cy_i = best_xy
+                        merged_existing = False
+                        for c_idx, (ex_x, ex_y, ex_edges) in enumerate(cell_clusters):
+                            if math.hypot(cx_i - ex_x, cy_i - ex_y) <= 3.4:
+                                ex_edges.update((in_a, in_b))
+                                cell_clusters[c_idx] = (0.5 * (ex_x + cx_i), 0.5 * (ex_y + cy_i), ex_edges)
+                                merged_existing = True
+                                break
+                        if not merged_existing and len(cell_clusters) < 16:
+                            cell_clusters.append((cx_i, cy_i, {in_a, in_b, out_a, out_b}))
+
+            for c_idx, (ccx, ccy, c_edges) in enumerate(cell_clusters):
+                conflict_cells_out.append(
+                    {
+                        "cell_id": f"{nid}:c{c_idx}",
+                        "junction_id": nid,
+                        "xy": [round(ccx, 3), round(ccy, 3)],
+                        "radius_m": 2.1,
+                        "edges": sorted(c_edges),
+                    }
+                )
 
     # 3D Traffic Signal Poles & Controlled Link Bulbs (1-to-1 with tls_states[tls_id][link_index])
     signals_out: list[dict[str, Any]] = []
@@ -1017,6 +1176,12 @@ def export_scene_3d_from_files(
             for j in junctions_out
             if "traffic_light" in str(j.get("node_type", "")).lower()
         ]
+        if len(tls_junction_coords) < 4:
+            tls_junction_coords = [
+                (float(j["coord_xy"][0]), float(j["coord_xy"][1]))
+                for j in junctions_out
+                if int(j.get("incoming_edge_count", 0)) >= 3
+            ]
         buildings_out, parks_out = _generate_procedural_city_blocks(
             junction_coords=junction_coords,
             road_segments=road_segments,
@@ -1041,11 +1206,15 @@ def export_scene_3d_from_files(
         signals=signals_out,
     )
     full_bounds["focus_bounds"] = dict(focus_bounds)
+    default_signal_free = len(signals_out) == 0 and any(
+        "unregulated" in str(j.get("node_type", "")).lower() for j in junctions_out
+    )
 
     scene_dict: dict[str, Any] = {
         "schema_version": SCENE_SCHEMA_VERSION,
         "network_id": network_id,
         "source_mode": "osm_poly" if poly_p is not None else "procedural_blocks",
+        "default_signal_free": default_signal_free,
         "bounds": full_bounds,
         "focus_bounds": focus_bounds,
         "lanes": lanes_out,
@@ -1054,6 +1223,7 @@ def export_scene_3d_from_files(
         "turn_arrows": turn_arrows_out,
         "crosswalks": crosswalks_out,
         "junctions": junctions_out,
+        "conflict_cells": conflict_cells_out,
         "signals": signals_out,
         "buildings": buildings_out,
         "parks": parks_out,
@@ -1081,13 +1251,47 @@ def export_scene_3d(
             context={"type": type(topology).__name__},
         )
     topology.validate_integrity()
-    return export_scene_3d_from_files(
+    scene_dict = export_scene_3d_from_files(
         net_xml_path=topology.net_xml_path,
         poly_xml_path=topology.poly_xml_path,
         network_id=topology.network_id,
         edge_to_corridor=topology.edge_to_corridor,
-        output_path=output_path,
+        output_path=None,
     )
+
+    # Prefer canonical v0.3 JunctionSpec.conflict_cells when populated on RoadTopology
+    topo_cells: list[dict[str, Any]] = []
+    for jid, jspec in sorted(topology.junctions.items()):
+        spec_cells = getattr(jspec, "conflict_cells", None) or ()
+        for c_idx, cell in enumerate(spec_cells):
+            raw_xy = (
+                getattr(cell, "conflict_xy", None)
+                or getattr(cell, "center_xy", None)
+                or getattr(cell, "coord_xy", None)
+                or getattr(cell, "xy", None)
+            )
+            if raw_xy is None or len(raw_xy) < 2:
+                continue
+            topo_cells.append(
+                {
+                    "cell_id": str(getattr(cell, "cell_id", f"{jid}:c{c_idx}")),
+                    "junction_id": str(jid),
+                    "xy": [round(float(raw_xy[0]), 3), round(float(raw_xy[1]), 3)],
+                    "radius_m": round(float(getattr(cell, "radius_m", 2.1)), 3),
+                    "is_merge": bool(getattr(cell, "is_merge", False)),
+                }
+            )
+    if topo_cells:
+        scene_dict["conflict_cells"] = topo_cells
+
+    if output_path is not None:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = out_p.parent / f".{out_p.name}.pid{os.getpid()}.tmp"
+        tmp_p.write_text(json.dumps(scene_dict, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_p, out_p)
+
+    return scene_dict
 
 
 __all__ = [

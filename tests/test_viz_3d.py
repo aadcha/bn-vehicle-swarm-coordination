@@ -253,11 +253,21 @@ def test_viz_ast_and_offline_purity() -> None:
             elif isinstance(node, ast.ImportFrom):
                 assert node.module not in ("traci", "libsumo"), f"Unexpected SUMO runtime import in {py_path}"
 
-    template_html = (VIZ_DIR / "templates" / "city_dbn_3d.html").read_text(encoding="utf-8")
-    engine_js = (VIZ_DIR / "assets" / "city_engine_webgl2.js").read_text(encoding="utf-8")
-    url_re = re.compile(r"https?://", flags=re.IGNORECASE)
-    assert url_re.findall(template_html) == []
-    assert url_re.findall(engine_js) == []
+    for html_name in ("city_dbn_3d.html", "godmode_live.html"):
+        html_txt = (VIZ_DIR / "templates" / html_name).read_text(encoding="utf-8")
+        url_re = re.compile(r"https?://", flags=re.IGNORECASE)
+        assert url_re.findall(html_txt) == [], f"External URL found in {html_name}"
+
+    node_bin = shutil.which("node") or (
+        "/opt/homebrew/bin/node" if Path("/opt/homebrew/bin/node").is_file() else None
+    )
+    assert node_bin is not None, "node binary required for JS syntax verification"
+    for js_name in ("city_engine_webgl2.js", "godmode_live.js"):
+        js_path = VIZ_DIR / "assets" / js_name
+        js_txt = js_path.read_text(encoding="utf-8")
+        assert re.findall(r"https?://", js_txt, flags=re.IGNORECASE) == [], f"External URL found in {js_name}"
+        proc = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"node --check failed on {js_name}:\n{proc.stderr}"
 
 
 def test_triangulate_concave_polygon_2d() -> None:
@@ -881,3 +891,370 @@ def test_publication_plots_2d_and_no_cwd_mplconfig(tmp_path: Path) -> None:
     # Verify zero `.mplconfig` created in Path.cwd()
     if not existed_before:
         assert not cwd_mpl.exists(), "swarm.viz must NEVER create .mplconfig inside Path.cwd()!"
+
+
+def test_export_scene_3d_unregulated_and_conflict_cells() -> None:
+    """Verify signal-free unregulated scene extraction, conflict cells, crosswalks, and omitted stop-bars."""
+    from swarm.config import load_scenario_config
+    from swarm.env.corridors import load_or_build_topology
+
+    unreg_scen_path = REPO_ROOT / "configs" / "scenarios" / "grid3x3_unregulated_weave.json"
+    assert unreg_scen_path.is_file()
+    scen = load_scenario_config(unreg_scen_path)
+    topo = load_or_build_topology(scen, repo_root=REPO_ROOT)
+    scene = export_scene_3d(topo)
+    assert scene["default_signal_free"] is True
+    assert scene["signals"] == []
+    assert scene["stop_bars"] == []
+    assert len(scene["conflict_cells"]) >= 8
+    assert len(scene["buildings"]) >= 4
+
+
+def test_trace_recorder_and_soa_v2_multimodal_roundtrip(tmp_path: Path) -> None:
+    """Verify multi-class vehicles, walking/jaywalking pedestrians, roadblocks, grip_mu, and signal_free in soa_v2."""
+    from swarm.contracts import PedestrianRawTelemetry
+
+    topo = _build_synthetic_topology(tmp_path)
+    scene = export_scene_3d(topo)
+    first_lane_id = scene["lanes"][0]["lane_id"]
+    first_edge_id = scene["lanes"][0]["edge_id"]
+
+    rec = EpisodeTraceRecorder(
+        scenario_id="synthetic_multimodal",
+        policy_name="neural_dbn",
+        seed=3000,
+        topology=topo,
+    )
+    for k in range(22):
+        t = round(0.5 * k, 3)
+        vehs = (
+            VehicleRawTelemetry(
+                veh_id="av_0",
+                vtype="av_sedan",
+                center_xy=(10.0 + k * 1.5, 12.0),
+                yaw_ccw_rad=0.0,
+                speed=8.0,
+                accel=0.2,
+                road_id=first_edge_id,
+                lane_id=first_lane_id,
+                lane_index=0,
+                lane_pos=min(80.0, 5.0 + k * 1.5),
+                lane_length=100.0,
+                route_edges=(first_edge_id,),
+                route_index=0,
+                route_goal=first_edge_id,
+                length=4.6,
+                width=1.88,
+                brake_light=False,
+                turn_signal=0,
+                leader_id=None,
+                leader_gap=None,
+                time_loss=1.2,
+                waiting_time=0.0,
+                co2_mg_s=120.0,
+                scheduled_depart=0.0,
+                is_autonomous=True,
+                is_emergency=False,
+            ),
+            VehicleRawTelemetry(
+                veh_id="hum_0",
+                vtype="human_sedan",
+                center_xy=(8.0 + k * 1.2, 15.5),
+                yaw_ccw_rad=0.0,
+                speed=6.5,
+                accel=0.0,
+                road_id=first_edge_id,
+                lane_id=first_lane_id,
+                lane_index=0,
+                lane_pos=min(80.0, 3.0 + k * 1.2),
+                lane_length=100.0,
+                route_edges=(first_edge_id,),
+                route_index=0,
+                route_goal=first_edge_id,
+                length=4.5,
+                width=1.85,
+                brake_light=True,
+                turn_signal=1,
+                leader_id=None,
+                leader_gap=None,
+                time_loss=2.4,
+                waiting_time=0.0,
+                co2_mg_s=160.0,
+                scheduled_depart=0.0,
+                is_autonomous=False,
+                is_emergency=False,
+            ),
+            VehicleRawTelemetry(
+                veh_id="emerg_0",
+                vtype="av_emergency",
+                center_xy=(14.0 + k * 2.0, 12.0),
+                yaw_ccw_rad=0.0,
+                speed=12.0,
+                accel=0.5,
+                road_id=first_edge_id,
+                lane_id=first_lane_id,
+                lane_index=0,
+                lane_pos=min(90.0, 10.0 + k * 2.0),
+                lane_length=100.0,
+                route_edges=(first_edge_id,),
+                route_index=0,
+                route_goal=first_edge_id,
+                length=5.2,
+                width=2.05,
+                brake_light=False,
+                turn_signal=0,
+                leader_id=None,
+                leader_gap=None,
+                time_loss=0.1,
+                waiting_time=0.0,
+                co2_mg_s=190.0,
+                scheduled_depart=0.0,
+                is_autonomous=True,
+                is_emergency=True,
+            ),
+        )
+        peds = (
+            PedestrianRawTelemetry(
+                ped_id="ped_cw_0",
+                center_xy=(25.0, 10.0 + 0.4 * k),
+                yaw_ccw_rad=1.57,
+                speed_mps=1.35,
+                edge_id=":J0_c0",
+                lane_pos_m=1.5,
+                waiting_time_s=0.0,
+                time_loss_s=0.0,
+                is_jaywalking=False,
+                crosswalk_id=":J0_c0",
+            ),
+            PedestrianRawTelemetry(
+                ped_id="ped_jw_0",
+                center_xy=(35.0, 14.0 - 0.5 * k),
+                yaw_ccw_rad=-1.57,
+                speed_mps=1.65,
+                edge_id=first_edge_id,
+                lane_pos_m=18.0,
+                waiting_time_s=0.0,
+                time_loss_s=0.0,
+                is_jaywalking=True,
+                crosswalk_id=None,
+            ),
+        )
+        gt = GroundTruthStepRecord(
+            sim_time=t,
+            raw_vehicles=vehs,
+            collisions=0,
+            teleports=0,
+            emergency_stops=0,
+            emergency_brakes=0,
+            near_misses_ttc=0,
+            min_ttc_s=99.0,
+            reroutes_applied=0,
+            v2x_sent=2,
+            v2x_delivered=2,
+            step_co2_mg=470.0,
+            spillback_corridor_count=0,
+            raw_pedestrians=peds,
+            grip_mu=0.50,
+        )
+        act = SwarmControlAction(
+            sim_time=t,
+            target_speeds={"av_0": 8.0, "emerg_0": 12.0},
+            post_safety_accels={"av_0": 0.2, "emerg_0": 0.5},
+            modes={
+                "av_0": LongitudinalMode.CRUISE,
+                "hum_0": LongitudinalMode.CRUISE,
+                "emerg_0": LongitudinalMode.GO_WAVE,
+            },
+            tls_desired_greens=None,
+            broadcast_edge_costs=None,
+            v2x_polls=("av_0",),
+            control_latency_ms=0.4,
+        )
+        rec.record_step(
+            gt_record=gt,
+            belief=None,
+            dbn_snapshot=None,
+            action=act,
+            tls_states={},
+            closed_lanes=[first_lane_id],
+            grip_mu=0.50,
+            signal_free=True,
+        )
+
+    trace = rec.finalize()
+    packed = pack_viewer_payload(scene, trace)
+    assert packed["primary_trace"]["encoding"] == "soa_v2"
+    unpacked = unpack_viewer_payload(packed)["primary_trace"]
+    f3 = unpacked["frames"][3]
+    assert f3["signal_free"] is True
+    assert f3["grip_mu"] == pytest.approx(0.50, abs=1e-2)
+    assert first_lane_id in f3["closed_lanes"]
+    assert len(f3["pedestrians"]) == 2
+    by_vid = {v["id"]: v for v in f3["vehicles"]}
+    assert by_vid["av_0"]["is_av"] is True and by_vid["av_0"]["is_emerg"] is False
+    assert by_vid["hum_0"]["is_av"] is False
+    assert by_vid["emerg_0"]["is_emerg"] is True
+
+
+def test_live_godmode_server_websocket_and_sumo_mutations() -> None:
+    """End-to-end integration test for LiveGodModeServer HTTP + RFC-6455 WebSocket + live SUMO mutations."""
+    import os as _os
+    import socket
+    import struct
+    import urllib.request
+
+    from swarm.viz import LiveGodModeServer
+
+    def _ws_send_json(sock: socket.socket, obj: dict[str, Any]) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        mask = _os.urandom(4)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(raw))
+        n = len(raw)
+        if n < 126:
+            hdr = bytes((0x81, 0x80 | n))
+        else:
+            hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+        sock.sendall(hdr + mask + masked)
+
+    def _ws_recv_exact(sock: socket.socket, count: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < count:
+            chunk = sock.recv(count - len(buf))
+            assert chunk, "Unexpected EOF on WebSocket"
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _ws_recv_json(sock: socket.socket) -> dict[str, Any]:
+        while True:
+            b0, b1 = _ws_recv_exact(sock, 2)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", _ws_recv_exact(sock, 2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", _ws_recv_exact(sock, 8))[0]
+            mask_key = _ws_recv_exact(sock, 4) if masked else b""
+            payload = _ws_recv_exact(sock, length)
+            if masked:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x1:
+                return json.loads(payload.decode("utf-8"))
+
+    with LiveGodModeServer(
+        scenario="grid3x3_nominal",
+        policy_name="neural_dbn",
+        host="127.0.0.1",
+        port=0,
+        sumo_backend="traci",
+        seed=3000,
+        repo_root=REPO_ROOT,
+        initial_speed=4.0,
+    ) as srv:
+        assert srv.port > 0
+        with urllib.request.urlopen(srv.url, timeout=5.0) as resp:
+            assert resp.status == 200
+            html_body = resp.read().decode("utf-8")
+            assert "gl-canvas" in html_body
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.port}/healthz", timeout=5.0) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["ok"] is True
+            assert health["scenario_id"] == "grid3x3_nominal"
+
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=10.0) as sock:
+            ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+            req = (
+                f"GET /ws HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
+
+            resp_hdr = bytearray()
+            while b"\r\n\r\n" not in resp_hdr:
+                chunk = sock.recv(1)
+                assert chunk
+                resp_hdr.extend(chunk)
+            assert b"101 Switching Protocols" in resp_hdr
+
+            init_msg = _ws_recv_json(sock)
+            assert init_msg["type"] == "scene_init"
+            assert init_msg["state"]["scenario_id"] == "grid3x3_nominal"
+            sample_lane = init_msg["scene"]["lanes"][0]["lane_id"]
+
+            # Wait for at least one live step message
+            got_step = None
+            for _ in range(15):
+                msg = _ws_recv_json(sock)
+                if msg["type"] == "step":
+                    got_step = msg
+                    break
+            assert got_step is not None
+            assert got_step["frame"]["t"] > init_msg["initial_frame"]["t"]
+
+            def _send_and_expect_sync(cmd_dict: dict[str, Any]) -> dict[str, Any]:
+                _ws_send_json(sock, cmd_dict)
+                for _ in range(25):
+                    m = _ws_recv_json(sock)
+                    if m["type"] == "state_sync":
+                        return m
+                raise AssertionError(f"Did not receive state_sync for {cmd_dict}")
+
+            # 1. Pause + Step Once
+            sync_pause = _send_and_expect_sync({"type": "set_playback", "paused": True, "speed": 2.0})
+            assert sync_pause["state"]["paused"] is True
+            assert sync_pause["state"]["speed"] == pytest.approx(2.0)
+
+            sync_step = _send_and_expect_sync({"type": "step_once"})
+            assert "Stepped to" in sync_step["state"]["status_text"]
+
+            # 2. Signal-Free Pure Weaving Toggle
+            sync_weave = _send_and_expect_sync({"type": "set_signal_free", "enabled": True})
+            assert sync_weave["state"]["signal_free"] is True
+
+            # 3. Regime & Traffic Mix Sliders
+            sync_reg = _send_and_expect_sync({"type": "set_regime", "regime": "pure_av_no_peds"})
+            assert sync_reg["state"]["regime"] == "pure_av_no_peds"
+            assert sync_reg["state"]["av_share"] == pytest.approx(1.0)
+            assert sync_reg["state"]["ped_rate_per_min"] == pytest.approx(0.0)
+
+            sync_mix = _send_and_expect_sync(
+                {"type": "set_traffic_mix", "av_share": 0.55, "ped_rate_per_min": 30.0, "jaywalk_prob": 0.15}
+            )
+            assert sync_mix["state"]["regime"] == "mixed_human_av_peds"
+            assert sync_mix["state"]["av_share"] == pytest.approx(0.55, abs=1e-2)
+
+            # 4. Weather Grip & Wireless Dropout
+            sync_rain = _send_and_expect_sync({"type": "set_weather", "rain": True, "grip_mu": 0.50})
+            assert sync_rain["state"]["grip_mu"] == pytest.approx(0.50)
+
+            sync_drop = _send_and_expect_sync({"type": "set_wireless_dropout", "enabled": True})
+            assert sync_drop["state"]["wireless_dropout"] is True
+
+            # 5. Rush Wave & Map Tools (Roadblock, Curb Van, Emergency)
+            sync_rush = _send_and_expect_sync({"type": "trigger_rush_wave", "count": 6})
+            assert "Rush wave" in sync_rush["state"]["status_text"]
+
+            sync_rb = _send_and_expect_sync({"type": "map_tool", "tool": "roadblock", "lane_id": sample_lane})
+            assert sample_lane in sync_rb["state"]["closed_lanes"]
+
+            sync_clear = _send_and_expect_sync({"type": "clear_roadblocks"})
+            assert sample_lane not in sync_clear["state"]["closed_lanes"]
+
+            sync_van = _send_and_expect_sync({"type": "map_tool", "tool": "delivery", "lane_id": sample_lane})
+            assert "Curb delivery van" in sync_van["state"]["status_text"]
+
+            sync_emg = _send_and_expect_sync({"type": "map_tool", "tool": "emergency", "lane_id": sample_lane})
+            assert "emerg_live_" in sync_emg["state"]["status_text"]
+
+            # 6. Live Policy Switch
+            sync_pol = _send_and_expect_sync({"type": "set_policy", "policy_name": "max_pressure_signal"})
+            assert sync_pol["state"]["policy_name"] == "max_pressure_signal"
+
+            # Close WebSocket cleanly
+            mask = _os.urandom(4)
+            sock.sendall(bytes((0x88, 0x80)) + mask)

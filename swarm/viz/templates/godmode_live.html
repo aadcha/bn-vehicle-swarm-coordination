@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<title>Swarm Live — Interactive 3D City &amp; Neural DBN Sandbox</title>
+<style>
+@layer base, hud, states;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --bg-canvas: #0a0e16;
+    --surface-glass: rgba(11, 15, 24, 0.84);
+    --surface-elevated: rgba(18, 24, 37, 0.92);
+    --surface-subtle: rgba(255, 255, 255, 0.045);
+    --surface-hover: rgba(255, 255, 255, 0.085);
+    --border-hairline: rgba(148, 163, 184, 0.16);
+    --border-strong: rgba(148, 163, 184, 0.30);
+    --text-primary: #f1f5f9;
+    --text-secondary: #94a3b8;
+    --text-muted: #64748b;
+    --accent-primary: #38bdf8;
+    --accent-active-bg: rgba(56, 189, 248, 0.16);
+    --accent-weave: #2dd4bf;
+    --accent-weave-bg: rgba(45, 212, 191, 0.16);
+    --status-live: #10b981;
+    --status-warn: #f59e0b;
+    --status-danger: #ef4444;
+    --radius-sm: 6px;
+    --radius-md: 9px;
+    --radius-lg: 12px;
+    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  button, select, input {
+    font: inherit;
+    color: inherit;
+  }
+}
+
+@layer hud {
+  #app-root {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  #gl-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+    touch-action: none;
+  }
+
+  #gl-canvas.tool-crosshair {
+    cursor: crosshair;
+  }
+
+  #gl-canvas:active:not(.tool-crosshair) {
+    cursor: grabbing;
+  }
+
+  .glass-bar {
+    background: var(--surface-glass);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    box-shadow: 0 8px 28px rgba(2, 6, 14, 0.45);
+  }
+
+  /* Top Floating Bar */
+  #hud-top {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    right: 12px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    pointer-events: none;
+    flex-wrap: wrap;
+  }
+
+  .hud-cluster {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+  }
+
+  .conn-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 6px 0 4px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+  }
+
+  .conn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--status-warn);
+    flex-shrink: 0;
+  }
+
+  .divider-v {
+    width: 1px;
+    height: 18px;
+    background: var(--border-hairline);
+    margin: 0 2px;
+    flex-shrink: 0;
+  }
+
+  /* Branded Select */
+  .select-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .select-wrap::after {
+    content: "";
+    position: absolute;
+    right: 9px;
+    top: 50%;
+    width: 5px;
+    height: 5px;
+    border-right: 1.5px solid var(--text-secondary);
+    border-bottom: 1.5px solid var(--text-secondary);
+    transform: translateY(-65%) rotate(45deg);
+    pointer-events: none;
+  }
+
+  .hud-select {
+    appearance: none;
+    -webkit-appearance: none;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    padding: 5px 24px 5px 9px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    cursor: pointer;
+    max-width: 225px;
+    text-overflow: ellipsis;
+  }
+
+  .hud-select option {
+    background: #0f172a;
+    color: #f1f5f9;
+  }
+
+  /* Buttons & Segmented Controls */
+  .hud-btn {
+    appearance: none;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    padding: 5px 9px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    white-space: nowrap;
+  }
+
+  .segmented-group {
+    display: inline-flex;
+    align-items: center;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .seg-btn {
+    appearance: none;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    white-space: nowrap;
+  }
+
+  /* Native Switch Control */
+  .switch-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 9px 4px 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hairline);
+    background: var(--surface-subtle);
+    cursor: pointer;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 0;
+    cursor: pointer;
+    font-size: 11.5px;
+    color: var(--text-primary);
+  }
+
+  .switch-row .sub-hint {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+
+  input[type="checkbox"][role="switch"] {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    width: 30px;
+    height: 17px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.25);
+    border: 1px solid rgba(148, 163, 184, 0.32);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  input[type="checkbox"][role="switch"]::before {
+    content: "";
+    position: absolute;
+    top: 1.5px;
+    left: 1.5px;
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    transition: transform 140ms ease, background-color 140ms ease;
+  }
+
+  /* Telemetry Strip */
+  #telemetry-strip {
+    position: fixed;
+    top: 56px;
+    left: 12px;
+    z-index: 18;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 6px 12px;
+    pointer-events: auto;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .kpi-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .kpi-label {
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Collapsible Minimalist God-Mode Sandbox Card */
+  #godmode-drawer {
+    position: fixed;
+    top: 56px;
+    right: 12px;
+    width: 304px;
+    max-height: calc(100vh - 124px);
+    overflow-y: auto;
+    z-index: 19;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    pointer-events: auto;
+  }
+
+  .drawer-section {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .drawer-section + .drawer-section {
+    padding-top: 10px;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+
+  .regime-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+  }
+
+  .regime-grid .seg-btn {
+    text-align: center;
+    padding: 5px 4px;
+    font-size: 10.5px;
+  }
+
+  /* Range Sliders */
+  .slider-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .slider-meta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .slider-readout {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  input[type="range"].hud-slider {
+    --control-value: 50%;
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    height: 18px;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  input[type="range"].hud-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      var(--accent-primary) 0%,
+      var(--accent-primary) var(--control-value),
+      rgba(148, 163, 184, 0.24) var(--control-value),
+      rgba(148, 163, 184, 0.24) 100%
+    );
+  }
+
+  input[type="range"].hud-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 13px;
+    height: 13px;
+    margin-top: -4.5px;
+    border-radius: 999px;
+    background: #f8fafc;
+    border: 1.5px solid var(--accent-primary);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  }
+
+  input[type="range"].hud-slider::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.24);
+  }
+
+  input[type="range"].hud-slider::-moz-range-progress {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--accent-primary);
+  }
+
+  input[type="range"].hud-slider::-moz-range-thumb {
+    width: 13px;
+    height: 13px;
+    border-radius: 999px;
+    background: #f8fafc;
+    border: 1.5px solid var(--accent-primary);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  }
+
+  .action-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .action-grid .hud-btn {
+    text-align: center;
+    padding: 6px 8px;
+  }
+
+  .status-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-hairline);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  #status-line {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  #ckpt-badge {
+    flex-shrink: 0;
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
+  /* Compact Selected Vehicle Inspector */
+  #inspector-card {
+    position: fixed;
+    left: 12px;
+    bottom: 62px;
+    z-index: 18;
+    padding: 8px 11px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-variant-numeric: tabular-nums;
+    pointer-events: auto;
+  }
+
+  .insp-title {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .insp-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    display: flex;
+    gap: 10px;
+  }
+
+  /* Bottom Floating Transport & Map-Tool Bar */
+  #hud-bottom {
+    position: fixed;
+    bottom: 12px;
+    left: 12px;
+    right: 12px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    pointer-events: none;
+    flex-wrap: wrap;
+  }
+
+  #hover-lane-readout {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    min-width: 168px;
+    text-align: right;
+    padding: 0 6px;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer states {
+  [hidden] {
+    display: none !important;
+  }
+
+  .hud-btn:hover,
+  .hud-select:hover,
+  .switch-pill:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .seg-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .hud-btn.is-active,
+  .seg-btn.is-active {
+    background: var(--accent-active-bg);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: #e0f2fe;
+  }
+
+  .switch-pill.is-weave-active {
+    background: var(--accent-weave-bg);
+    border-color: rgba(45, 212, 191, 0.45);
+    color: #ccfbf1;
+  }
+
+  input[type="checkbox"][role="switch"]:checked {
+    background: rgba(56, 189, 248, 0.38);
+    border-color: var(--accent-primary);
+  }
+
+  #toggle-signal-free:checked {
+    background: rgba(45, 212, 191, 0.42);
+    border-color: var(--accent-weave);
+  }
+
+  input[type="checkbox"][role="switch"]:checked::before {
+    transform: translateX(13px);
+    background: #ffffff;
+  }
+
+  .hud-btn:focus-visible,
+  .seg-btn:focus-visible,
+  .hud-select:focus-visible,
+  input[type="checkbox"][role="switch"]:focus-visible,
+  input[type="range"].hud-slider:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+  }
+
+  .conn-dot.is-live {
+    background: var(--status-live);
+  }
+
+  .conn-dot.is-paused {
+    background: var(--accent-primary);
+  }
+
+  .conn-dot.is-error {
+    background: var(--status-danger);
+  }
+
+  .kpi-val.is-alert {
+    color: #fca5a5;
+  }
+
+  .kpi-val.is-weave {
+    color: var(--accent-weave);
+  }
+}
+</style>
+</head>
+<body>
+<div id="app-root">
+  <canvas id="gl-canvas" aria-label="Live 3D City Simulation Canvas"></canvas>
+
+  <!-- Top Control Bar -->
+  <header id="hud-top">
+    <div class="hud-cluster glass-bar">
+      <div class="conn-badge" title="Live SUMO WebSocket Connection">
+        <span id="conn-dot" class="conn-dot"></span>
+        <span id="conn-label">CONNECTING</span>
+      </div>
+      <span class="divider-v" aria-hidden="true"></span>
+      <div class="select-wrap">
+        <select id="select-scenario" class="hud-select" aria-label="City Scenario"></select>
+      </div>
+      <div class="select-wrap">
+        <select id="select-policy" class="hud-select" aria-label="Coordination Policy"></select>
+      </div>
+      <span class="divider-v" aria-hidden="true"></span>
+      <label id="pill-signal-free" class="switch-pill" for="toggle-signal-free" title="Toggle between Regulated Traffic Signals and Signal-Free Continuous Weaving">
+        <input type="checkbox" role="switch" id="toggle-signal-free" />
+        <span>Signal-Free Weaving</span>
+      </label>
+    </div>
+
+    <div class="hud-cluster glass-bar">
+      <div class="segmented-group" role="group" aria-label="Camera Mode">
+        <button type="button" class="seg-btn is-active" data-cam="orbit">3D</button>
+        <button type="button" class="seg-btn" data-cam="birdseye">Top</button>
+        <button type="button" class="seg-btn" data-cam="follow">Follow</button>
+        <button type="button" class="seg-btn" id="btn-cam-fit" title="Reset Camera Bounds">Fit</button>
+      </div>
+      <span class="divider-v" aria-hidden="true"></span>
+      <button type="button" class="hud-btn is-active" id="btn-layer-arcs" title="Toggle Neural DBN Causal Arcs">DBN Arcs</button>
+      <button type="button" class="hud-btn is-active" id="btn-layer-cells" title="Toggle 2D Conflict Cells">Cells</button>
+      <button type="button" class="hud-btn is-active" id="btn-layer-bldgs" title="Toggle 3D Urban Buildings">Buildings</button>
+      <span class="divider-v" aria-hidden="true"></span>
+      <button type="button" class="hud-btn is-active" id="btn-drawer-toggle" aria-expanded="true" aria-controls="godmode-drawer">Sandbox</button>
+    </div>
+  </header>
+
+  <!-- Compact Live Telemetry Strip -->
+  <section id="telemetry-strip" class="glass-bar" aria-label="Live Simulation Telemetry">
+    <div class="kpi-cell">
+      <span class="kpi-label">Sim Clock</span>
+      <span class="kpi-val" id="kpi-clock">00:00.0 · -- fps</span>
+    </div>
+    <span class="divider-v" aria-hidden="true"></span>
+    <div class="kpi-cell">
+      <span class="kpi-label">Active Fleet</span>
+      <span class="kpi-val" id="kpi-fleet">0 AV · 0 HUM · 0 PED</span>
+    </div>
+    <span class="divider-v" aria-hidden="true"></span>
+    <div class="kpi-cell">
+      <span class="kpi-label">Throughput</span>
+      <span class="kpi-val" id="kpi-throughput">0 veh/h</span>
+    </div>
+    <span class="divider-v" aria-hidden="true"></span>
+    <div class="kpi-cell">
+      <span class="kpi-label">Mean Delay</span>
+      <span class="kpi-val" id="kpi-delay">0.0 s</span>
+    </div>
+    <span class="divider-v" aria-hidden="true"></span>
+    <div class="kpi-cell">
+      <span class="kpi-label">Weave Clear</span>
+      <span class="kpi-val" id="kpi-weave">--</span>
+    </div>
+    <span class="divider-v" aria-hidden="true"></span>
+    <div class="kpi-cell">
+      <span class="kpi-label">Collisions</span>
+      <span class="kpi-val" id="kpi-collisions">0</span>
+    </div>
+    <span class="divider-v" aria-hidden="true"></span>
+    <div class="kpi-cell">
+      <span class="kpi-label">Grip</span>
+      <span class="kpi-val" id="kpi-grip">0.85 mu</span>
+    </div>
+  </section>
+
+  <!-- Collapsible Minimalist God-Mode Panel -->
+  <aside id="godmode-drawer" class="glass-bar" aria-label="God-Mode Live Controls">
+    <div class="drawer-section">
+      <div class="section-header">
+        <span>Traffic Regime</span>
+        <span id="regime-tag">Mixed</span>
+      </div>
+      <div class="regime-grid" role="group" aria-label="Traffic Regime Preset">
+        <button type="button" class="seg-btn" data-regime="pure_av_no_peds">100% AV</button>
+        <button type="button" class="seg-btn" data-regime="pure_av_with_peds">AV + Peds</button>
+        <button type="button" class="seg-btn is-active" data-regime="mixed_human_av_peds">Mixed + Peds</button>
+      </div>
+    </div>
+
+    <div class="drawer-section">
+      <div class="section-header">
+        <span>Live Fleet &amp; Pedestrian Mix</span>
+      </div>
+
+      <div class="slider-field">
+        <div class="slider-meta">
+          <label for="slider-av-share">AV / Human Share</label>
+          <span class="slider-readout" id="val-av-share">65% AV · 35% HUM</span>
+        </div>
+        <input type="range" class="hud-slider" id="slider-av-share" min="0" max="100" step="5" value="65" />
+      </div>
+
+      <div class="slider-field">
+        <div class="slider-meta">
+          <label for="slider-ped-rate">Crosswalk Ped Rate</label>
+          <span class="slider-readout" id="val-ped-rate">24 /min</span>
+        </div>
+        <input type="range" class="hud-slider" id="slider-ped-rate" min="0" max="80" step="2" value="24" />
+      </div>
+
+      <div class="slider-field">
+        <div class="slider-meta">
+          <label for="slider-jaywalk">Jaywalk Probability</label>
+          <span class="slider-readout" id="val-jaywalk">10%</span>
+        </div>
+        <input type="range" class="hud-slider" id="slider-jaywalk" min="0" max="50" step="2" value="10" />
+      </div>
+    </div>
+
+    <div class="drawer-section">
+      <div class="section-header">
+        <span>Environment &amp; Perturbations</span>
+      </div>
+
+      <label class="switch-row" for="toggle-rain">
+        <span>Wet Asphalt / Rain <span class="sub-hint">(mu=0.50)</span></span>
+        <input type="checkbox" role="switch" id="toggle-rain" />
+      </label>
+
+      <label class="switch-row" for="toggle-dropout">
+        <span>Wireless V2X Dropout <span class="sub-hint">(45%)</span></span>
+        <input type="checkbox" role="switch" id="toggle-dropout" />
+      </label>
+
+      <div class="action-grid">
+        <button type="button" class="hud-btn" id="btn-rush-wave">Rush Wave (+12)</button>
+        <button type="button" class="hud-btn" id="btn-dispatch-emerg">Dispatch Emergency</button>
+        <button type="button" class="hud-btn" id="btn-clear-blocks" style="grid-column: span 2;">Clear All Roadblocks</button>
+      </div>
+    </div>
+
+    <div class="status-footer">
+      <span id="status-line">Ready</span>
+      <span id="ckpt-badge">DBN</span>
+    </div>
+  </aside>
+
+  <!-- Compact Vehicle Inspector Pill -->
+  <div id="inspector-card" class="glass-bar" hidden>
+    <span class="insp-title" id="insp-id">--</span>
+    <div class="insp-meta">
+      <span id="insp-class">AV</span>
+      <span id="insp-speed">0.0 m/s</span>
+      <span id="insp-mode">CRUISE</span>
+      <span id="insp-delay">P(d) 0%</span>
+    </div>
+    <button type="button" class="hud-btn" id="btn-insp-close" style="padding: 2px 7px;">Close</button>
+  </div>
+
+  <!-- Bottom Playback & Click-on-Map Tool Bar -->
+  <footer id="hud-bottom">
+    <div class="hud-cluster glass-bar">
+      <button type="button" class="hud-btn is-active" id="btn-play-pause" style="min-width: 62px;">Pause</button>
+      <button type="button" class="hud-btn" id="btn-step" title="Advance Single Simulation Step">Step</button>
+      <button type="button" class="hud-btn" id="btn-restart" title="Restart Current Episode">Restart</button>
+      <span class="divider-v" aria-hidden="true"></span>
+      <div class="segmented-group" role="group" aria-label="Simulation Speed">
+        <button type="button" class="seg-btn" data-speed="0.5">0.5x</button>
+        <button type="button" class="seg-btn is-active" data-speed="1">1x</button>
+        <button type="button" class="seg-btn" data-speed="2">2x</button>
+        <button type="button" class="seg-btn" data-speed="4">4x</button>
+      </div>
+    </div>
+
+    <div class="hud-cluster glass-bar">
+      <div class="segmented-group" role="group" aria-label="Map Click Tool">
+        <button type="button" class="seg-btn is-active" data-tool="inspect" title="Click vehicles to inspect; drag to orbit">Inspect</button>
+        <button type="button" class="seg-btn" data-tool="roadblock" title="Click any lane in 3D city to toggle lane closure">Roadblock</button>
+        <button type="button" class="seg-btn" data-tool="delivery" title="Click any lane to park a hazard-blinking delivery van">Curb Van</button>
+        <button type="button" class="seg-btn" data-tool="emergency" title="Click any street to dispatch an emergency responder">Emergency</button>
+      </div>
+      <span id="hover-lane-readout">DRAG ORBIT · CLICK VEHICLE</span>
+    </div>
+  </footer>
+</div>
+
+<script src="/assets/city_engine_webgl2.js"></script>
+<script src="/assets/godmode_live.js"></script>
+</body>
+</html>

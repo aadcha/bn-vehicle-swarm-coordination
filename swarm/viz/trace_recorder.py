@@ -9,7 +9,7 @@ strings, filtered belief uncertainties & corridor congestion (:class:`SwarmBelie
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 import math
 import os
@@ -32,6 +32,23 @@ from ..logging_utils import (
     get_logger,
     require_finite,
 )
+
+
+def _infer_vehicle_class_flags(rv: Any) -> tuple[bool, bool]:
+    """Infer ``(is_av, is_emergency)`` from explicit contract attributes or ``vtype`` naming."""
+    vtype_low = str(getattr(rv, "vtype", "")).lower()
+    if vtype_low.startswith("human"):
+        is_av = False
+    else:
+        raw_av = getattr(rv, "is_autonomous", getattr(rv, "is_av", None))
+        is_av = bool(raw_av) if raw_av is not None else True
+    raw_emerg = getattr(rv, "is_emergency", None)
+    is_emerg = (
+        bool(raw_emerg)
+        if raw_emerg is not None and (bool(raw_emerg) or "emerg" not in vtype_low)
+        else any(tok in vtype_low for tok in ("emerg", "ambulance", "fire", "police"))
+    )
+    return is_av, is_emerg
 
 
 def _shannon_entropy(probs: tuple[float, ...]) -> float:
@@ -97,6 +114,10 @@ class EpisodeTraceRecorder:
         dbn_snapshot: DBNStateSnapshot | None,
         action: SwarmControlAction,
         tls_states: Mapping[str, str],
+        *,
+        signal_free: bool | None = None,
+        grip_mu: float | None = None,
+        closed_lanes: Sequence[str] | None = None,
     ) -> None:
         """Record one simulation tick into the 3D replay stream."""
         sim_t = float(gt_record.sim_time)
@@ -129,6 +150,7 @@ class EpisodeTraceRecorder:
         active_ids_set: set[str] = set()
         speed_sum = 0.0
         halted_count = 0
+        av_count = 0
 
         for rv in gt_record.raw_vehicles:
             vid = rv.veh_id
@@ -144,6 +166,10 @@ class EpisodeTraceRecorder:
             require_finite(yaw, f"raw_vehicle[{vid}].yaw")
             require_finite(spd, f"raw_vehicle[{vid}].speed")
             require_finite(acc, f"raw_vehicle[{vid}].accel")
+
+            is_av, is_emerg = _infer_vehicle_class_flags(rv)
+            if is_av:
+                av_count += 1
 
             speed_sum += spd
             if spd < 0.5:
@@ -180,6 +206,8 @@ class EpisodeTraceRecorder:
                 {
                     "id": vid,
                     "vtype": rv.vtype,
+                    "is_av": is_av,
+                    "is_emerg": is_emerg,
                     "x": round(cx, 3),
                     "y": round(cy, 3),
                     "yaw": round(yaw, 4),
@@ -199,6 +227,35 @@ class EpisodeTraceRecorder:
                     "d_post": round(d_post, 4),
                     "psi": round(psi_val, 4),
                     "r_score": round(r_score, 3),
+                }
+            )
+
+        # Pedestrians (crosswalk & jaywalking) when present on GroundTruthStepRecord
+        pedestrians_frame: list[dict[str, Any]] = []
+        raw_peds = getattr(gt_record, "raw_pedestrians", None) or getattr(gt_record, "pedestrians", None) or ()
+        for rp in raw_peds:
+            pid = str(getattr(rp, "ped_id", None) or getattr(rp, "id", ""))
+            raw_xy = getattr(rp, "center_xy", None) or getattr(rp, "xy", None) or (0.0, 0.0)
+            px = float(raw_xy[0])
+            py = float(raw_xy[1])
+            pyaw = float(getattr(rp, "yaw_ccw_rad", getattr(rp, "yaw", 0.0)))
+            pspd = float(getattr(rp, "speed_mps", getattr(rp, "speed", getattr(rp, "v", 0.0))))
+            require_finite(px, f"raw_pedestrian[{pid}].x")
+            require_finite(py, f"raw_pedestrian[{pid}].y")
+            require_finite(pyaw, f"raw_pedestrian[{pid}].yaw")
+            require_finite(pspd, f"raw_pedestrian[{pid}].speed")
+            jaywalk = bool(getattr(rp, "is_jaywalking", getattr(rp, "jaywalking", False)))
+            cw_id = getattr(rp, "crosswalk_id", None)
+            in_cross = bool(cw_id is not None or getattr(rp, "in_crosswalk", getattr(rp, "on_crosswalk", not jaywalk)))
+            pedestrians_frame.append(
+                {
+                    "id": pid,
+                    "x": round(px, 3),
+                    "y": round(py, 3),
+                    "yaw": round(pyaw, 4),
+                    "v": round(max(0.0, pspd), 3),
+                    "jaywalk": jaywalk,
+                    "in_crosswalk": in_cross,
                 }
             )
 
@@ -265,6 +322,7 @@ class EpisodeTraceRecorder:
             spillback_corridors_count = sum(1 for h in corridor_heat.values() if h["spill"] >= 0.55 or h["tail"] >= 0.55)
 
         n_veh = len(vehicles_frame)
+        n_ped = len(pedestrians_frame)
         mean_speed = speed_sum / n_veh if n_veh > 0 else 0.0
         mean_psi = (
             sum(v["psi"] for v in vehicles_frame) / n_veh
@@ -277,28 +335,67 @@ class EpisodeTraceRecorder:
             else 0.0
         )
 
-        self._frames.append(
-            {
-                "t": round(sim_t, 3),
-                "vehicles": vehicles_frame,
-                "dbn_edges": edges_frame,
-                "corridor_heat": corridor_heat,
-                "tls": {str(k): str(v) for k, v in tls_states.items()},
-                "v2x_polls": [vid for vid in action.v2x_polls if vid in active_ids_set],
-                "kpi": {
-                    "active_veh": n_veh,
-                    "halted_veh": halted_count,
-                    "mean_speed_mps": round(mean_speed, 3),
-                    "active_edges": total_active_edges,
-                    "mean_psi": round(mean_psi, 4),
-                    "spillback_corridors": spillback_corridors_count,
-                    "cum_collisions": self._cumulative_collisions,
-                    "cum_emerg_brakes": self._cumulative_emerg_brakes,
-                    "cum_reroutes": self._cumulative_reroutes,
-                    "dbn_ms": round(dbn_ms, 3),
-                },
-            }
+        # Weather friction grip_mu & signal-free junction mode
+        resolved_grip = (
+            float(grip_mu)
+            if grip_mu is not None
+            else float(getattr(gt_record, "grip_mu", getattr(belief, "grip_mu", 0.85)))
         )
+        require_finite(resolved_grip, "frame.grip_mu")
+
+        tls_clean = {str(k): str(v) for k, v in tls_states.items()}
+        if signal_free is not None:
+            resolved_signal_free = bool(signal_free)
+        elif belief is not None and belief.junction_control_modes:
+            resolved_signal_free = all(m == "unregulated" for m in belief.junction_control_modes.values())
+        elif tls_clean:
+            resolved_signal_free = all(st != "" and all(ch in ("O", "o") for ch in st) for st in tls_clean.values())
+        else:
+            resolved_signal_free = "unregulated" in self.policy_name.lower() or "unregulated" in self.scenario_id.lower()
+
+        # Closed lanes / active roadblocks & curb blockages
+        closed_set: set[str] = {str(x) for x in (closed_lanes or ())}
+        if belief is not None and self.topology is not None:
+            for eid, open_cnt in belief.open_lanes_by_edge.items():
+                cid = self.topology.edge_to_corridor.get(eid)
+                if cid is not None:
+                    base_lanes = self.topology.corridors[cid].base_lanes
+                    for l_idx in range(max(0, int(open_cnt)), base_lanes):
+                        closed_set.add(f"{eid}_{l_idx}")
+            for eid, rem_s in belief.curb_blockages_by_edge.items():
+                if float(rem_s) > 0.0:
+                    closed_set.add(f"{eid}_0")
+
+        frame_dict: dict[str, Any] = {
+            "t": round(sim_t, 3),
+            "vehicles": vehicles_frame,
+            "pedestrians": pedestrians_frame,
+            "dbn_edges": edges_frame,
+            "corridor_heat": corridor_heat,
+            "tls": tls_clean,
+            "v2x_polls": [vid for vid in action.v2x_polls if vid in active_ids_set],
+            "closed_lanes": sorted(closed_set),
+            "grip_mu": round(resolved_grip, 3),
+            "signal_free": resolved_signal_free,
+            "kpi": {
+                "active_veh": n_veh,
+                "av_veh": av_count,
+                "human_veh": max(0, n_veh - av_count),
+                "active_peds": n_ped,
+                "halted_veh": halted_count,
+                "mean_speed_mps": round(mean_speed, 3),
+                "active_edges": total_active_edges,
+                "mean_psi": round(mean_psi, 4),
+                "spillback_corridors": spillback_corridors_count,
+                "cum_collisions": self._cumulative_collisions,
+                "cum_emerg_brakes": self._cumulative_emerg_brakes,
+                "cum_reroutes": self._cumulative_reroutes,
+                "dbn_ms": round(dbn_ms, 3),
+                "grip_mu": round(resolved_grip, 3),
+                "signal_free": resolved_signal_free,
+            },
+        }
+        self._frames.append(frame_dict)
 
     def finalize(self, metrics: EpisodeMetrics | None = None) -> dict[str, Any]:
         """Return the complete episode 3D replay trace dictionary (safe for JSON serialization)."""

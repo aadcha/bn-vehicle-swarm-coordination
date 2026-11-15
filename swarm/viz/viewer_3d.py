@@ -73,10 +73,12 @@ def _prepare_scene_for_viewer(scene_data: Mapping[str, Any]) -> dict[str, Any]:
     bounds_copy = dict(scene_copy["bounds"])
 
     signals = scene_copy.get("signals") or ()
+    junctions = scene_copy.get("junctions") or ()
     buildings = scene_copy.get("buildings") or ()
+    core_junc_cnt = sum(1 for j in junctions if int(j.get("incoming_edge_count", 0)) >= 3)
     if (
         scene_copy.get("source_mode") == "procedural_blocks"
-        and len(signals) >= 4
+        and (len(signals) >= 4 or core_junc_cnt >= 4)
         and len(buildings) <= 24
     ):
         rebuilt_bldgs, rebuilt_parks = synthesize_procedural_blocks_for_scene(scene_copy)
@@ -197,7 +199,7 @@ def _pack_trace_soa(
             strings.append(s)
         return idx
 
-    # Static per-vehicle metadata table: [id_str, vtype_sidx, L, W, goal_sidx]
+    # Static per-vehicle metadata table: [id_str, vtype_sidx, L, W, goal_sidx, is_av_int, is_emerg_int]
     veh_meta: list[list[Any]] = []
     veh_map: dict[str, int] = {}
 
@@ -207,13 +209,25 @@ def _pack_trace_soa(
         if idx is None:
             idx = len(veh_meta)
             veh_map[vid] = idx
+            vt_str = str(v.get("vtype", ""))
+            vt_low = vt_str.lower()
+            raw_av = v.get("is_av")
+            is_av_flag = 0 if vt_low.startswith("human") else (int(bool(raw_av)) if raw_av is not None else 1)
+            raw_em = v.get("is_emerg")
+            is_em_flag = (
+                int(bool(raw_em))
+                if raw_em is not None
+                else int(any(t in vt_low for t in ("emerg", "ambulance", "fire", "police")))
+            )
             veh_meta.append(
                 [
                     vid,
-                    _intern_str(v.get("vtype", "")),
+                    _intern_str(vt_str),
                     round(float(v.get("L", 4.5)), 2),
                     round(float(v.get("W", 1.85)), 2),
                     _intern_str(v.get("goal", "")),
+                    is_av_flag,
+                    is_em_flag,
                 ]
             )
         return idx
@@ -224,7 +238,7 @@ def _pack_trace_soa(
         if idx is None:
             idx = len(veh_meta)
             veh_map[vid] = idx
-            veh_meta.append([vid, _intern_str(""), 4.5, 1.85, _intern_str("")])
+            veh_meta.append([vid, _intern_str(""), 4.5, 1.85, _intern_str(""), 1, 0])
         return idx
 
     tls_keys = sorted({str(k) for f in frames for k in (f.get("tls") or {}).keys()})
@@ -345,7 +359,37 @@ def _pack_trace_soa(
         tls_vals = [str(tls_map.get(tk, "")) for tk in tls_keys] if tls_keys else []
         poll_vidxs = [_intern_veh_id_only(pid) for pid in (f.get("v2x_polls") or ())]
 
+        peds = f.get("pedestrians") or ()
+        if peds:
+            p_sidx: list[int] = []
+            px_cm: list[int] = []
+            py_cm: list[int] = []
+            pyaw_mrad: list[int] = []
+            pv_cms: list[int] = []
+            p_flags: list[int] = []
+            for p in peds:
+                p_sidx.append(_intern_str(p.get("id", "")))
+                px_cm.append(int(round(float(p.get("x", 0.0)) * 100.0)))
+                py_cm.append(int(round(float(p.get("y", 0.0)) * 100.0)))
+                pyaw_mrad.append(int(round(float(p.get("yaw", 0.0)) * 1000.0)))
+                pv_cms.append(int(round(float(p.get("v", 0.0)) * 100.0)))
+                pf_bits = (1 if p.get("jaywalk") else 0) | (2 if p.get("in_crosswalk", True) else 0)
+                p_flags.append(pf_bits)
+            ped_cols: list[list[int]] = [p_sidx, px_cm, py_cm, pyaw_mrad, pv_cms, p_flags]
+        else:
+            ped_cols = []
+
+        closed_sidxs = [_intern_str(lid) for lid in (f.get("closed_lanes") or ())]
+        grip_val = float(f.get("grip_mu", (f.get("kpi") or {}).get("grip_mu", 0.85)))
+        sig_free_val = bool(f.get("signal_free", (f.get("kpi") or {}).get("signal_free", False)))
+
         kpi = f.get("kpi") or {}
+        av_cnt_val = int(
+            kpi.get(
+                "av_veh",
+                sum(1 for v in vehs if not str(v.get("vtype", "")).lower().startswith("human") and v.get("is_av", True)),
+            )
+        )
         kpi_arr = [
             int(kpi.get("active_veh", len(vehs))),
             int(kpi.get("halted_veh", 0)),
@@ -357,6 +401,10 @@ def _pack_trace_soa(
             int(kpi.get("cum_emerg_brakes", 0)),
             int(kpi.get("cum_reroutes", 0)),
             round(float(kpi.get("dbn_ms", 0.0)), 3),
+            int(kpi.get("active_peds", len(peds))),
+            av_cnt_val,
+            round(grip_val, 3),
+            1 if sig_free_val else 0,
         ]
 
         packed_frames.append(
@@ -368,6 +416,8 @@ def _pack_trace_soa(
                 tls_vals,
                 poll_vidxs,
                 kpi_arr,
+                ped_cols,
+                closed_sidxs,
             ]
         )
 
@@ -428,10 +478,15 @@ def _unpack_trace_soa(trace_data: Mapping[str, Any] | None) -> dict[str, Any] | 
                 vm = veh_meta[v_idx[i]]
                 sb = state_bits[i]
                 d_post_val = round(d_post_pm[i] * 0.001, 4) if d_post_pm else 0.0
+                vt_str = strings[vm[1]]
+                is_av_b = bool(vm[5]) if len(vm) > 5 else (not vt_str.lower().startswith("human"))
+                is_em_b = bool(vm[6]) if len(vm) > 6 else ("emerg" in vt_str.lower())
                 vehicles_frame.append(
                     {
                         "id": vm[0],
-                        "vtype": strings[vm[1]],
+                        "vtype": vt_str,
+                        "is_av": is_av_b,
+                        "is_emerg": is_em_b,
                         "x": round(x_cm[i] * 0.01, 3),
                         "y": round(y_cm[i] * 0.01, 3),
                         "yaw": round(yaw_mrad[i] * 0.001, 4),
@@ -481,10 +536,37 @@ def _unpack_trace_soa(trace_data: Mapping[str, Any] | None) -> dict[str, Any] | 
                     "spill": round(h_spill[i] * 0.001, 4),
                 }
 
+        peds_frame: list[dict[str, Any]] = []
+        if len(pf) > 7 and pf[7]:
+            p_sidx, px_cm, py_cm, pyaw_mrad, pv_cms, p_flags = pf[7]
+            for i in range(len(p_sidx)):
+                pf_b = int(p_flags[i]) if p_flags else 0
+                peds_frame.append(
+                    {
+                        "id": strings[p_sidx[i]],
+                        "x": round(px_cm[i] * 0.01, 3),
+                        "y": round(py_cm[i] * 0.01, 3),
+                        "yaw": round(pyaw_mrad[i] * 0.001, 4),
+                        "v": round(pv_cms[i] * 0.01, 3),
+                        "jaywalk": bool(pf_b & 1),
+                        "in_crosswalk": bool(pf_b & 2),
+                    }
+                )
+
+        closed_lanes_out = [strings[si] for si in (pf[8] if len(pf) > 8 and pf[8] else ())]
+        active_veh_cnt = int(kpi_arr[0])
+        active_peds_cnt = int(kpi_arr[10]) if len(kpi_arr) > 10 else len(peds_frame)
+        av_veh_cnt = int(kpi_arr[11]) if len(kpi_arr) > 11 else sum(1 for v in vehicles_frame if v["is_av"])
+        grip_val = float(kpi_arr[12]) if len(kpi_arr) > 12 else 0.85
+        sig_free_b = bool(kpi_arr[13]) if len(kpi_arr) > 13 else False
+
         tls_dict = {tls_keys[i]: tls_vals[i] for i in range(min(len(tls_keys), len(tls_vals)))}
         polls_list = [veh_meta[vi][0] for vi in poll_vidxs]
         kpi_dict = {
-            "active_veh": int(kpi_arr[0]),
+            "active_veh": active_veh_cnt,
+            "av_veh": av_veh_cnt,
+            "human_veh": max(0, active_veh_cnt - av_veh_cnt),
+            "active_peds": active_peds_cnt,
             "halted_veh": int(kpi_arr[1]),
             "mean_speed_mps": float(kpi_arr[2]),
             "active_edges": int(kpi_arr[3]),
@@ -494,16 +576,22 @@ def _unpack_trace_soa(trace_data: Mapping[str, Any] | None) -> dict[str, Any] | 
             "cum_emerg_brakes": int(kpi_arr[7]),
             "cum_reroutes": int(kpi_arr[8]),
             "dbn_ms": float(kpi_arr[9]),
+            "grip_mu": grip_val,
+            "signal_free": sig_free_b,
         }
 
         frames_out.append(
             {
                 "t": sim_t,
                 "vehicles": vehicles_frame,
+                "pedestrians": peds_frame,
                 "dbn_edges": edges_frame,
                 "corridor_heat": corridor_heat,
                 "tls": tls_dict,
                 "v2x_polls": polls_list,
+                "closed_lanes": closed_lanes_out,
+                "grip_mu": grip_val,
+                "signal_free": sig_free_b,
                 "kpi": kpi_dict,
             }
         )
