@@ -270,7 +270,8 @@ python -m swarm train \
 │   └── scenarios/                # 5 schema-locked JSON scenario configs (3 ID grid3x3 + 2 Zero-Shot OOD regimes)
 ├── docs/
 │   ├── METHODS.md                # Full mathematical & algorithmic specification matching the codebase
-│   └── RESULTS.md                # Complete empirical record across 915 episodes, calibration shards, & limitations
+│   ├── RESULTS.md                # Complete empirical record across 915 episodes, calibration shards, & limitations
+│   └── FUTURE_ITERATIONS.md      # Roadmap for signal-free continuous weaving & Blender 4.x Cycles city animations
 ├── examples/validation/          # Version-controlled <100 KB ground-truth JSON summaries & 8 300-DPI PNG figures
 ├── notebooks/
 │   └── train_colab_gpu.ipynb     # Reproducible NVIDIA A100 GPU training, calibration, & evaluation notebook
