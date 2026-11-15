@@ -22,6 +22,7 @@ Implements :class:`~swarm.contracts.PolicyControllerProtocol` for:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import importlib
 import math
@@ -442,16 +443,22 @@ class MaxPressureSignalController:
 
     def _select_junction_greens(
         self,
-        junc: JunctionSpec,
+        junc_group: Sequence[JunctionSpec],
         belief: SwarmBeliefState,
         vehs_by_corridor: dict[str, list[str]],
         down_pressures: dict[str, float],
     ) -> tuple[frozenset[int], int]:
-        """Select conflict-free Max-Pressure TLS green links at ``junc`` and count emergency preempts."""
-        assert junc.tls_id is not None
-        tls_id = junc.tls_id
-        n_links = junc.num_tls_links
-        foe = junc.tls_link_foe_matrix
+        """Select conflict-free Max-Pressure TLS green links across ``junc_group`` (single or joined TLS)."""
+        assert junc_group and junc_group[0].tls_id is not None
+        primary_junc = junc_group[0]
+        tls_id = primary_junc.tls_id
+        assert tls_id is not None
+        n_links = primary_junc.num_tls_links
+        if len(junc_group) == 1:
+            foe = primary_junc.tls_link_foe_matrix
+        else:
+            foe = np.logical_or.reduce([j.tls_link_foe_matrix for j in junc_group])
+            np.fill_diagonal(foe, False)
 
         tls_state_str = belief.tls_states.get(tls_id, "")
         raw_cur_greens = frozenset(
@@ -461,7 +468,7 @@ class MaxPressureSignalController:
         )
         current_green_links = (
             raw_cur_greens
-            if raw_cur_greens and are_tls_links_compatible(raw_cur_greens, frozenset(), foe, junc.junction_id)
+            if raw_cur_greens and are_tls_links_compatible(raw_cur_greens, frozenset(), foe, primary_junc.junction_id)
             else frozenset()
         )
 
@@ -469,109 +476,118 @@ class MaxPressureSignalController:
         ped_thresh = self._control_config.crosswalk_conflict_prob_threshold
         emerg_horizon_s = self._control_config.emergency_preempt_horizon_s
 
-        # Aggregate Varaiya weights by distinct self-compatible TLS link group
+        # Aggregate Varaiya weights by distinct self-compatible TLS link group across all sub-junctions of tls_id
         agg_raw_weight: dict[frozenset[int], float] = {}
         agg_up_demand: dict[frozenset[int], float] = {}
         agg_emergency: dict[frozenset[int], bool] = {}
         emergency_preempts = 0
+        seen_corridors: set[str] = set()
+        group_junc_ids = {j.junction_id for j in junc_group}
+        all_group_crosswalks = tuple(cw for j in junc_group for cw in j.crosswalks)
 
-        for cid in junc.incoming_corridors:
-            corr = self._topology.corridors.get(cid)
-            if corr is None or not corr.turn_options:
-                continue
-            n_turns = len(corr.turn_options)
-            approach_vids = vehs_by_corridor.get(cid, [])
-
-            for t_idx, t_opt in enumerate(corr.turn_options):
-                if t_opt.tls_id != tls_id:
+        for sub_junc in junc_group:
+            for cid in sub_junc.incoming_corridors:
+                if cid in seen_corridors:
                     continue
-                valid_links = frozenset(idx for idx in t_opt.tls_link_indices if 0 <= idx < n_links)
-                if not valid_links or not are_tls_links_compatible(valid_links, frozenset(), foe, junc.junction_id):
+                seen_corridors.add(cid)
+                corr = self._topology.corridors.get(cid)
+                if corr is None or not corr.turn_options:
                     continue
+                n_turns = len(corr.turn_options)
+                approach_vids = vehs_by_corridor.get(cid, [])
 
-                m_lanes = float(max(1, len(valid_links)))
-                up_units = 0.0
-                max_wait_s = 0.0
-                emerg_boost = 0.0
-                mov_has_emerg = False
-
-                for vid in approach_vids:
-                    veh = belief.vehicles[vid]
-                    if veh.turn_probs and len(veh.turn_probs) == n_turns:
-                        p_turn = float(veh.turn_probs[t_idx])
-                    else:
-                        p_turn = 1.0 / float(n_turns)
-                    if p_turn <= 1e-4:
+                for t_idx, t_opt in enumerate(corr.turn_options):
+                    if t_opt.tls_id != tls_id:
                         continue
-
-                    if veh.in_junction_id == junc.junction_id:
-                        if valid_links & current_green_links:
-                            up_units += 0.25 * p_turn
-                        continue
-                    if veh.in_junction_id is not None:
-                        continue
-
-                    d_rem = max(0.0, corr.length_m - veh.mean_s_m)
-                    if veh.mean_v_mps <= 2.5 or veh.wait_time_s > 1.0:
-                        u_up = 1.0 + min(0.60, 0.015 * max(0.0, veh.wait_time_s))
-                    elif veh.free_eta_s <= 10.0 or d_rem <= 90.0:
-                        u_up = min(0.95, max(0.20, 1.0 - d_rem / 115.0))
-                    else:
-                        u_up = 0.08
-
-                    up_units += p_turn * u_up
-                    if p_turn >= 0.25:
-                        max_wait_s = max(max_wait_s, veh.wait_time_s)
-                    if (
-                        veh.is_emergency
-                        and p_turn >= 0.20
-                        and (veh.free_eta_s <= emerg_horizon_s or d_rem <= 95.0)
+                    valid_links = frozenset(idx for idx in t_opt.tls_link_indices if 0 <= idx < n_links)
+                    if not valid_links or not are_tls_links_compatible(
+                        valid_links, frozenset(), foe, sub_junc.junction_id
                     ):
-                        emerg_boost += 60.0 * p_turn
-                        mov_has_emerg = True
-
-                q_up = up_units / m_lanes
-                q_down = down_pressures.get(t_opt.to_corridor, 0.0)
-
-                # Pedestrian crosswalk service scaling for conflicting turns
-                ped_factor = 1.0
-                for cw_spec in junc.crosswalks:
-                    cw_bel = belief.crosswalks.get(cw_spec.crosswalk_id)
-                    if cw_bel is None:
                         continue
-                    p_ped = max(float(cw_bel.occupancy_prob), float(cw_bel.jaywalk_prob))
-                    if p_ped < ped_thresh:
-                        continue
-                    turn_conflicts_cw = (cid, t_idx) in cw_spec.conflicting_turns or (
-                        cw_spec.tls_link_index is not None
-                        and 0 <= cw_spec.tls_link_index < n_links
-                        and not are_tls_links_compatible(
-                            (cw_spec.tls_link_index,), valid_links, foe, junc.junction_id
+
+                    m_lanes = float(max(1, len(valid_links)))
+                    up_units = 0.0
+                    max_wait_s = 0.0
+                    emerg_boost = 0.0
+                    mov_has_emerg = False
+
+                    for vid in approach_vids:
+                        veh = belief.vehicles[vid]
+                        if veh.turn_probs and len(veh.turn_probs) == n_turns:
+                            p_turn = float(veh.turn_probs[t_idx])
+                        else:
+                            p_turn = 1.0 / float(n_turns)
+                        if p_turn <= 1e-4:
+                            continue
+
+                        if veh.in_junction_id in group_junc_ids:
+                            if valid_links & current_green_links:
+                                up_units += 0.25 * p_turn
+                            continue
+                        if veh.in_junction_id is not None:
+                            continue
+
+                        d_rem = max(0.0, corr.length_m - veh.mean_s_m)
+                        if veh.mean_v_mps <= 2.5 or veh.wait_time_s > 1.0:
+                            u_up = 1.0 + min(0.60, 0.015 * max(0.0, veh.wait_time_s))
+                        elif veh.free_eta_s <= 10.0 or d_rem <= 90.0:
+                            u_up = min(0.95, max(0.20, 1.0 - d_rem / 115.0))
+                        else:
+                            u_up = 0.08
+
+                        up_units += p_turn * u_up
+                        if p_turn >= 0.25:
+                            max_wait_s = max(max_wait_s, veh.wait_time_s)
+                        if (
+                            veh.is_emergency
+                            and p_turn >= 0.20
+                            and (veh.free_eta_s <= emerg_horizon_s or d_rem <= 95.0)
+                        ):
+                            emerg_boost += 60.0 * p_turn
+                            mov_has_emerg = True
+
+                    q_up = up_units / m_lanes
+                    q_down = down_pressures.get(t_opt.to_corridor, 0.0)
+
+                    # Pedestrian crosswalk service scaling for conflicting turns
+                    ped_factor = 1.0
+                    for cw_spec in all_group_crosswalks:
+                        cw_bel = belief.crosswalks.get(cw_spec.crosswalk_id)
+                        if cw_bel is None:
+                            continue
+                        p_ped = max(float(cw_bel.occupancy_prob), float(cw_bel.jaywalk_prob))
+                        if p_ped < ped_thresh:
+                            continue
+                        turn_conflicts_cw = (cid, t_idx) in cw_spec.conflicting_turns or (
+                            cw_spec.tls_link_index is not None
+                            and 0 <= cw_spec.tls_link_index < n_links
+                            and not are_tls_links_compatible(
+                                (cw_spec.tls_link_index,), valid_links, foe, primary_junc.junction_id
+                            )
                         )
+                        if turn_conflicts_cw:
+                            ped_factor = min(ped_factor, max(0.25, 1.0 - 0.60 * p_ped))
+
+                    abs_ang = abs(t_opt.angle_rad)
+                    turn_scale = 1.0 if abs_ang <= 0.35 else (0.80 if abs_ang > 0.70 else 0.88)
+                    sat_rate_vps = 0.52 * m_lanes * grip_scale * turn_scale * ped_factor
+
+                    to_stats = belief.corridors.get(t_opt.to_corridor)
+                    p_tail_down = to_stats.tail_blockage_prob if to_stats is not None else 0.0
+                    starvation_bonus = (
+                        0.08 * (max_wait_s - 35.0)
+                        if (max_wait_s >= 35.0 and up_units >= 0.25 and p_tail_down < 0.80)
+                        else 0.0
                     )
-                    if turn_conflicts_cw:
-                        ped_factor = min(ped_factor, max(0.25, 1.0 - 0.60 * p_ped))
 
-                abs_ang = abs(t_opt.angle_rad)
-                turn_scale = 1.0 if abs_ang <= 0.35 else (0.80 if abs_ang > 0.70 else 0.88)
-                sat_rate_vps = 0.52 * m_lanes * grip_scale * turn_scale * ped_factor
+                    mov_weight = sat_rate_vps * (q_up - q_down) + starvation_bonus
+                    if mov_has_emerg:
+                        mov_weight = max(mov_weight, 50.0) + emerg_boost
+                        emergency_preempts += 1
 
-                to_stats = belief.corridors.get(t_opt.to_corridor)
-                p_tail_down = to_stats.tail_blockage_prob if to_stats is not None else 0.0
-                starvation_bonus = (
-                    0.08 * (max_wait_s - 35.0)
-                    if (max_wait_s >= 35.0 and up_units >= 0.25 and p_tail_down < 0.80)
-                    else 0.0
-                )
-
-                mov_weight = sat_rate_vps * (q_up - q_down) + starvation_bonus
-                if mov_has_emerg:
-                    mov_weight = max(mov_weight, 50.0) + emerg_boost
-                    emergency_preempts += 1
-
-                agg_raw_weight[valid_links] = agg_raw_weight.get(valid_links, 0.0) + mov_weight
-                agg_up_demand[valid_links] = agg_up_demand.get(valid_links, 0.0) + up_units
-                agg_emergency[valid_links] = agg_emergency.get(valid_links, False) or mov_has_emerg
+                    agg_raw_weight[valid_links] = agg_raw_weight.get(valid_links, 0.0) + mov_weight
+                    agg_up_demand[valid_links] = agg_up_demand.get(valid_links, 0.0) + up_units
+                    agg_emergency[valid_links] = agg_emergency.get(valid_links, False) or mov_has_emerg
 
         all_groups: list[_LinkGroupPressure] = []
         for links, raw_w in agg_raw_weight.items():
@@ -601,10 +617,10 @@ class MaxPressureSignalController:
         )
 
         if pos_groups:
-            chosen_set = set(_solve_exact_mwis_links(pos_groups, foe, junc.junction_id))
+            chosen_set = set(_solve_exact_mwis_links(pos_groups, foe, primary_junc.junction_id))
             # Greedily pad compatible zero/positive-pressure links (never negative-backpressure links)
             for g in nonneg_groups:
-                if are_tls_links_compatible(g.links, chosen_set, foe, junc.junction_id):
+                if are_tls_links_compatible(g.links, chosen_set, foe, primary_junc.junction_id):
                     chosen_set.update(g.links)
             chosen_links = frozenset(chosen_set)
         else:
@@ -616,13 +632,13 @@ class MaxPressureSignalController:
             if current_green_links and not cur_has_neg:
                 chosen_set = set(current_green_links)
                 for g in nonneg_groups:
-                    if are_tls_links_compatible(g.links, chosen_set, foe, junc.junction_id):
+                    if are_tls_links_compatible(g.links, chosen_set, foe, primary_junc.junction_id):
                         chosen_set.update(g.links)
                 chosen_links = frozenset(chosen_set)
             else:
                 chosen_set = set()
                 for g in nonneg_groups:
-                    if are_tls_links_compatible(g.links, chosen_set, foe, junc.junction_id):
+                    if are_tls_links_compatible(g.links, chosen_set, foe, primary_junc.junction_id):
                         chosen_set.update(g.links)
                 chosen_links = frozenset(chosen_set)
 
@@ -631,10 +647,12 @@ class MaxPressureSignalController:
         min_green_s = self._control_config.max_pressure_min_green_s
         emerg_links: set[int] = set()
         for g in all_groups:
-            if g.has_emergency and are_tls_links_compatible(g.links, emerg_links, foe, junc.junction_id):
+            if g.has_emergency and are_tls_links_compatible(g.links, emerg_links, foe, primary_junc.junction_id):
                 emerg_links.update(g.links)
 
-        if hold is not None and hold.green_links:
+        if hold is not None and hold.green_links and are_tls_links_compatible(
+            hold.green_links, frozenset(), foe, primary_junc.junction_id
+        ):
             if hold.green_started_at is None and _are_mp_links_live_green(
                 hold.green_links, tls_id, belief.tls_states
             ):
@@ -677,7 +695,8 @@ class MaxPressureSignalController:
                 green_started_at=started_at,
             )
 
-        verify_conflict_free_greens(junc, chosen_links)
+        for sub_junc in junc_group:
+            verify_conflict_free_greens(sub_junc, chosen_links)
         return chosen_links, emergency_preempts
 
     def act(self, obs_batch: ObservationBatch) -> SwarmControlAction:
@@ -720,17 +739,21 @@ class MaxPressureSignalController:
 
         tls_desired_greens: dict[str, frozenset[int]] = {}
         total_emergency_preempts = 0
+        juncs_by_tls: dict[str, list[JunctionSpec]] = {}
         for jid in sorted(self._topology.junctions):
             junc = self._topology.junctions[jid]
             if not is_junction_regulated_tls(junc, belief) or junc.tls_id is None:
                 continue
+            juncs_by_tls.setdefault(junc.tls_id, []).append(junc)
+
+        for tls_id, junc_group in juncs_by_tls.items():
             greens, n_emerg = self._select_junction_greens(
-                junc=junc,
+                junc_group=junc_group,
                 belief=belief,
                 vehs_by_corridor=vehs_by_corridor,
                 down_pressures=down_pressures,
             )
-            tls_desired_greens[junc.tls_id] = greens
+            tls_desired_greens[tls_id] = greens
             total_emergency_preempts += n_emerg
 
         v2x_polls = self._v2x_selector.select_polls(

@@ -613,7 +613,10 @@ class PriorityDAGScheduler:
                 scheduled_end_s[veh.veh_id] = _physical_slot_duration(veh, corr, cfg)
                 arrival_time_offsets_s[veh.veh_id] = 0.0
 
-        # Decode each junction independently across the city road network.
+        # Decode each junction across the city road network, accumulating joined TLS link sets jointly.
+        tls_active_greens_by_id: dict[str, set[int]] = {}
+        tls_juncs_by_id: dict[str, list[JunctionSpec]] = {}
+        tls_approaching_by_id: dict[str, list[VehicleBelief]] = {}
         for jid in sorted(topology.junctions):
             junc = topology.junctions[jid]
             is_signalized_tls = is_junction_regulated_tls(junc, belief)
@@ -689,8 +692,11 @@ class PriorityDAGScheduler:
                 dbn_snapshot=dbn_snapshot,
             )
 
-            active_green_links: set[int] = set()
             if is_signalized_tls:
+                assert junc.tls_id is not None
+                active_green_links = tls_active_greens_by_id.setdefault(junc.tls_id, set())
+                tls_juncs_by_id.setdefault(junc.tls_id, []).append(junc)
+                tls_approaching_by_id.setdefault(junc.tls_id, []).extend(approaching)
                 retained = self._retained_min_hold_greens(
                     junc=junc,
                     topology=topology,
@@ -702,7 +708,13 @@ class PriorityDAGScheduler:
                     sim_time=float(belief.sim_time),
                     enable_spillback_gate=enable_spillback_gate,
                 )
-                active_green_links.update(retained)
+                for r_idx in sorted(retained):
+                    if are_tls_links_compatible(
+                        (r_idx,), active_green_links, junc.tls_link_foe_matrix, junc.junction_id
+                    ):
+                        active_green_links.add(r_idx)
+            else:
+                active_green_links = set()
 
             scheduled_at_junc: list[VehicleBelief] = list(in_junction_by_jid[jid])
             for in_v in in_junction_by_jid[jid]:
@@ -928,58 +940,61 @@ class PriorityDAGScheduler:
                         if veh.is_v2x_av:
                             must_hold_stopline.add(vid)
 
-            # Complete non-conflicting compatible green phase ONLY for regulated TLS junctions.
-            if is_signalized_tls:
-                assert junc.tls_id is not None
-                self._fill_compatible_greens(
-                    junc=junc,
-                    topology=topology,
-                    belief=belief,
-                    approaching=approaching,
-                    maxsum_result=maxsum_result,
-                    dbn_snapshot=dbn_snapshot,
-                    active_green_links=active_green_links,
-                    corridor_q_spill=corridor_q_spill,
-                    corridor_rem_slots=corridor_rem_slots,
-                    enable_spillback_gate=enable_spillback_gate,
+            if not is_signalized_tls and junc.tls_id is not None and junc.tls_id not in tls_juncs_by_id:
+                # Clear stale hold record if junction was live-toggled to unregulated mode.
+                self._tls_holds.pop(junc.tls_id, None)
+
+        # Complete non-conflicting compatible green phases across single & joined regulated TLS controllers.
+        now_t = float(belief.sim_time)
+        for tls_id, junc_group in tls_juncs_by_id.items():
+            primary_junc = junc_group[0]
+            group_greens = tls_active_greens_by_id[tls_id]
+            self._fill_compatible_greens(
+                junc_group=junc_group,
+                topology=topology,
+                belief=belief,
+                approaching=tls_approaching_by_id[tls_id],
+                maxsum_result=maxsum_result,
+                dbn_snapshot=dbn_snapshot,
+                active_green_links=group_greens,
+                corridor_q_spill=corridor_q_spill,
+                corridor_rem_slots=corridor_rem_slots,
+                enable_spillback_gate=enable_spillback_gate,
+            )
+            final_greens = frozenset(group_greens)
+            for sub_junc in junc_group:
+                verify_conflict_free_greens(sub_junc, final_greens)
+            prev_hold = self._tls_holds.get(tls_id)
+            live_green_now = _are_links_live_green(final_greens, tls_id, belief.tls_states)
+            if prev_hold is None or not are_tls_links_compatible(
+                final_greens,
+                prev_hold.green_links,
+                primary_junc.tls_link_foe_matrix,
+                primary_junc.junction_id,
+            ):
+                self._tls_holds[tls_id] = _TlsHoldRecord(
+                    green_links=final_greens,
+                    requested_at=now_t,
+                    green_started_at=now_t if live_green_now else None,
                 )
-                final_greens = frozenset(active_green_links)
-                verify_conflict_free_greens(junc, final_greens)
-                now_t = float(belief.sim_time)
-                prev_hold = self._tls_holds.get(junc.tls_id)
-                live_green_now = _are_links_live_green(final_greens, junc.tls_id, belief.tls_states)
-                if prev_hold is None or not are_tls_links_compatible(
-                    final_greens,
-                    prev_hold.green_links,
-                    junc.tls_link_foe_matrix,
-                    junc.junction_id,
+            else:
+                started_at = prev_hold.green_started_at
+                if started_at is None and live_green_now:
+                    started_at = now_t
+                if (
+                    started_at is not None
+                    and (now_t - started_at) >= cfg.tls_min_green_hold_s - 1e-9
+                    and final_greens != prev_hold.green_links
                 ):
-                    self._tls_holds[junc.tls_id] = _TlsHoldRecord(
+                    self._tls_holds[tls_id] = _TlsHoldRecord(
                         green_links=final_greens,
                         requested_at=now_t,
                         green_started_at=now_t if live_green_now else None,
                     )
                 else:
-                    started_at = prev_hold.green_started_at
-                    if started_at is None and live_green_now:
-                        started_at = now_t
-                    if (
-                        started_at is not None
-                        and (now_t - started_at) >= cfg.tls_min_green_hold_s - 1e-9
-                        and final_greens != prev_hold.green_links
-                    ):
-                        self._tls_holds[junc.tls_id] = _TlsHoldRecord(
-                            green_links=final_greens,
-                            requested_at=now_t,
-                            green_started_at=now_t if live_green_now else None,
-                        )
-                    else:
-                        prev_hold.green_links = final_greens
-                        prev_hold.green_started_at = started_at
-                tls_desired_greens[junc.tls_id] = final_greens
-            elif junc.tls_id is not None:
-                # Clear stale hold record if junction was live-toggled to unregulated mode.
-                self._tls_holds.pop(junc.tls_id, None)
+                    prev_hold.green_links = final_greens
+                    prev_hold.green_started_at = started_at
+            tls_desired_greens[tls_id] = final_greens
 
         return ScheduleResult(
             tls_desired_greens=tls_desired_greens,
@@ -1300,7 +1315,7 @@ class PriorityDAGScheduler:
 
     def _fill_compatible_greens(
         self,
-        junc: JunctionSpec,
+        junc_group: Sequence[JunctionSpec],
         topology: RoadTopology,
         belief: SwarmBeliefState,
         approaching: list[VehicleBelief],
@@ -1311,6 +1326,12 @@ class PriorityDAGScheduler:
         corridor_rem_slots: Mapping[str, int],
         enable_spillback_gate: bool,
     ) -> None:
+        primary_junc = junc_group[0]
+        foe_mat = (
+            primary_junc.tls_link_foe_matrix
+            if len(junc_group) == 1
+            else np.logical_or.reduce([j.tls_link_foe_matrix for j in junc_group])
+        )
         theta_spill = self._cfg.spillback_threshold
         cw_thresh = self._cfg.crosswalk_conflict_prob_threshold
         turn_pressure: dict[tuple[str, int], float] = {}
@@ -1330,47 +1351,52 @@ class PriorityDAGScheduler:
                     turn_pressure[key] = turn_pressure.get(key, 0.0) + base_p * prob_t
 
         candidates: list[tuple[int, float, float, str, int, tuple[int, ...]]] = []
+        seen_in_cids: set[str] = set()
 
-        for in_cid in junc.incoming_corridors:
-            in_corr = topology.corridors[in_cid]
-            occ = float(belief.corridors[in_cid].occupancy_ratio) if in_cid in belief.corridors else 0.0
-            n_opts = len(in_corr.turn_options)
-            for opt in in_corr.turn_options:
-                if not opt.tls_link_indices:
+        for sub_junc in junc_group:
+            for in_cid in sub_junc.incoming_corridors:
+                if in_cid in seen_in_cids:
                     continue
-                out_corr = topology.corridors[opt.to_corridor]
-                if not out_corr.is_exit_fringe:
-                    if enable_spillback_gate and corridor_q_spill.get(opt.to_corridor, 0.0) > theta_spill:
+                seen_in_cids.add(in_cid)
+                in_corr = topology.corridors[in_cid]
+                occ = float(belief.corridors[in_cid].occupancy_ratio) if in_cid in belief.corridors else 0.0
+                n_opts = len(in_corr.turn_options)
+                for opt in in_corr.turn_options:
+                    if not opt.tls_link_indices:
                         continue
-                    if corridor_rem_slots.get(opt.to_corridor, 1) <= 0:
-                        continue
-                # Avoid padding idle turns across actively occupied pedestrian crosswalks.
-                if belief.crosswalks and turn_pressure.get((in_cid, opt.turn_idx), 0.0) < 1e-6:
-                    cw_busy = any(
-                        cw_spec.crosswalk_id in belief.crosswalks
-                        and max(
-                            float(belief.crosswalks[cw_spec.crosswalk_id].occupancy_prob),
-                            float(belief.crosswalks[cw_spec.crosswalk_id].jaywalk_prob),
+                    out_corr = topology.corridors[opt.to_corridor]
+                    if not out_corr.is_exit_fringe:
+                        if enable_spillback_gate and corridor_q_spill.get(opt.to_corridor, 0.0) > theta_spill:
+                            continue
+                        if corridor_rem_slots.get(opt.to_corridor, 1) <= 0:
+                            continue
+                    # Avoid padding idle turns across actively occupied pedestrian crosswalks.
+                    if belief.crosswalks and turn_pressure.get((in_cid, opt.turn_idx), 0.0) < 1e-6:
+                        cw_busy = any(
+                            cw_spec.crosswalk_id in belief.crosswalks
+                            and max(
+                                float(belief.crosswalks[cw_spec.crosswalk_id].occupancy_prob),
+                                float(belief.crosswalks[cw_spec.crosswalk_id].jaywalk_prob),
+                            )
+                            >= cw_thresh
+                            for cw_spec in topology.conflicting_crosswalks(sub_junc.junction_id, (in_cid, opt.turn_idx))
                         )
-                        >= cw_thresh
-                        for cw_spec in topology.conflicting_crosswalks(junc.junction_id, (in_cid, opt.turn_idx))
+                        if cw_busy:
+                            continue
+                    is_prot_left = 1 if (n_opts >= 3 and float(opt.angle_rad) > 0.45) else 0
+                    mu_links = min(2.0, 0.65 + 0.35 * float(len(opt.tls_link_indices)))
+                    pressure = (turn_pressure.get((in_cid, opt.turn_idx), 0.0) + 0.5 * occ) * mu_links
+                    candidates.append(
+                        (is_prot_left, -pressure, abs(float(opt.angle_rad)), in_cid, opt.turn_idx, opt.tls_link_indices)
                     )
-                    if cw_busy:
-                        continue
-                is_prot_left = 1 if (n_opts >= 3 and float(opt.angle_rad) > 0.45) else 0
-                mu_links = min(2.0, 0.65 + 0.35 * float(len(opt.tls_link_indices)))
-                pressure = (turn_pressure.get((in_cid, opt.turn_idx), 0.0) + 0.5 * occ) * mu_links
-                candidates.append(
-                    (is_prot_left, -pressure, abs(float(opt.angle_rad)), in_cid, opt.turn_idx, opt.tls_link_indices)
-                )
 
         candidates.sort()
         for _, _, _, _, _, link_tuple in candidates:
             if are_tls_links_compatible(
                 link_tuple,
                 active_green_links,
-                junc.tls_link_foe_matrix,
-                junc.junction_id,
+                foe_mat,
+                primary_junc.junction_id,
             ):
                 active_green_links.update(link_tuple)
 

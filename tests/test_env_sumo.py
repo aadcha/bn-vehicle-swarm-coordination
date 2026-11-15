@@ -1326,3 +1326,52 @@ def test_live_god_mode_adapter_protocol_all_eight_mutations(tmp_path: Path) -> N
                 saw_live_ped = True
         assert saw_live_emerg
         assert saw_live_ped
+
+
+def test_sf_fidi_restricted_connections_joined_tls_and_curb_delivery(tmp_path: Path) -> None:
+    """Verify SF FiDi Market St transit-only turns, joinedS_* TLS foe unification, and sidewalk-offset curb van."""
+    from swarm.control.baselines import MaxPressureSignalController
+
+    cfg = load_scenario_config(
+        REPO_ROOT / "configs" / "scenarios" / "sf_fidi_mixed_canyon_events.json", repo_root=REPO_ROOT
+    )
+    evt_cfg = replace(
+        cfg,
+        curb_deliveries=(
+            CurbDeliverySpec(
+                edge_id="224316520#0",
+                start_time_s=1.0,
+                duration_s=15.0,
+                lane_index=0,
+                stop_pos_fraction=0.55,
+                passable_speed_mps=4.5,
+            ),
+        ),
+    )
+
+    with SumoSimulationAdapter(
+        evt_cfg, policy_name="max_pressure_signal", seed=3003, work_dir=tmp_path / "sffidi", repo_root=REPO_ROOT
+    ) as adapter:
+        topo = adapter.topology
+        # 1. Restricted Market St bus/truck-only connections must never appear in passenger edge adjacency
+        assert "417101702#0" not in adapter._edge_adj.get("88597577#1", ())
+        assert "-682814468#1" not in adapter._edge_adj.get("417101701#0", ())
+
+        # 2. Joined TLS sub-junctions share identical unified tls_link_foe_matrix
+        j_a = topo.junctions["1580501214"]
+        j_b = topo.junctions["1723738833"]
+        assert j_a.tls_id == j_b.tls_id == "joinedS_1580501214_1723738833"
+        assert np.array_equal(j_a.tls_link_foe_matrix, j_b.tls_link_foe_matrix)
+        assert bool(j_a.tls_link_foe_matrix[3, 6]) is True
+
+        # 3. MaxPressureSignalController + sidewalk-offset curb delivery execute cleanly in SUMO
+        mp_ctrl = MaxPressureSignalController(topo, observation_config=evt_cfg.observation)
+        obs, _ = adapter.reset(seed=3003)
+        saw_curb = False
+        for _ in range(8):
+            act = mp_ctrl.act(obs)
+            obs, _ = adapter.step(act)
+            if "224316520#0" in obs.curb_blockages_by_edge:
+                saw_curb = True
+        assert saw_curb
+

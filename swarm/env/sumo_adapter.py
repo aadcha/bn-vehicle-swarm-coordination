@@ -68,7 +68,12 @@ from ..logging_utils import (
     require_finite,
     update_crash_context,
 )
-from .corridors import InternalEdgeMapping, build_internal_edge_lookup, load_or_build_topology
+from .corridors import (
+    InternalEdgeMapping,
+    build_internal_edge_lookup,
+    connection_allows_passenger,
+    load_or_build_topology,
+)
 from .network_builder import generate_episode_routes, resolve_sumo_bin_dir
 from .observations import ObservableSourceCrosswalk, ObservableSourceVehicle, ObservationChannel
 
@@ -298,6 +303,9 @@ class SumoSimulationAdapter:
         for vt in scenario.vehicle_types:
             self._vtype_specs[vt.vtype_id] = vt
         self._default_av_vtype: VehicleTypeSpec = PURE_AV_VEHICLE_TYPES[1]
+        self._vtype_specs["curb_parked_van"] = self._vtype_specs.get(
+            "av_delivery_van", self._default_av_vtype
+        )
 
         # Static sumolib geometry, passenger connectivity, lane counts, pedestrian edges, & minGaps
         self._lane_lengths: dict[str, float] = {}
@@ -310,6 +318,7 @@ class SumoSimulationAdapter:
         self._base_edge_max_speed: dict[str, float] = {}
         self._base_lane_max_speed: dict[str, float] = {}
         self._base_lane_allows_passenger: dict[tuple[str, int], bool] = {}
+        self._base_lane_allows_delivery: dict[tuple[str, int], bool] = {}
         self._base_lane_disallowed: dict[str, tuple[str, ...]] = {}
         self._incoming_edge_target_lanes: dict[str, dict[str, frozenset[int]]] = {}
         self._outgoing_edge_source_lanes: dict[str, dict[str, frozenset[int]]] = {}
@@ -327,19 +336,28 @@ class SumoSimulationAdapter:
         self._validate_scenario_road_events()
 
         self._tls_to_junction: dict[str, JunctionSpec] = {}
+        self._tls_foe_matrices: dict[str, np.ndarray] = {}
         self._tls_foe_lists: dict[str, tuple[tuple[int, ...], ...]] = {}
         for junc in self._topology.junctions.values():
             if junc.tls_id is not None:
                 self._tls_to_junction[junc.tls_id] = junc
-                foes_per_link = tuple(
-                    tuple(
-                        int(k2)
-                        for k2 in range(junc.num_tls_links)
-                        if k2 != k1 and bool(junc.tls_link_foe_matrix[k1, k2])
-                    )
-                    for k1 in range(junc.num_tls_links)
+                cur_mat = np.asarray(junc.tls_link_foe_matrix, dtype=bool)
+                if junc.tls_id in self._tls_foe_matrices:
+                    merged_mat = np.logical_or(self._tls_foe_matrices[junc.tls_id], cur_mat)
+                    np.fill_diagonal(merged_mat, False)
+                    self._tls_foe_matrices[junc.tls_id] = merged_mat
+                else:
+                    self._tls_foe_matrices[junc.tls_id] = cur_mat.copy()
+        for tls_id_k, foe_mat_k in self._tls_foe_matrices.items():
+            n_links_k = int(foe_mat_k.shape[0])
+            self._tls_foe_lists[tls_id_k] = tuple(
+                tuple(
+                    int(k2)
+                    for k2 in range(n_links_k)
+                    if k2 != k1 and bool(foe_mat_k[k1, k2])
                 )
-                self._tls_foe_lists[junc.tls_id] = foes_per_link
+                for k1 in range(n_links_k)
+            )
 
         self._obs_channel = ObservationChannel(
             config=scenario.observation,
@@ -518,6 +536,7 @@ class SumoSimulationAdapter:
                 allows_ped = bool(ln.allows("pedestrian"))
                 self._base_lane_max_speed[lid] = float(ln.getSpeed())
                 self._base_lane_allows_passenger[(eid, lidx)] = allows_pax
+                self._base_lane_allows_delivery[(eid, lidx)] = bool(ln.allows("delivery"))
                 if not allows_pax and allows_ped:
                     self._base_lane_disallowed[lid] = ("passenger", "bus", "emergency", "delivery")
                 elif allows_pax and not allows_ped:
@@ -563,9 +582,7 @@ class SumoSimulationAdapter:
                 oid = out_edge.getID()
                 if oid not in adj_sets:
                     continue
-                pax_conns = [
-                    c for c in conns if c.getFromLane().allows("passenger") and c.getToLane().allows("passenger")
-                ]
+                pax_conns = [c for c in conns if connection_allows_passenger(c)]
                 if pax_conns:
                     adj_sets[eid].add(oid)
                     rev_sets[oid].add(eid)
@@ -991,12 +1008,15 @@ class SumoSimulationAdapter:
             return
         cd.spawn_attempted = True
         eid = cd.edge_id
+        if not self._base_lane_allows_delivery.get((eid, cd.raw_lane_index), False):
+            cd.spawned_veh_id = None
+            return
         lane_id = f"{eid}_{cd.raw_lane_index}"
         lane_len = self._lane_lengths.get(lane_id, 40.0)
         if lane_len < 18.0:
             return
-        stop_pos = float(np.clip(cd.stop_pos_fraction * lane_len, 10.0, lane_len - 4.0))
-        depart_pos = max(2.0, stop_pos - 6.0)
+        stop_pos = float(np.clip(cd.stop_pos_fraction * lane_len, 12.0, lane_len - 2.0))
+        depart_pos = max(7.0, stop_pos - 4.0)
         # Verify target curb berth is physically unoccupied before placing stopped delivery van
         for occ_vid in self._conn.lane.getLastStepVehicleIDs(lane_id):
             occ_pos = float(self._conn.vehicle.getLanePosition(occ_vid))
@@ -1011,7 +1031,7 @@ class SumoSimulationAdapter:
         self._conn.vehicle.add(
             van_id,
             route_id,
-            typeID="av_delivery_van",
+            typeID="curb_parked_van",
             depart="now",
             departLane=str(cd.raw_lane_index),
             departPos=f"{depart_pos:.2f}",
@@ -1026,7 +1046,7 @@ class SumoSimulationAdapter:
         )
         self._conn.vehicle.setSignals(van_id, 3)  # Hazard blinkers
         self._parked_curb_vans.add(van_id)
-        self._veh_vtype_by_id[van_id] = "av_delivery_van"
+        self._veh_vtype_by_id[van_id] = "curb_parked_van"
         cd.spawned_veh_id = van_id
 
     def _sync_road_closures_and_curbs(self, sim_time: float) -> None:
@@ -1520,7 +1540,7 @@ class SumoSimulationAdapter:
                 req_links.add(l_idx)
 
             ordered_req = sorted(req_links)
-            foe_mat = junc.tls_link_foe_matrix
+            foe_mat = self._tls_foe_matrices[tls_id]
             for i_pos, l1 in enumerate(ordered_req):
                 for l2 in ordered_req[i_pos + 1 :]:
                     if bool(foe_mat[l1, l2]):

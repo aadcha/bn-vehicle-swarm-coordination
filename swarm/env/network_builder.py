@@ -57,6 +57,7 @@ from ..logging_utils import (
     TopologyIntegrityError,
     get_logger,
 )
+from .corridors import connection_allows_passenger
 
 PALO_ALTO_BBOX: tuple[float, float, float, float] = (-122.1660, 37.4415, -122.1550, 37.4490)
 PALO_ALTO_OSM_API_URL: str = (
@@ -553,9 +554,7 @@ def _find_border_dead_passenger_stubs(net_xml_path: Path) -> list[str]:
             for tgt, clist in edge.getOutgoing().items()
             if not tgt.isSpecial() and tgt.getID() in pax_edges
             for c in clist
-            if c.getDirection() not in ("t", "T")
-            and c.getFromLane().allows("passenger")
-            and c.getToLane().allows("passenger")
+            if c.getDirection() not in ("t", "T") and connection_allows_passenger(c)
         ]
         if out_conns:
             continue
@@ -859,6 +858,12 @@ def generate_episode_routes(
         vid_t: _build_vtype_attrib(vt_obj, scenario.step_length_s)
         for vid_t, vt_obj in vtype_by_id.items()
     }
+    van_ref = vtype_by_id.get("av_delivery_van", vtypes[0])
+    curb_van_attrs = _build_vtype_attrib(van_ref, scenario.step_length_s)
+    curb_van_attrs["id"] = "curb_parked_van"
+    curb_van_attrs["vClass"] = "delivery"
+    curb_van_attrs["guiShape"] = "delivery"
+    vtype_attribs_map["curb_parked_van"] = curb_van_attrs
 
     ped_cfg = scenario.pedestrian
     has_peds = scenario.pedestrian_rate_per_min > 0.0

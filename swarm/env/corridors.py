@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -124,6 +124,21 @@ def _edge_has_sidewalk(edge: sumolib.net.edge.Edge) -> bool:
     return any(lane.allows("pedestrian") for lane in edge.getLanes())
 
 
+def connection_allows_passenger(conn: sumolib.net.connection.Connection) -> bool:
+    """Return ``True`` iff ``fromLane``, ``toLane``, and connection-level permissions allow ``'passenger'``."""
+    from_lane = conn.getFromLane()
+    to_lane = conn.getToLane()
+    if not (from_lane.allows("passenger") and to_lane.allows("passenger")):
+        return False
+    allowed = getattr(conn, "_allowed", None)
+    if allowed is not None and "passenger" not in allowed:
+        return False
+    disallowed = getattr(conn, "_disallowed", None)
+    if disallowed is not None and ("passenger" in disallowed or "all" in disallowed):
+        return False
+    return True
+
+
 def _non_turnaround_passenger_connections(
     edge: sumolib.net.edge.Edge,
     valid_edge_ids: set[str],
@@ -135,9 +150,7 @@ def _non_turnaround_passenger_connections(
         for conn in conn_list:
             if conn.getDirection() in ("t", "T"):
                 continue
-            from_lane = conn.getFromLane()
-            to_lane = conn.getToLane()
-            if from_lane.allows("passenger") and to_lane.allows("passenger"):
+            if connection_allows_passenger(conn):
                 out.append(conn)
     return out
 
@@ -1107,6 +1120,20 @@ def load_or_build_topology(
             crosswalks=tuple(junc_crosswalks),
             polygon_xy=poly_pts,
         )
+
+    # Unify tls_link_foe_matrix across any multi-node joined traffic lights (e.g., OSM joinedS_*)
+    juncs_by_tls_id: dict[str, list[str]] = {}
+    for jid_k, jspec_k in junctions.items():
+        if jspec_k.tls_id is not None and jspec_k.num_tls_links > 0:
+            juncs_by_tls_id.setdefault(jspec_k.tls_id, []).append(jid_k)
+    for shared_jids in juncs_by_tls_id.values():
+        if len(shared_jids) > 1:
+            unified_foe = np.logical_or.reduce(
+                [junctions[jid_k].tls_link_foe_matrix for jid_k in shared_jids]
+            )
+            np.fill_diagonal(unified_foe, False)
+            for jid_k in shared_jids:
+                junctions[jid_k] = replace(junctions[jid_k], tls_link_foe_matrix=unified_foe.copy())
 
     topology = RoadTopology(
         network_id=net_id,
