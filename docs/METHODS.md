@@ -55,8 +55,8 @@ Each `JunctionSpec` precomputes: (i) a symmetric boolean `turn_conflict_matrix` 
 | **`grid4x4`** / **`grid4x4_unregulated`** *(Zero-Shot OOD)* | `80` | `32` | `16` / `0` | `64` | `384` | Procedural blocks |
 | **`palo_alto_clean`** / **`palo_alto_unregulated`** *(Zero-Shot OOD)* | `355` / `273` | `154` / `113` | `26` / `0` | `299` / `285` | `1,114` / `1,088` | `1,229` |
 | **`sf_fidi`** / **`sf_fidi_unregulated`** *(Zero-Shot OOD)* | `175` / `161` | `93` / `86` | `37` / `0` | `127` / `126` | `283` / `283` | `538` |
-| **`cambridge_harvard`** / **`_unregulated`** *(Zero-Shot OOD)* | `185` / `169` | `106` / `98` | `15` / `0` | `145` / `144` | `185` / `182` | `765` |
-| **`manhattan_village`** / **`_unregulated`** *(Zero-Shot OOD)* | `167` / `167` | `107` / `107` | `46` / `0` | `146` / `146` | `205` / `204` | `1,493` |
+| **`cambridge_harvard`** / **`_unregulated`** *(ID Multi-City)* | `185` / `169` | `106` / `98` | `15` / `0` | `145` / `144` | `185` / `182` | `765` |
+| **`manhattan_village`** / **`_unregulated`** *(ID Multi-City)* | `167` / `167` | `107` / `107` | `46` / `0` | `146` / `146` | `205` / `204` | `1,493` |
 
 ### 2.2 Range-Limited Noisy Radar & Delayed/Lossy V2X (`ObservationChannel`, [`swarm/env/observations.py`](../swarm/env/observations.py))
 

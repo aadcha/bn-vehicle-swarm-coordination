@@ -10,7 +10,7 @@ for all 7 DBN-driven policies and ablations:
 - ``static_cpd`` (neural DBN ablation fixing constant non-amortized CPD weights),
 - ``fixed_route`` (neural DBN ablation disabling ``broadcast_edge_costs`` dynamic routing).
 
-Also provides :func:`build_policy_controller` to construct any of the 10 pre-registered
+Also provides :func:`build_policy_controller` to construct any of the 12 pre-registered
 :data:`~swarm.contracts.POLICY_NAMES` with lazy cross-slice imports so unit tests run cleanly
 without cross-slice import races.
 """
@@ -54,6 +54,8 @@ from .baselines import (
     ActuatedSignalController,
     FCFSReservationController,
     FixedSignalController,
+    MaxPressureSignalController,
+    UnregulatedUnsignalizedController,
     _build_default_belief_tracker,
 )
 from .ecoglide import compute_ecoglide_speeds
@@ -312,6 +314,7 @@ class FactoredSwarmCoordinator:
             topology=self._topology,
             desired_speeds=glide.desired_speeds,
             must_hold_stopline=schedule.must_hold_stopline,
+            schedule=schedule,
         )
         edge_costs = self._route_broadcaster.maybe_broadcast(
             belief=belief,
@@ -341,7 +344,13 @@ class FactoredSwarmCoordinator:
             must_hold_stopline=schedule.must_hold_stopline,
             granted_vehicles=schedule.granted_vehicles,
             previously_controlled=self._speed_controlled_vehs,
+            weaving_vehicles=schedule.weaving_vehicles,
         )
+        post_shield_weaving_speeds = {
+            vid: actuated_speeds[vid]
+            for vid in glide.weaving_target_speeds
+            if vid in actuated_speeds and actuated_speeds[vid] >= 0.0
+        }
 
         self._prev_post_safety_accels = dict(safety.post_safety_accels)
         self._prev_v2x_polls = v2x_polls
@@ -361,6 +370,11 @@ class FactoredSwarmCoordinator:
             safety_clamp_count=safety.safety_clamp_count,
             zero_speed_deadzone_count=safety.zero_speed_deadzone_count,
             control_latency_ms=latency_ms,
+            arrival_time_offsets_s=schedule.arrival_time_offsets_s,
+            weaving_target_speeds=post_shield_weaving_speeds,
+            cbf_clamp_count=safety.cbf_clamp_count,
+            pedestrian_yield_count=safety.pedestrian_yield_count,
+            emergency_preempt_count=safety.emergency_preempt_count,
         )
 
 
@@ -411,7 +425,7 @@ def build_policy_controller(
     dbn_updater: DBNUpdaterProtocol | None = None,
     seed: int = 0,
 ) -> PolicyControllerProtocol:
-    """Factory constructing any of the 10 pre-registered :data:`~swarm.contracts.POLICY_NAMES`.
+    """Factory constructing any of the 12 pre-registered :data:`~swarm.contracts.POLICY_NAMES`.
 
     Parameters
     ----------
@@ -469,6 +483,20 @@ def build_policy_controller(
             topology=topology,
             control_config=ctrl_cfg,
             belief_tracker=belief_tracker,
+        )
+    if policy_name == "unregulated_unsignalized":
+        return UnregulatedUnsignalizedController(
+            topology=topology,
+            control_config=ctrl_cfg,
+            belief_tracker=belief_tracker,
+        )
+    if policy_name == "max_pressure_signal":
+        return MaxPressureSignalController(
+            topology=topology,
+            control_config=ctrl_cfg,
+            observation_config=obs_cfg,
+            belief_tracker=belief_tracker,
+            prediction_horizon_s=dbn_cfg.prediction_horizon_s,
         )
     if policy_name == "fcfs_reservation":
         return FCFSReservationController(

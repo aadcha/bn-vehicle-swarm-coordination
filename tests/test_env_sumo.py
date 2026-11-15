@@ -779,16 +779,22 @@ def _all_conflict_cells(topo: object) -> list[object]:
 
 
 def test_multi_city_osm_and_unregulated_topologies_and_scenario_suite() -> None:
-    """Verify all 15 scenario JSONs, 4 real OSM cities with 3D buildings, and 6 signal-free unregulated topologies."""
+    """Verify all 17 scenario JSONs, multi-city ID vs Zero-Shot OOD split, 4 OSM cities, and 6 unregulated nets."""
     scen_files = sorted((REPO_ROOT / "configs" / "scenarios").glob("*.json"))
-    assert len(scen_files) >= 15
+    assert len(scen_files) >= 17
 
     seen_regimes: set[str] = set()
     seen_cities: set[str] = set()
+    id_prefixes = ("grid3x3_", "cambridge_harvard_", "manhattan_village_")
+    ood_prefixes = ("grid4x4_", "osm_palo_alto_", "palo_alto_", "sf_fidi_")
     for scen_path in scen_files:
         cfg = load_scenario_config(scen_path, repo_root=REPO_ROOT)
         seen_regimes.add(cfg.traffic_regime)
         seen_cities.add(cfg.network_id)
+        if cfg.scenario_id.startswith(id_prefixes):
+            assert cfg.is_ood_regime is False, f"Expected ID scenario {cfg.scenario_id!r} to have is_ood_regime=False"
+        elif cfg.scenario_id.startswith(ood_prefixes):
+            assert cfg.is_ood_regime is True, f"Expected Zero-Shot OOD scenario {cfg.scenario_id!r} to have is_ood_regime=True"
         topo = load_or_build_topology(cfg, repo_root=REPO_ROOT)
         assert len(topo.corridors) >= 40
         assert len(_all_conflict_cells(topo)) >= 100

@@ -238,10 +238,10 @@ python -m swarm evaluate \
 python -m swarm eval-predictive \
   --checkpoint models/sota_local_gpu/neural_dbn.pt \
   --named-split \
-    test_id_multiregime=outputs/rollouts/test_id_multiregime \
+    test_id_multicity=outputs/rollouts/test_id_multicity \
     test_ood_grid4x4_incident=outputs/rollouts/test_ood_grid4x4_incident \
     test_ood_palo_alto=outputs/rollouts/test_ood_palo_alto \
-    test_ood_multicity=outputs/rollouts/test_ood_multicity \
+    test_ood_sf_fidi=outputs/rollouts/test_ood_sf_fidi \
   --device cpu \
   --output outputs/evaluation/predictive_sota_local.json \
   --plot-output outputs/plots/calibration_roc_pr.png
@@ -254,14 +254,14 @@ python -m swarm benchmark \
   --output outputs/benchmark/scaling_report.json \
   --plot-output outputs/plots/latency_scaling.png
 
-# 9. Rebuild multi-city regulated/unregulated networks, collect v0.3 rollouts, and train + calibrate
+# 9. Rebuild multi-city regulated/unregulated networks, collect v0.3 multi-city rollouts, and train + calibrate
 python -m swarm build-nets --repo-root . --no-osm-download
 python -m swarm collect \
-  --scenario grid3x3_nominal grid3x3_rush_asymmetric grid3x3_noisy_dropout grid3x3_unregulated_weave grid3x3_unregulated_peds grid3x3_mixed_events \
-  --split train --workers 4 --max-windows-per-episode 4 --output-dir outputs/rollouts/train
+  --scenario grid3x3_nominal grid3x3_rush_asymmetric grid3x3_noisy_dropout grid3x3_unregulated_weave grid3x3_unregulated_peds grid3x3_mixed_events cambridge_harvard_unregulated_peds cambridge_harvard_mixed_rain manhattan_village_unregulated_weave manhattan_village_mixed_rush \
+  --split train --workers 8 --max-windows-per-episode 3 --window-len-steps 24 --output-dir outputs/rollouts/train
 python -m swarm collect \
-  --scenario grid3x3_nominal grid3x3_rush_asymmetric grid3x3_noisy_dropout grid3x3_unregulated_weave grid3x3_unregulated_peds grid3x3_mixed_events \
-  --split val --workers 4 --max-windows-per-episode 4 --output-dir outputs/rollouts/val
+  --scenario grid3x3_nominal grid3x3_rush_asymmetric grid3x3_noisy_dropout grid3x3_unregulated_weave grid3x3_unregulated_peds grid3x3_mixed_events cambridge_harvard_unregulated_peds cambridge_harvard_mixed_rain manhattan_village_unregulated_weave manhattan_village_mixed_rush \
+  --split val --workers 8 --max-windows-per-episode 3 --window-len-steps 24 --output-dir outputs/rollouts/val
 python -m swarm train \
   --train-dir outputs/rollouts/train \
   --val-dir outputs/rollouts/val \

@@ -1,14 +1,15 @@
-"""Smooth Eco-Glide longitudinal speed profiler and comfortable deceleration trajectory generator.
+"""Smooth Eco-Glide longitudinal speed profiler and continuous weaving trajectory generator.
 
 Maps discrete :class:`~swarm.contracts.LongitudinalMode` assignments and :class:`ScheduleResult`
-crossing reservations into continuous, physically smooth desired speeds ``[m/s]`` so vehicles
-pace cleanly into conflict-free slots without hard stop-and-go shockwaves.
+2D conflict-cell micro-slot reservations into continuous, physically smooth desired speeds ``[m/s]``
+so vehicles weave continuously through unregulated intersections without hard stop-and-go
+shockwaves while respecting wet-weather surface grip and turn curvature speed limits.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 from ..config import ControlConfig
@@ -19,15 +20,20 @@ from ..logging_utils import (
     require_finite,
     require_psd_covariance,
 )
+from .maxsum import is_junction_regulated_tls
 from .scheduler import ScheduleResult
+
+_DRY_GRIP_MU: float = 0.85
+_GRAVITY_MPS2: float = 9.81
 
 
 @dataclass(frozen=True)
 class EcoGlideProfile:
-    """Continuous desired longitudinal speeds ``[m/s]`` and realized coordination modes."""
+    """Continuous desired longitudinal speeds ``[m/s]``, weaving speeds, and realized modes."""
 
     desired_speeds: dict[str, float]
     effective_modes: dict[str, LongitudinalMode]
+    weaving_target_speeds: dict[str, float] = field(default_factory=dict)
 
 
 def compute_ecoglide_speeds(
@@ -37,17 +43,24 @@ def compute_ecoglide_speeds(
     control_config: ControlConfig,
     base_modes: Mapping[str, LongitudinalMode] | None = None,
 ) -> EcoGlideProfile:
-    """Compute smooth non-stopping glide or comfortable braking speeds for all tracked vehicles."""
+    """Compute smooth non-stopping weaving glide or comfortable braking speeds for tracked vehicles."""
     require_finite(belief.dt, "SwarmBeliefState.dt")
+    require_finite(belief.grip_mu, "SwarmBeliefState.grip_mu")
     dt = float(belief.dt)
     if dt <= 0.0:
         raise NumericalInvariantError(
             f"SwarmBeliefState.dt must be positive in Eco-Glide, got {dt}.",
             context={"dt": dt},
         )
+    grip_mu = float(belief.grip_mu)
+    if grip_mu <= 0.0:
+        raise NumericalInvariantError(
+            f"SwarmBeliefState.grip_mu must be positive in Eco-Glide, got {grip_mu}.",
+            context={"grip_mu": grip_mu},
+        )
+    rho = max(0.18, min(1.15, grip_mu / _DRY_GRIP_MU))
 
     cfg = control_config
-    b_comf = cfg.comfort_decel_mps2
     v_dead = cfg.zero_speed_deadzone_mps
 
     lane_queues: dict[tuple[str, int], list[str]] = {}
@@ -63,6 +76,7 @@ def compute_ecoglide_speeds(
 
     desired_speeds: dict[str, float] = {}
     effective_modes: dict[str, LongitudinalMode] = {}
+    weaving_target_speeds: dict[str, float] = {}
 
     for vid in sorted(belief.vehicles):
         veh = belief.vehicles[vid]
@@ -81,8 +95,31 @@ def compute_ecoglide_speeds(
         v_cur = min(v_max, max(0.0, float(veh.mean_v_mps)))
         pos_std = math.sqrt(max(0.0, float(veh.cov_2x2[0, 0])))
 
+        if not veh.is_v2x_av:
+            desired_speeds[vid] = v_cur
+            effective_modes[vid] = LongitudinalMode.CRUISE
+            continue
+
+        b_comf = min(cfg.comfort_decel_mps2, float(veh.comfort_decel_mps2)) * min(
+            1.0, 0.25 + 0.75 * rho
+        )
+
+        # Lateral turn curvature envelope under observable grip_mu for committed sharp turns.
+        v_turn_env = v_max
+        if not corr.is_exit_fringe and corr.turn_options:
+            opt_dom = max(corr.turn_options, key=lambda o: (float(veh.turn_probs[o.turn_idx]), -o.turn_idx))
+            if abs(float(opt_dom.angle_rad)) > 0.25 and float(veh.turn_probs[opt_dom.turn_idx]) >= 0.45:
+                a_lat_eff = min(float(veh.max_lat_accel_mps2) * rho, 0.60 * grip_mu * _GRAVITY_MPS2)
+                v_turn_lim = math.sqrt(max(2.25, a_lat_eff * max(4.0, float(opt_dom.turn_radius_m))))
+                d_turn = (
+                    max(0.0, corr.length_m - float(veh.mean_s_m) - cfg.uncertainty_safety_beta * pos_std)
+                    if veh.in_junction_id is None
+                    else 0.0
+                )
+                v_turn_env = min(v_max, math.sqrt(v_turn_lim * v_turn_lim + 2.0 * b_comf * d_turn))
+
         if veh.in_junction_id is not None:
-            desired_speeds[vid] = v_max
+            desired_speeds[vid] = v_turn_env
             effective_modes[vid] = LongitudinalMode.GO_WAVE
             continue
 
@@ -100,14 +137,14 @@ def compute_ecoglide_speeds(
                 continue
 
         d_stop = max(0.0, corr.length_m - float(veh.mean_s_m) - 0.6 - cfg.uncertainty_safety_beta * pos_std)
-        v_comf_stop = min(v_max, math.sqrt(2.0 * b_comf * d_stop))
+        d_line = max(0.0, corr.length_m - float(veh.mean_s_m))
+        v_comf_stop = min(v_turn_env, math.sqrt(2.0 * b_comf * d_stop))
         m_base = base_modes.get(vid, LongitudinalMode.CRUISE) if base_modes is not None else LongitudinalMode.CRUISE
-        to_junc = topology.junctions.get(corr.to_junction)
-        is_signalized_approach = to_junc is not None and to_junc.tls_id is not None and to_junc.num_tls_links > 0
+        to_junc = topology.junctions.get(corr.to_junction) if not corr.is_exit_fringe else None
+        is_signalized_approach = to_junc is not None and is_junction_regulated_tls(to_junc, belief)
 
         if vid in schedule.must_hold_stopline:
-            raw_dist_to_line = corr.length_m - float(veh.mean_s_m)
-            if v_comf_stop < v_dead or d_stop <= 1.25 or (v_cur <= 0.85 and raw_dist_to_line <= 5.5):
+            if v_comf_stop < v_dead or d_stop <= 1.25 or (v_cur <= 0.85 and d_line <= 5.5):
                 v_des = 0.0
                 eff_mode = LongitudinalMode.YIELD
             elif d_stop > 18.0 and v_comf_stop >= v_min_glide and m_base == LongitudinalMode.ECO_GLIDE:
@@ -118,41 +155,54 @@ def compute_ecoglide_speeds(
                 eff_mode = LongitudinalMode.YIELD
         elif vid in schedule.granted_vehicles:
             t_slot = schedule.scheduled_start_s.get(vid, float(veh.free_eta_s))
-            if m_base == LongitudinalMode.GO_WAVE:
-                v_des = v_max
+            if m_base == LongitudinalMode.GO_WAVE or veh.is_emergency:
+                v_des = v_turn_env
                 eff_mode = LongitudinalMode.GO_WAVE
             elif m_base == LongitudinalMode.ECO_GLIDE:
                 if (
                     not is_signalized_approach
                     and math.isfinite(t_slot)
-                    and t_slot > float(veh.free_eta_s) + 0.30
+                    and t_slot > float(veh.free_eta_s) + 0.25
                 ):
-                    v_pace = d_stop / max(t_slot, 0.5)
-                    v_des = min(v_max, max(v_min_glide, v_pace))
+                    v_pace = d_line / max(t_slot, 0.5)
+                    v_des = min(v_turn_env, max(v_min_glide, v_pace))
+                    weaving_target_speeds[vid] = v_des
                 else:
-                    v_des = min(v_max, max(v_min_glide, 0.96 * v_max))
+                    v_des = min(v_turn_env, max(v_min_glide, 0.96 * v_max))
                 eff_mode = LongitudinalMode.ECO_GLIDE
             else:
-                v_des = v_max
+                v_des = v_turn_env
                 eff_mode = LongitudinalMode.CRUISE
         else:
-            # Deferred slot reservation: smooth Eco-Glide arrival pacing without full stop where feasible.
+            # Continuous non-stop weaving / deferred slot Eco-Glide arrival pacing.
             t_slot = schedule.scheduled_start_s.get(vid, math.inf)
             if math.isfinite(t_slot) and t_slot > 0.40:
-                v_kin_glide = 2.0 * d_stop / t_slot - v_cur
-                v_avg_glide = d_stop / t_slot
-                v_cand = v_kin_glide if v_kin_glide >= v_min_glide else v_avg_glide
-                if v_cand >= v_min_glide and v_comf_stop >= v_min_glide:
-                    v_des = min(v_max, v_comf_stop, max(v_min_glide, v_cand))
-                    eff_mode = LongitudinalMode.ECO_GLIDE
+                if not is_signalized_approach:
+                    v_avg_weave = d_line / t_slot
+                    v_kin_weave = max(v_min_glide, 2.0 * v_avg_weave - v_cur)
+                    v_cand = 0.65 * v_avg_weave + 0.35 * v_kin_weave
+                    if v_avg_weave >= v_min_glide and d_line >= 8.0:
+                        v_des = min(v_turn_env, max(v_min_glide, v_cand))
+                        eff_mode = LongitudinalMode.ECO_GLIDE
+                        weaving_target_speeds[vid] = v_des
+                    else:
+                        v_des = 0.0 if v_comf_stop < v_dead else min(v_min_glide, v_comf_stop)
+                        eff_mode = LongitudinalMode.ECO_GLIDE if v_des >= v_min_glide else LongitudinalMode.YIELD
                 else:
-                    v_des = min(v_min_glide, v_comf_stop)
-                    if v_des < v_dead:
-                        v_des = 0.0
-                    eff_mode = LongitudinalMode.ECO_GLIDE if v_des >= v_min_glide else LongitudinalMode.YIELD
+                    v_kin_glide = 2.0 * d_stop / t_slot - v_cur
+                    v_avg_glide = d_stop / t_slot
+                    v_cand = v_kin_glide if v_kin_glide >= v_min_glide else v_avg_glide
+                    if v_cand >= v_min_glide and v_comf_stop >= v_min_glide:
+                        v_des = min(v_turn_env, v_comf_stop, max(v_min_glide, v_cand))
+                        eff_mode = LongitudinalMode.ECO_GLIDE
+                    else:
+                        v_des = min(v_min_glide, v_comf_stop)
+                        if v_des < v_dead:
+                            v_des = 0.0
+                        eff_mode = LongitudinalMode.ECO_GLIDE if v_des >= v_min_glide else LongitudinalMode.YIELD
             else:
                 v_des = 0.0 if v_comf_stop < v_dead else v_comf_stop
-                if is_signalized_approach and d_stop > 35.0 and v_des >= 0.90 * v_max:
+                if is_signalized_approach and d_stop > 35.0 and v_des >= 0.90 * v_turn_env:
                     eff_mode = (
                         LongitudinalMode.CRUISE
                         if m_base == LongitudinalMode.YIELD
@@ -168,6 +218,7 @@ def compute_ecoglide_speeds(
     return EcoGlideProfile(
         desired_speeds=desired_speeds,
         effective_modes=effective_modes,
+        weaving_target_speeds=weaving_target_speeds,
     )
 
 

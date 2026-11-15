@@ -9,7 +9,7 @@
   "drain_duration_s": 240.0,
   "emergency_vehicles": [],
   "incidents": [],
-  "is_ood_regime": true,
+  "is_ood_regime": false,
   "jaywalk_prob": 0.0,
   "junction_control_mode": "unregulated",
   "min_od_euclidean_dist_m": 220.0,

@@ -2,8 +2,10 @@
 
 Computes purely observable public edge travel-time estimates ``broadcast_edge_costs`` across
 all road edges in :class:`~swarm.contracts.RoadTopology` without reading hidden vehicle
-destinations ``route_goal`` or ``route_edges`` (enforcing ``#13`` §1.3). Returns ``None`` for
-the ``fixed_route`` ablation and static-route signal/FCFS baselines.
+destinations or routes (enforcing ``#13`` §1.3 and Boundary Lock C). Incorporates DBN spillback
+predictions, corridor congestion, observable curb delivery blockages, crosswalk pedestrian
+conflicts, and wet-weather surface grip scaling. Returns ``None`` for the ``fixed_route``
+ablation and static-route signal/unregulated/FCFS baselines.
 """
 
 from __future__ import annotations
@@ -24,12 +26,15 @@ STATIC_ROUTE_POLICIES: Final[frozenset[str]] = frozenset(
     {
         "fixed_signal",
         "actuated_signal",
+        "max_pressure_signal",
+        "unregulated_unsignalized",
         "fcfs_reservation",
         "fixed_route",
     }
 )
 
 _CLOSED_CORRIDOR_PENALTY_S: float = 600.0
+_DRY_GRIP_MU: float = 0.85
 
 
 def compute_broadcast_edge_costs(
@@ -43,7 +48,8 @@ def compute_broadcast_edge_costs(
     """Compute public edge travel-time costs ``c_hat_e^DBN(t) [s]`` for onboard Dijkstra rerouting.
 
     Returns ``None`` when ``policy_name`` disables dynamic routing (``fixed_route``,
-    ``fixed_signal``, ``actuated_signal``, ``fcfs_reservation``).
+    ``fixed_signal``, ``actuated_signal``, ``max_pressure_signal``, ``unregulated_unsignalized``,
+    ``fcfs_reservation``).
     """
     if policy_name not in POLICY_NAMES:
         raise ConfigValidationError(
@@ -52,6 +58,10 @@ def compute_broadcast_edge_costs(
         )
     if policy_name in STATIC_ROUTE_POLICIES:
         return None
+
+    require_finite(belief.grip_mu, "SwarmBeliefState.grip_mu")
+    grip_mu = float(belief.grip_mu)
+    grip_tt_factor = 1.0 + 0.35 * max(0.0, (_DRY_GRIP_MU - grip_mu) / _DRY_GRIP_MU)
 
     veh_by_corridor: dict[str, list[str]] = {cid: [] for cid in topology.corridors}
     for vid, veh in belief.vehicles.items():
@@ -63,7 +73,7 @@ def compute_broadcast_edge_costs(
 
     for cid in sorted(topology.corridors):
         corr = topology.corridors[cid]
-        free_time_s = corr.length_m / corr.speed_limit_mps
+        free_time_s = (corr.length_m / corr.speed_limit_mps) * grip_tt_factor
         eff_lanes = topology.effective_lanes(cid, belief.open_lanes_by_edge)
         eff_cap = topology.effective_capacity(cid, belief.open_lanes_by_edge)
 
@@ -72,13 +82,16 @@ def compute_broadcast_edge_costs(
             occ_ratio = float(c_stats.occupancy_ratio)
             exp_inflow = float(c_stats.expected_inflow)
             tail_prob = float(c_stats.tail_blockage_prob)
+            ped_prob = float(c_stats.ped_conflict_prob)
             require_finite(occ_ratio, f"CorridorBeliefStats[{cid}].occupancy_ratio")
             require_finite(exp_inflow, f"CorridorBeliefStats[{cid}].expected_inflow")
             require_probability_range(tail_prob, f"CorridorBeliefStats[{cid}].tail_blockage_prob")
+            require_probability_range(ped_prob, f"CorridorBeliefStats[{cid}].ped_conflict_prob")
         else:
             occ_ratio = len(veh_by_corridor[cid]) / float(max(1, eff_cap))
             exp_inflow = 0.0
             tail_prob = 0.0
+            ped_prob = 0.0
 
         if dbn_snapshot is not None and cid in dbn_snapshot.corridor_spillback_pred:
             q_spill = float(dbn_snapshot.corridor_spillback_pred[cid])
@@ -119,8 +132,15 @@ def compute_broadcast_edge_costs(
                 if (not corr.is_exit_fringe and corr.base_lanes <= 1)
                 else 0.0
             )
+            ped_delay_term = 4.5 * max(0.0, min(1.0, ped_prob))
             corridor_cost_s = (
-                free_time_s + veh_delay_term + flux_term + spill_term + lane_loss_term + minor_road_term
+                free_time_s
+                + veh_delay_term
+                + flux_term
+                + spill_term
+                + lane_loss_term
+                + minor_road_term
+                + ped_delay_term
             )
 
         require_finite(corridor_cost_s, f"corridor_cost_s[{cid}]")
@@ -130,7 +150,8 @@ def compute_broadcast_edge_costs(
                 context={"corridor_id": cid, "corridor_cost_s": corridor_cost_s},
             )
 
-        # Partition corridor cost proportionally across split trunk + turn-pocket constituent edges.
+        # Partition corridor cost proportionally across split trunk + turn-pocket constituent edges,
+        # adding localized curb-delivery dwell bottlenecks where observable.
         n_edges = len(corr.edges)
         seg_lengths: list[float] = []
         for idx in range(n_edges):
@@ -139,7 +160,16 @@ def compute_broadcast_edge_costs(
         total_seg_len = sum(seg_lengths)
 
         for edge_id, seg_len in zip(corr.edges, seg_lengths, strict=True):
-            e_cost = max(0.05, corridor_cost_s * (seg_len / total_seg_len))
+            curb_rem = float(belief.curb_blockages_by_edge.get(edge_id, 0.0))
+            require_finite(curb_rem, f"curb_blockages_by_edge[{edge_id}]")
+            curb_pen = 0.0
+            if curb_rem > 0.0:
+                curb_pen = (
+                    min(45.0, 8.0 + 0.75 * curb_rem)
+                    if corr.base_lanes <= 1
+                    else min(20.0, 4.0 + 0.25 * curb_rem)
+                )
+            e_cost = max(0.05, corridor_cost_s * (seg_len / total_seg_len) + curb_pen)
             require_finite(e_cost, f"broadcast_edge_costs[{edge_id}]")
             edge_costs[edge_id] = e_cost
 

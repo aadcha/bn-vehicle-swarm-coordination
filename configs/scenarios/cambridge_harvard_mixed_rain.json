@@ -26,7 +26,7 @@
     }
   ],
   "incidents": [],
-  "is_ood_regime": true,
+  "is_ood_regime": false,
   "jaywalk_prob": 0.15,
   "junction_control_mode": "regulated",
   "min_od_euclidean_dist_m": 230.0,

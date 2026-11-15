@@ -1,19 +1,22 @@
-"""Sequential Priority-DAG conflict-free TLS link and time-slot reservation decoder.
+"""Sequential Priority-DAG conflict-free TLS link and 2D conflict-cell micro-slot decoder.
 
-Decodes either factored Damped Max-Sum preferences (with 2-hop DBN cascade priority and
-spillback backpressure gating) or First-Come-First-Served (Dresner-Stone AIM) arrivals into:
+Decodes either factored Damped Max-Sum preferences (with 2-hop DBN cascade priority, continuous
+weaving offsets, and spillback backpressure gating) or First-Come-First-Served (Dresner-Stone AIM)
+arrivals into:
 1. Guaranteed conflict-free TLS green link sets ``tls_desired_greens`` verified against
-   ``JunctionSpec.tls_link_foe_matrix``,
-2. Per-vehicle conflict-zone reservation windows ``[t_start, t_end]`` using physical traversal
-   clearance + ``1.645 * eta_std_s`` (closing D2), and
-3. ``granted_vehicles`` vs ``must_hold_stopline`` sets enforcing downstream effective storage caps
-   and spillback gating so cross-streets flow freely when an orthogonal corridor spills back.
+   ``JunctionSpec.tls_link_foe_matrix`` (omitted for ``unregulated`` signal-free junctions),
+2. Exact 2D swept-polygon :class:`~swarm.contracts.ConflictCellSpec` micro-slot reservations
+   allowing orthogonal and non-conflicting streams to interleave smoothly through 0.8-1.5 s gaps
+   without stopping (``weaving_vehicles`` & ``arrival_time_offsets_s``),
+3. Conservative conflict-cell occupancy reservations around uncoordinated human drivers
+   (``not veh.is_v2x_av``), strict crosswalk/jaywalker pedestrian holds, and preemptive green-wave
+   lane flushing for approaching ``is_emergency`` vehicles.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import heapq
 import math
 
@@ -22,9 +25,11 @@ import numpy as np
 from ..config import ControlConfig
 from ..contracts import (
     CorridorSpec,
+    CrosswalkBelief,
     DBNStateSnapshot,
     JunctionSpec,
     LongitudinalMode,
+    RelationType,
     RoadTopology,
     SwarmBeliefState,
     TurnOption,
@@ -37,23 +42,33 @@ from ..logging_utils import (
     require_probability_range,
     require_probability_simplex,
 )
-from .maxsum import MaxSumResult, compute_expected_outgoing_spillback
+from .maxsum import (
+    MaxSumResult,
+    compute_expected_outgoing_spillback,
+    is_junction_regulated_tls,
+)
 
 _PLANNING_HORIZON_S: float = 12.0
 _IMMEDIATE_GRANT_SLACK_S: float = 0.85
+_WEAVING_GRANT_SLACK_S: float = 0.25
 _JUNCTION_TRAVERSAL_WIDTH_M: float = 14.0
 _Z95_ONE_SIDED: float = 1.645
+_DRY_GRIP_MU: float = 0.85
 
 
 @dataclass(frozen=True)
 class ScheduleResult:
-    """Conflict-free TLS green sets, granted crossing IDs, hold set, and slot start/end times."""
+    """Conflict-free TLS green sets, granted/weaving/hold sets, and micro-slot timing offsets."""
 
     tls_desired_greens: dict[str, frozenset[int]]
     granted_vehicles: frozenset[str]
     must_hold_stopline: frozenset[str]
     scheduled_start_s: dict[str, float]
     scheduled_end_s: dict[str, float]
+    arrival_time_offsets_s: dict[str, float] = field(default_factory=dict)
+    weaving_vehicles: frozenset[str] = frozenset()
+    crosswalk_held_vehicles: frozenset[str] = frozenset()
+    emergency_preempted_vehicles: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -138,6 +153,7 @@ def _pair_turn_conflict_prob(
     veh_b: VehicleBelief,
     corr_b: CorridorSpec,
     open_lanes_by_edge: Mapping[str, int] | None = None,
+    belief: SwarmBeliefState | None = None,
 ) -> float:
     """Compute belief-expected turn conflict probability ``P(conflict(a, b))`` at ``junction_id``."""
     junc = topology.junctions.get(junction_id)
@@ -178,8 +194,10 @@ def _pair_turn_conflict_prob(
     if a_clearing and b_clearing:
         return 0.0
 
-    is_signalized_tls = junc.tls_id is not None and junc.num_tls_links > 0
-    open_lanes = open_lanes_by_edge or {}
+    is_signalized_tls = is_junction_regulated_tls(junc, belief)
+    open_lanes = open_lanes_by_edge if open_lanes_by_edge is not None else (
+        belief.open_lanes_by_edge if belief is not None else {}
+    )
 
     if a_clearing or b_clearing:
         if is_signalized_tls:
@@ -211,7 +229,10 @@ def _pair_turn_conflict_prob(
                 (
                     in_cid != corr_app.corridor_id
                     and (
-                        opt_c.to_corridor == opt_app.to_corridor
+                        (
+                            opt_c.to_corridor == opt_app.to_corridor
+                            and (not junc.conflict_cells or clear_open_lanes <= 1)
+                        )
                         or topology.turn_conflict(junction_id, opt_c, opt_app)
                     )
                 )
@@ -252,6 +273,11 @@ def _pair_turn_conflict_prob(
                     opt_a.to_corridor == opt_b.to_corridor
                     and topology.effective_lanes(opt_a.to_corridor, open_lanes) <= 1
                 )
+            elif junc.conflict_cells:
+                has_conflict = topology.turn_conflict(junction_id, opt_a, opt_b) or (
+                    opt_a.to_corridor == opt_b.to_corridor
+                    and topology.effective_lanes(opt_a.to_corridor, open_lanes) <= 1
+                )
             else:
                 has_conflict = opt_a.to_corridor == opt_b.to_corridor or topology.turn_conflict(
                     junction_id, opt_a, opt_b
@@ -269,11 +295,204 @@ def _physical_slot_duration(
     """Compute physical intersection occupancy duration + 1.645 * eta_std_s (zero +1.5*delays bloat)."""
     v_cross = max(3.5, min(corr.speed_limit_mps, max(float(veh.mean_v_mps), 0.75 * corr.speed_limit_mps)))
     phys_len = _JUNCTION_TRAVERSAL_WIDTH_M + float(veh.length_m) + cfg.idm_min_gap_m
-    return phys_len / v_cross + _Z95_ONE_SIDED * max(0.0, float(veh.eta_std_s))
+    eta_unc = max(0.30 if not veh.is_v2x_av else 0.0, float(veh.eta_std_s))
+    return phys_len / v_cross + _Z95_ONE_SIDED * eta_unc
+
+
+def _crossing_speed_estimate(
+    veh: VehicleBelief,
+    corr: CorridorSpec,
+    opt: TurnOption,
+    cfg: ControlConfig,
+    grip_mu: float,
+) -> float:
+    """Estimate realistic physical traversal speed along ``opt`` accounting for turn radius & grip."""
+    v_lim = corr.speed_limit_mps
+    if abs(float(opt.angle_rad)) > 0.25:
+        rho = max(0.20, min(1.15, float(grip_mu) / _DRY_GRIP_MU))
+        a_lat = min(float(veh.max_lat_accel_mps2) * rho, 0.60 * float(grip_mu) * 9.81)
+        v_turn = math.sqrt(max(2.25, a_lat * max(4.0, float(opt.turn_radius_m))))
+        v_lim = min(v_lim, max(cfg.min_glide_speed_mps, v_turn))
+    return max(3.5, min(v_lim, max(float(veh.mean_v_mps), 0.78 * v_lim)))
+
+
+def _pair_forbidden_stopline_interval(
+    topology: RoadTopology,
+    junc: JunctionSpec,
+    veh_i: VehicleBelief,
+    corr_i: CorridorSpec,
+    veh_j: VehicleBelief,
+    corr_j: CorridorSpec,
+    t_start_j: float,
+    t_end_j: float,
+    cfg: ControlConfig,
+    belief: SwarmBeliefState,
+    dbn_edge_hw: float = 0.0,
+) -> tuple[float, float] | None:
+    """Compute forbidden stopline start interval ``(L_forbid, U_forbid)`` for ``veh_i`` vs ``veh_j``."""
+    jid = junc.junction_id
+    if veh_j.in_junction_id == jid:
+        return (-1e6, t_end_j)
+
+    if not junc.conflict_cells:
+        if is_junction_regulated_tls(junc, belief):
+            return (-1e6, t_end_j)
+        dur_i = _physical_slot_duration(veh_i, corr_i, cfg)
+        return (t_start_j - dur_i, t_end_j)
+
+    pos_std_i = math.sqrt(max(0.0, float(veh_i.cov_2x2[0, 0])))
+    pos_std_j = math.sqrt(max(0.0, float(veh_j.cov_2x2[0, 0])))
+    u_i = 0.5 * cfg.uncertainty_safety_beta * pos_std_i
+    u_j = 0.5 * cfg.uncertainty_safety_beta * pos_std_j + (0.65 if not veh_j.is_v2x_av else 0.0)
+    eta_std_i = max(0.0, float(veh_i.eta_std_s))
+    eta_std_j = max(0.30 if not veh_j.is_v2x_av else 0.0, float(veh_j.eta_std_s))
+    rho = max(0.25, min(1.15, float(belief.grip_mu) / _DRY_GRIP_MU))
+    grip_scale = 1.0 / math.sqrt(min(1.0, rho))
+
+    l_min = math.inf
+    u_max = -math.inf
+
+    for opt_i in corr_i.turn_options:
+        p_i = float(veh_i.turn_probs[opt_i.turn_idx])
+        if p_i <= 0.04:
+            continue
+        for opt_j in corr_j.turn_options:
+            p_j = float(veh_j.turn_probs[opt_j.turn_idx])
+            if p_i * p_j < 0.04:
+                continue
+            cell = topology.find_conflict_cell(
+                jid,
+                (corr_i.corridor_id, opt_i.turn_idx),
+                (corr_j.corridor_id, opt_j.turn_idx),
+            )
+            single_lane_merge = (
+                cell is None
+                and opt_i.to_corridor == opt_j.to_corridor
+                and topology.effective_lanes(opt_i.to_corridor, belief.open_lanes_by_edge) <= 1
+            )
+            if cell is None and not single_lane_merge:
+                continue
+
+            v_i = _crossing_speed_estimate(veh_i, corr_i, opt_i, cfg, belief.grip_mu)
+            v_j = _crossing_speed_estimate(veh_j, corr_j, opt_j, cfg, belief.grip_mu)
+
+            if cell is not None:
+                sin_a = max(0.35, abs(math.sin(float(cell.crossing_angle_rad))))
+                d_lat = min(4.2, 0.5 * (float(veh_i.width_m) + float(veh_j.width_m)) / sin_a)
+                s_i_in, s_i_out = float(cell.s_a_in_m), float(cell.s_a_out_m)
+                s_j_in, s_j_out = float(cell.s_b_in_m), float(cell.s_b_out_m)
+                is_merge_cell = bool(cell.is_merge)
+            else:
+                d_lat = 1.0
+                s_i_in, s_i_out = 10.0, 14.0
+                s_j_in, s_j_out = 10.0, 14.0
+                is_merge_cell = True
+
+            tau_j_enter = max(0.0, (s_j_in - 0.5 * float(veh_j.length_m) - d_lat - u_j) / v_j)
+            tau_j_clear = (s_j_out + 0.5 * float(veh_j.length_m) + d_lat + u_j) / v_j
+            tau_i_enter = max(0.0, (s_i_in - 0.5 * float(veh_i.length_m) - d_lat - u_i) / v_i)
+            tau_i_clear = (s_i_out + 0.5 * float(veh_i.length_m) + d_lat + u_i) / v_i
+
+            base_hw = max(
+                cfg.weaving_min_headway_s * (1.10 if is_merge_cell else 0.82),
+                min(1.45, dbn_edge_hw) if dbn_edge_hw > 0.0 else 0.0,
+            )
+            phys_margin_s = (
+                cfg.cbf_conflict_margin_m / max(4.5, 0.5 * (v_i + v_j))
+                + 0.65 * _Z95_ONE_SIDED * math.sqrt(eta_std_i * eta_std_i + eta_std_j * eta_std_j)
+            )
+            dt_gap = max(base_hw, phys_margin_s) * grip_scale
+            if veh_j.is_emergency and not veh_i.is_emergency:
+                dt_gap += 0.55
+
+            l_cell = (t_start_j + tau_j_enter) - dt_gap - tau_i_clear
+            u_cell = (t_start_j + tau_j_clear) + dt_gap - tau_i_enter
+            l_min = min(l_min, l_cell)
+            u_max = max(u_max, u_cell)
+
+    if not math.isfinite(l_min) or u_max <= l_min:
+        return None
+    return (l_min, u_max)
+
+
+def _crosswalk_clear_delay_s(
+    veh: VehicleBelief,
+    corr: CorridorSpec,
+    junc: JunctionSpec,
+    topology: RoadTopology,
+    belief: SwarmBeliefState,
+    cfg: ControlConfig,
+) -> float:
+    """Return required wait time ``[s]`` until conflicting pedestrians clear ``junc`` crosswalks."""
+    if not belief.crosswalks or corr.is_exit_fringe:
+        return 0.0
+
+    jid = junc.junction_id
+    thresh = cfg.crosswalk_conflict_prob_threshold
+    max_clear_s = 0.0
+
+    checked_ids: set[str] = set()
+    for opt in corr.turn_options:
+        if float(veh.turn_probs[opt.turn_idx]) < 0.08:
+            continue
+        for cw_spec in topology.conflicting_crosswalks(jid, (corr.corridor_id, opt.turn_idx)):
+            checked_ids.add(cw_spec.crosswalk_id)
+            cw_bel = belief.crosswalks.get(cw_spec.crosswalk_id)
+            if cw_bel is None:
+                continue
+            max_clear_s = max(max_clear_s, _eval_single_crosswalk_delay(cw_bel, thresh))
+
+    # Also check dynamic approach/exit jaywalk zones on corr.edges, likely outgoing corridors, or jid.
+    likely_out_corrs = {
+        opt.to_corridor
+        for opt in corr.turn_options
+        if float(veh.turn_probs[opt.turn_idx]) >= 0.10
+    }
+    for cw_id, cw_bel in belief.crosswalks.items():
+        if cw_id in checked_ids:
+            continue
+        on_approach_edge = bool(cw_bel.edge_id) and cw_bel.edge_id in corr.edges
+        if on_approach_edge and cw_bel.corridor_pos_m is not None:
+            if float(cw_bel.corridor_pos_m) < float(veh.mean_s_m) - 1.5:
+                continue
+        on_near_exit_edge = False
+        if bool(cw_bel.edge_id) and cw_bel.corridor_pos_m is not None:
+            out_cid = topology.edge_to_corridor.get(cw_bel.edge_id)
+            if out_cid in likely_out_corrs:
+                s_exit = float(topology.edge_offset_in_corridor.get(cw_bel.edge_id, 0.0)) + float(
+                    cw_bel.corridor_pos_m
+                )
+                if s_exit <= 22.0:
+                    on_near_exit_edge = True
+        is_unmapped_junc_cw = cw_bel.junction_id == jid and (
+            cw_id not in topology.crosswalks
+            or not topology.crosswalks[cw_id].conflicting_turns
+            or topology.crosswalks[cw_id].edge_id in corr.edges
+            or topology.edge_to_corridor.get(topology.crosswalks[cw_id].edge_id) in likely_out_corrs
+        )
+        if on_approach_edge or on_near_exit_edge or is_unmapped_junc_cw:
+            max_clear_s = max(max_clear_s, _eval_single_crosswalk_delay(cw_bel, thresh))
+
+    return max_clear_s
+
+
+def _eval_single_crosswalk_delay(cw_bel: CrosswalkBelief, prob_thresh: float) -> float:
+    require_probability_range(cw_bel.occupancy_prob, f"CrosswalkBelief[{cw_bel.crosswalk_id}].occupancy_prob")
+    require_probability_range(cw_bel.jaywalk_prob, f"CrosswalkBelief[{cw_bel.crosswalk_id}].jaywalk_prob")
+    require_finite(cw_bel.expected_ped_count, f"CrosswalkBelief[{cw_bel.crosswalk_id}].expected_ped_count")
+    require_finite(cw_bel.estimated_clear_eta_s, f"CrosswalkBelief[{cw_bel.crosswalk_id}].estimated_clear_eta_s")
+
+    occ_p = float(cw_bel.occupancy_prob)
+    jw_p = float(cw_bel.jaywalk_prob)
+    ped_cnt = float(cw_bel.expected_ped_count)
+    if max(occ_p, jw_p) < prob_thresh and ped_cnt < 0.25:
+        return 0.0
+    safety_buf = 1.4 if jw_p >= prob_thresh else 1.8
+    return max(1.5, float(cw_bel.estimated_clear_eta_s)) + safety_buf
 
 
 class PriorityDAGScheduler:
-    """Multi-intersection conflict-free TLS link & reservation decoder."""
+    """Multi-intersection conflict-free TLS link & 2D conflict-cell micro-slot decoder."""
 
     def __init__(self, control_config: ControlConfig) -> None:
         self._cfg = control_config
@@ -296,13 +515,9 @@ class PriorityDAGScheduler:
         dbn_snapshot: DBNStateSnapshot | None = None,
         enable_spillback_gate: bool = True,
     ) -> ScheduleResult:
-        """Decode conflict-free per-junction TLS green sets and vehicle slot reservations.
-
-        When ``maxsum_result`` is provided, vehicles are scheduled by Damped Max-Sum preference
-        and learned DBN ``precedence_scores``; when ``None``, vehicles are scheduled in
-        First-Come-First-Served (Dresner-Stone AIM) order ``(entered_at, free_eta_s, veh_id)``.
-        """
+        """Decode conflict-free per-junction TLS green sets and 2D conflict-cell reservations."""
         require_finite(belief.sim_time, "SwarmBeliefState.sim_time")
+        require_finite(belief.grip_mu, "SwarmBeliefState.grip_mu")
         now_sim = float(belief.sim_time)
         dt_red = (
             max(0.0, float(belief.dt))
@@ -324,6 +539,15 @@ class PriorityDAGScheduler:
         cfg = self._cfg
         theta_spill = cfg.spillback_threshold
         theta_risk = cfg.conflict_risk_threshold
+
+        # Lookup pair target headways from DBN snapshot edges when available.
+        dbn_pair_hw: dict[tuple[str, str], float] = {}
+        if dbn_snapshot is not None:
+            for edge in dbn_snapshot.edges:
+                if edge.relation == RelationType.SAME_JUNCTION_CONFLICT:
+                    hw = float(edge.target_headway_s)
+                    dbn_pair_hw[(edge.src_id, edge.dst_id)] = hw
+                    dbn_pair_hw[(edge.dst_id, edge.src_id)] = hw
 
         # Precompute corridor spillback risks and remaining storage capacities.
         corridor_q_spill: dict[str, float] = {}
@@ -373,8 +597,12 @@ class PriorityDAGScheduler:
         tls_desired_greens: dict[str, frozenset[int]] = {}
         granted_vehicles: set[str] = set()
         must_hold_stopline: set[str] = set()
+        weaving_vehicles: set[str] = set()
+        crosswalk_held_vehicles: set[str] = set()
+        emergency_preempted_vehicles: set[str] = set()
         scheduled_start_s: dict[str, float] = {}
         scheduled_end_s: dict[str, float] = {}
+        arrival_time_offsets_s: dict[str, float] = {}
 
         # Vehicles currently inside junctions or cruising on exit-fringe corridors are free to proceed.
         for veh in belief.vehicles.values():
@@ -383,10 +611,13 @@ class PriorityDAGScheduler:
                 granted_vehicles.add(veh.veh_id)
                 scheduled_start_s[veh.veh_id] = 0.0
                 scheduled_end_s[veh.veh_id] = _physical_slot_duration(veh, corr, cfg)
+                arrival_time_offsets_s[veh.veh_id] = 0.0
 
         # Decode each junction independently across the city road network.
         for jid in sorted(topology.junctions):
             junc = topology.junctions[jid]
+            is_signalized_tls = is_junction_regulated_tls(junc, belief)
+
             approaching: list[VehicleBelief] = []
             far_cruising: list[VehicleBelief] = []
             for in_cid in junc.incoming_corridors:
@@ -401,7 +632,8 @@ class PriorityDAGScheduler:
                             context={"veh_id": veh.veh_id, "corridor_id": in_cid},
                         )
                     require_probability_simplex(veh.turn_probs, f"VehicleBelief[{veh.veh_id}].turn_probs")
-                    if float(veh.free_eta_s) <= _PLANNING_HORIZON_S:
+                    horizon = max(_PLANNING_HORIZON_S, cfg.emergency_preempt_horizon_s if veh.is_emergency else 0.0)
+                    if float(veh.free_eta_s) <= horizon:
                         approaching.append(veh)
                     else:
                         far_cruising.append(veh)
@@ -418,18 +650,29 @@ class PriorityDAGScheduler:
                     granted_vehicles.add(veh.veh_id)
                 scheduled_start_s[veh.veh_id] = float(veh.free_eta_s)
                 scheduled_end_s[veh.veh_id] = float(veh.free_eta_s) + _physical_slot_duration(veh, in_corr, cfg)
+                arrival_time_offsets_s[veh.veh_id] = 0.0
 
-            # Establish same-lane physical leader map so followers never jump ahead of a held same-lane leader.
+            # Establish same-lane physical leader map AND identify vehicles flushing ahead of emergency vehicles.
             lane_leader: dict[str, str] = {}
+            emergency_flush_ids: set[str] = set()
             by_lane: dict[tuple[str, int], list[VehicleBelief]] = {}
             for veh in approaching:
                 by_lane.setdefault((veh.corridor_id, veh.lane_index), []).append(veh)
+                if veh.is_emergency and float(veh.free_eta_s) <= cfg.emergency_preempt_horizon_s:
+                    emergency_flush_ids.add(veh.veh_id)
+
             for lane_vehs in by_lane.values():
                 if len(lane_vehs) > 1:
-                    # Closest to stop-line has largest mean_s_m.
                     desc_s = sorted(lane_vehs, key=lambda v: (-float(v.mean_s_m), v.veh_id))
                     for idx in range(1, len(desc_s)):
                         lane_leader[desc_s[idx].veh_id] = desc_s[idx - 1].veh_id
+                    # Propagate emergency lane-flushing priority upstream to all leaders blocking an emergency vehicle!
+                    has_emerg_behind = False
+                    for v_rev in reversed(desc_s):
+                        if v_rev.veh_id in emergency_flush_ids:
+                            has_emerg_behind = True
+                        elif has_emerg_behind:
+                            emergency_flush_ids.add(v_rev.veh_id)
 
             ordered_approaching = self._sort_approaching_vehicles(
                 approaching=approaching,
@@ -437,6 +680,8 @@ class PriorityDAGScheduler:
                 topology=topology,
                 belief=belief,
                 lane_leader=lane_leader,
+                emergency_flush_ids=emergency_flush_ids,
+                is_signalized_tls=is_signalized_tls,
                 corridor_q_spill=corridor_q_spill,
                 corridor_rem_slots=corridor_rem_slots,
                 enable_spillback_gate=enable_spillback_gate,
@@ -444,21 +689,20 @@ class PriorityDAGScheduler:
                 dbn_snapshot=dbn_snapshot,
             )
 
-            is_signalized_tls = junc.tls_id is not None and junc.num_tls_links > 0
             active_green_links: set[int] = set()
             if is_signalized_tls:
-                active_green_links.update(
-                    self._retained_min_hold_greens(
-                        junc=junc,
-                        topology=topology,
-                        belief=belief,
-                        approaching=approaching,
-                        corridor_q_spill=corridor_q_spill,
-                        corridor_rem_slots=corridor_rem_slots,
-                        sim_time=float(belief.sim_time),
-                        enable_spillback_gate=enable_spillback_gate,
-                    )
+                retained = self._retained_min_hold_greens(
+                    junc=junc,
+                    topology=topology,
+                    belief=belief,
+                    approaching=approaching,
+                    emergency_flush_ids=emergency_flush_ids,
+                    corridor_q_spill=corridor_q_spill,
+                    corridor_rem_slots=corridor_rem_slots,
+                    sim_time=float(belief.sim_time),
+                    enable_spillback_gate=enable_spillback_gate,
                 )
+                active_green_links.update(retained)
 
             scheduled_at_junc: list[VehicleBelief] = list(in_junction_by_jid[jid])
             for in_v in in_junction_by_jid[jid]:
@@ -472,6 +716,24 @@ class PriorityDAGScheduler:
                 opt_map = max(corr.turn_options, key=lambda o: (float(veh.turn_probs[o.turn_idx]), -o.turn_idx))
                 out_cid = opt_map.to_corridor
                 out_corr = topology.corridors[out_cid]
+                is_emerg_prio = vid in emergency_flush_ids
+
+                # Uncoordinated human drivers at unregulated junctions cannot be held via setSpeed;
+                # register their predicted uncontrolled trajectory so AVs weave around them!
+                if not is_signalized_tls and not veh.is_v2x_av:
+                    t_hum = max(0.0, float(veh.free_eta_s))
+                    same_lane_lead_id = lane_leader.get(vid)
+                    if same_lane_lead_id is not None and same_lane_lead_id in scheduled_start_s:
+                        lead_st = scheduled_start_s[same_lane_lead_id]
+                        if math.isfinite(lead_st):
+                            t_hum = max(t_hum, lead_st + cfg.idm_time_headway_s)
+                    dur_hum = _physical_slot_duration(veh, corr, cfg)
+                    scheduled_start_s[vid] = t_hum
+                    scheduled_end_s[vid] = t_hum + dur_hum
+                    arrival_time_offsets_s[vid] = max(0.0, t_hum - max(0.0, float(veh.free_eta_s)))
+                    granted_vehicles.add(vid)
+                    scheduled_at_junc.append(veh)
+                    continue
 
                 q_out_expected = (
                     maxsum_result.expected_out_spillback[vid]
@@ -480,32 +742,57 @@ class PriorityDAGScheduler:
                 )
                 q_out_map = corridor_q_spill.get(out_cid, 0.0)
                 spilled_out = (
-                    enable_spillback_gate
+                    not is_emerg_prio
+                    and enable_spillback_gate
                     and not out_corr.is_exit_fringe
                     and (q_out_expected > theta_spill or q_out_map > theta_spill)
                 )
-                no_storage = not out_corr.is_exit_fringe and corridor_rem_slots.get(out_cid, 1) <= 0
+                no_storage = (
+                    not is_emerg_prio
+                    and not out_corr.is_exit_fringe
+                    and corridor_rem_slots.get(out_cid, 1) <= 0
+                )
                 same_lane_lead_id = lane_leader.get(vid)
-                same_lane_blocked = same_lane_lead_id is not None and same_lane_lead_id in must_hold_stopline
+                same_lane_blocked = (
+                    same_lane_lead_id is not None and same_lane_lead_id in must_hold_stopline
+                )
 
                 if spilled_out or no_storage or same_lane_blocked:
-                    must_hold_stopline.add(vid)
+                    if veh.is_v2x_av:
+                        must_hold_stopline.add(vid)
                     scheduled_start_s[vid] = math.inf
                     scheduled_end_s[vid] = math.inf
+                    arrival_time_offsets_s[vid] = 0.0
                     continue
 
-                # Compute earliest conflict-free crossing start time relative to now.
-                t_start = max(0.0, float(veh.free_eta_s))
+                # Compute earliest crossing start time respecting same-lane leader & crosswalk pedestrians.
+                t_free = max(0.0, float(veh.free_eta_s))
+                t_earliest = t_free
                 if same_lane_lead_id is not None and same_lane_lead_id in scheduled_start_s:
                     lead_start = scheduled_start_s[same_lane_lead_id]
                     if math.isfinite(lead_start):
-                        t_start = max(t_start, lead_start + cfg.idm_time_headway_s)
+                        lead_hw = (
+                            max(0.85, cfg.weaving_min_headway_s)
+                            if (not is_signalized_tls and junc.conflict_cells)
+                            else cfg.idm_time_headway_s
+                        )
+                        t_earliest = max(t_earliest, lead_start + lead_hw)
                     else:
-                        must_hold_stopline.add(vid)
+                        if veh.is_v2x_av:
+                            must_hold_stopline.add(vid)
                         scheduled_start_s[vid] = math.inf
                         scheduled_end_s[vid] = math.inf
+                        arrival_time_offsets_s[vid] = 0.0
                         continue
 
+                ped_clear_s = _crosswalk_clear_delay_s(veh, corr, junc, topology, belief, cfg)
+                if ped_clear_s > 0.0:
+                    t_earliest = max(t_earliest, ped_clear_s)
+                    if t_free <= ped_clear_s + 0.6 and veh.is_v2x_av:
+                        crosswalk_held_vehicles.add(vid)
+
+                # Sweep exact 2D ConflictCellSpec forbidden intervals across earlier scheduled vehicles.
+                forbidden_intervals: list[tuple[float, float, bool]] = []
                 for earlier in scheduled_at_junc:
                     earlier_corr = topology.corridors[earlier.corridor_id]
                     p_conf = _pair_turn_conflict_prob(
@@ -516,16 +803,58 @@ class PriorityDAGScheduler:
                         earlier,
                         earlier_corr,
                         open_lanes_by_edge=belief.open_lanes_by_edge,
+                        belief=belief,
                     )
-                    if p_conf > theta_risk:
-                        t_start = max(t_start, scheduled_end_s[earlier.veh_id])
+                    eff_thresh = 0.08 if (earlier.is_emergency and not is_emerg_prio) else theta_risk
+                    if p_conf <= eff_thresh:
+                        continue
+                    iv = _pair_forbidden_stopline_interval(
+                        topology=topology,
+                        junc=junc,
+                        veh_i=veh,
+                        corr_i=corr,
+                        veh_j=earlier,
+                        corr_j=earlier_corr,
+                        t_start_j=scheduled_start_s[earlier.veh_id],
+                        t_end_j=scheduled_end_s[earlier.veh_id],
+                        cfg=cfg,
+                        belief=belief,
+                        dbn_edge_hw=dbn_pair_hw.get((earlier.veh_id, vid), 0.0),
+                    )
+                    if iv is not None:
+                        forbidden_intervals.append((iv[0], iv[1], earlier.veh_id in emergency_flush_ids))
+
+                t_start = t_earliest
+                delayed_by_emergency = False
+                if forbidden_intervals:
+                    forbidden_intervals.sort(key=lambda item: item[0])
+                    for l_forbid, u_forbid, is_emerg_iv in forbidden_intervals:
+                        if t_start > l_forbid + 1e-6 and t_start < u_forbid - 1e-6:
+                            t_start = u_forbid
+                            if is_emerg_iv and not is_emerg_prio:
+                                delayed_by_emergency = True
+
+                # Incorporate DBN learned continuous arrival offset as soft guide when weaving is active.
+                if (
+                    not is_signalized_tls
+                    and dbn_snapshot is not None
+                    and vid in dbn_snapshot.weaving_arrival_offsets_s
+                    and t_start > t_free + 0.05
+                ):
+                    dbn_off = max(0.0, float(dbn_snapshot.weaving_arrival_offsets_s[vid]))
+                    if dbn_off > 0.0:
+                        t_start = max(t_start, min(t_start + 0.35, t_free + dbn_off))
 
                 dur = _physical_slot_duration(veh, corr, cfg)
                 t_end = t_start + dur
+                offset_s = max(0.0, t_start - t_free)
+                arrival_time_offsets_s[vid] = offset_s
+                if delayed_by_emergency and veh.is_v2x_av:
+                    emergency_preempted_vehicles.add(vid)
 
                 mode_allows_entry = (
                     True
-                    if maxsum_result is None
+                    if (maxsum_result is None or is_emerg_prio)
                     else maxsum_result.modes.get(vid, LongitudinalMode.CRUISE) != LongitudinalMode.YIELD
                 )
 
@@ -543,7 +872,7 @@ class PriorityDAGScheduler:
                         enable_spillback_gate=enable_spillback_gate,
                     )
                     tls_ok = not (opt_map.tls_link_indices and not chosen_links)
-                    if tls_ok:
+                    if tls_ok and vid not in crosswalk_held_vehicles:
                         active_green_links.update(chosen_links)
                         if _are_links_live_green(chosen_links, junc.tls_id, belief.tls_states):
                             granted_vehicles.add(vid)
@@ -553,31 +882,53 @@ class PriorityDAGScheduler:
                             scheduled_end_s[vid] = t_end
                             scheduled_at_junc.append(veh)
                         else:
-                            # Cross-street is clearing yellow in SUMO; TLS state 'r' physically holds stopline
-                            # while keeping LC2013 cooperative turn-pocket lane-changing active upstream.
                             wait_green_start = max(t_start, cfg.tls_yellow_clearance_s)
                             scheduled_start_s[vid] = wait_green_start
                             scheduled_end_s[vid] = wait_green_start + dur
+                            arrival_time_offsets_s[vid] = max(0.0, wait_green_start - t_free)
                     else:
-                        # Red TLS link physically governs stopline without sticky setSpeed overriding LC2013.
-                        scheduled_start_s[vid] = math.inf
-                        scheduled_end_s[vid] = math.inf
+                        if vid in crosswalk_held_vehicles and veh.is_v2x_av:
+                            must_hold_stopline.add(vid)
+                        if not tls_ok and emergency_flush_ids and not is_emerg_prio and veh.is_v2x_av:
+                            emergency_preempted_vehicles.add(vid)
+                        scheduled_start_s[vid] = ped_clear_s if vid in crosswalk_held_vehicles else math.inf
+                        scheduled_end_s[vid] = (
+                            ped_clear_s + dur if vid in crosswalk_held_vehicles else math.inf
+                        )
                 else:
-                    if mode_allows_entry and t_start <= float(veh.free_eta_s) + _IMMEDIATE_GRANT_SLACK_S:
+                    grant_slack = _WEAVING_GRANT_SLACK_S if junc.conflict_cells else _IMMEDIATE_GRANT_SLACK_S
+                    d_rem = max(0.0, corr.length_m - float(veh.mean_s_m))
+                    can_glide_nonstop = (
+                        vid not in crosswalk_held_vehicles
+                        and d_rem >= 10.0
+                        and (d_rem / max(t_start, 0.5)) >= cfg.min_glide_speed_mps
+                    )
+                    cell_verified_zero_conflict = bool(junc.conflict_cells) and offset_s <= 0.05
+                    if (
+                        (mode_allows_entry or cell_verified_zero_conflict)
+                        and vid not in crosswalk_held_vehicles
+                        and offset_s <= grant_slack
+                    ):
                         granted_vehicles.add(vid)
                         if not out_corr.is_exit_fringe and float(veh.free_eta_s) <= 2.0:
                             corridor_rem_slots[out_cid] = max(0, corridor_rem_slots.get(out_cid, 1) - 1)
                         scheduled_start_s[vid] = t_start
                         scheduled_end_s[vid] = t_end
                         scheduled_at_junc.append(veh)
+                    elif can_glide_nonstop:
+                        # Continuous non-stop Eco-Glide micro-slot weaving!
+                        weaving_vehicles.add(vid)
+                        scheduled_start_s[vid] = t_start
+                        scheduled_end_s[vid] = t_end
+                        scheduled_at_junc.append(veh)
                     else:
                         scheduled_start_s[vid] = t_start
                         scheduled_end_s[vid] = t_end
                         scheduled_at_junc.append(veh)
-                        if t_start > float(veh.free_eta_s) + _IMMEDIATE_GRANT_SLACK_S or not mode_allows_entry:
+                        if veh.is_v2x_av:
                             must_hold_stopline.add(vid)
 
-            # Complete non-conflicting compatible green phase for dual-through progression & idle junctions.
+            # Complete non-conflicting compatible green phase ONLY for regulated TLS junctions.
             if is_signalized_tls:
                 assert junc.tls_id is not None
                 self._fill_compatible_greens(
@@ -626,6 +977,9 @@ class PriorityDAGScheduler:
                         prev_hold.green_links = final_greens
                         prev_hold.green_started_at = started_at
                 tls_desired_greens[junc.tls_id] = final_greens
+            elif junc.tls_id is not None:
+                # Clear stale hold record if junction was live-toggled to unregulated mode.
+                self._tls_holds.pop(junc.tls_id, None)
 
         return ScheduleResult(
             tls_desired_greens=tls_desired_greens,
@@ -633,6 +987,10 @@ class PriorityDAGScheduler:
             must_hold_stopline=frozenset(must_hold_stopline),
             scheduled_start_s=scheduled_start_s,
             scheduled_end_s=scheduled_end_s,
+            arrival_time_offsets_s=arrival_time_offsets_s,
+            weaving_vehicles=frozenset(weaving_vehicles),
+            crosswalk_held_vehicles=frozenset(crosswalk_held_vehicles),
+            emergency_preempted_vehicles=frozenset(emergency_preempted_vehicles),
         )
 
     def _sort_approaching_vehicles(
@@ -642,6 +1000,8 @@ class PriorityDAGScheduler:
         topology: RoadTopology,
         belief: SwarmBeliefState,
         lane_leader: Mapping[str, str],
+        emergency_flush_ids: set[str],
+        is_signalized_tls: bool,
         corridor_q_spill: Mapping[str, float],
         corridor_rem_slots: Mapping[str, int],
         enable_spillback_gate: bool,
@@ -651,12 +1011,38 @@ class PriorityDAGScheduler:
         if not approaching:
             return []
 
+        grip_rho = max(0.25, min(1.15, float(belief.grip_mu) / _DRY_GRIP_MU))
+        dt_step = max(0.1, float(belief.dt))
+
+        def _is_kinematically_committed(v: VehicleBelief) -> bool:
+            if is_signalized_tls or float(v.mean_v_mps) <= 2.8:
+                return False
+            in_c = topology.corridors[v.corridor_id]
+            d_rem_v = max(0.0, in_c.length_m - float(v.mean_s_m))
+            if d_rem_v > 24.0:
+                return False
+            b_commit = max(1.0, 1.15 * float(v.comfort_decel_mps2) * grip_rho)
+            stop_dist = (float(v.mean_v_mps) ** 2) / (2.0 * b_commit) + 0.65 * float(v.mean_v_mps) * dt_step
+            return stop_dist >= max(0.0, d_rem_v - 1.5)
+
+        def _preempt_tier(v: VehicleBelief) -> int:
+            # Emergency vehicles + leaders flushing their lane come first; at unregulated junctions,
+            # uncoordinated humans come next, followed by kinematically committed AVs that cannot stop!
+            if v.veh_id in emergency_flush_ids:
+                return -3
+            if not is_signalized_tls and not v.is_v2x_av:
+                return -2
+            if _is_kinematically_committed(v):
+                return -1
+            return 0
+
         if maxsum_result is None:
-            def _rank_key(v: VehicleBelief) -> tuple[int, float, float, float, str]:
-                # Dresner-Stone AIM First-Come-First-Served order (strictly observable entered_at).
-                return (0, float(v.entered_at), float(v.free_eta_s), 0.0, v.veh_id)
+            def _rank_key(v: VehicleBelief) -> tuple[int, int, float, float, float, str]:
+                if is_signalized_tls:
+                    return (_preempt_tier(v), 0, float(v.entered_at), float(v.free_eta_s), 0.0, v.veh_id)
+                return (_preempt_tier(v), 0, float(v.free_eta_s), float(v.entered_at), 0.0, v.veh_id)
         else:
-            is_sig = junc.tls_id is not None and junc.num_tls_links > 0
+            is_sig = is_signalized_tls
             theta_spill = self._cfg.spillback_threshold
             movement_own_pressure: dict[tuple[str, int], float] = {}
             movement_queued_count: dict[tuple[str, int], int] = {}
@@ -675,7 +1061,8 @@ class PriorityDAGScheduler:
                 out_c = topology.corridors[opt_m.to_corridor]
                 q_exp = maxsum_result.expected_out_spillback.get(v_item.veh_id, 0.0)
                 is_spilled = (
-                    enable_spillback_gate
+                    v_item.veh_id not in emergency_flush_ids
+                    and enable_spillback_gate
                     and not out_c.is_exit_fringe
                     and (
                         q_exp > theta_spill
@@ -700,10 +1087,11 @@ class PriorityDAGScheduler:
                 if float(v_item.free_eta_s) <= 4.5:
                     movement_close_count[m_key] = movement_close_count.get(m_key, 0) + 1
 
-                if float(v_item.free_eta_s) <= 10.0 or is_slow_queue:
+                if float(v_item.free_eta_s) <= 10.0 or is_slow_queue or v_item.veh_id in emergency_flush_ids:
                     q_bonus = 0.85 if is_slow_queue else 0.0
+                    em_bonus = 25.0 if v_item.veh_id in emergency_flush_ids else 0.0
                     movement_own_pressure[m_key] = (
-                        movement_own_pressure.get(m_key, 0.0) + q_bonus + 0.12 * w_s + 0.45 * c_s
+                        movement_own_pressure.get(m_key, 0.0) + q_bonus + 0.12 * w_s + 0.45 * c_s + em_bonus
                     )
 
             if is_sig and junc.tls_id is not None:
@@ -713,10 +1101,8 @@ class PriorityDAGScheduler:
                 for m_key, links_a in movement_links.items():
                     if movement_spilled.get(m_key, False) or not links_a:
                         continue
-                    # Scale movement pressure by multi-lane saturation service capacity (Max-Pressure mu_m * Q_m).
                     mu_scale = min(2.0, 0.65 + 0.35 * float(len(links_a)))
                     base_mp = movement_own_pressure.get(m_key, 0.0) * mu_scale
-                    # Long-red anti-starvation floor (> 24s) so minor single-lane turns never starve.
                     if red_arr is not None and movement_queued_count.get(m_key, 0) > 0:
                         max_red_s = max(
                             (float(red_arr[idx]) for idx in links_a if 0 <= idx < len(red_arr)),
@@ -724,7 +1110,6 @@ class PriorityDAGScheduler:
                         )
                         if max_red_s > 24.0:
                             base_mp += 0.30 * (min(70.0, max_red_s) - 24.0)
-                    # Smooth green-wave continuation up to 26s while active platoon crosses (< 4.5s).
                     if (
                         prev_hold is not None
                         and prev_hold.green_started_at is not None
@@ -754,29 +1139,42 @@ class PriorityDAGScheduler:
                             total_p += weight_b * other_p
                 coalition_pressure[m_key] = total_p
 
-            def _rank_key(v: VehicleBelief) -> tuple[int, float, float, float, str]:
+            def _rank_key(v: VehicleBelief) -> tuple[int, int, float, float, float, str]:
                 vid = v.veh_id
                 m_key = veh_map_turn.get(vid)
                 is_spilled = movement_spilled.get(m_key, False) if m_key is not None else False
-                if is_sig:
-                    # At signalized TLS junctions, unspilled red-phase queues still compete for green
-                    # phase transition; cross-phase separation is enforced by verify_conflict_free_greens.
-                    wants_cross = 0 if is_spilled else 1
-                    raw_pref = float(maxsum_result.net_crossing_preference.get(vid, 0.0))
-                    base_pref = raw_pref if is_spilled else max(-1.5, raw_pref)
-                else:
-                    mode = maxsum_result.modes.get(vid, LongitudinalMode.CRUISE)
-                    wants_cross = 1 if (not is_spilled and mode in (LongitudinalMode.GO_WAVE, LongitudinalMode.CRUISE)) else 0
-                    base_pref = float(maxsum_result.net_crossing_preference.get(vid, 0.0))
-
-                coal_p = coalition_pressure.get(m_key, 0.0) if m_key is not None else 0.0
-                net_q = base_pref + coal_p
                 prec = (
                     float(dbn_snapshot.precedence_scores[vid])
                     if dbn_snapshot is not None and vid in dbn_snapshot.precedence_scores
                     else -float(v.free_eta_s)
                 )
-                return (-wants_cross, -net_q, -prec, float(v.free_eta_s), vid)
+                if is_sig:
+                    wants_cross = 0 if is_spilled else 1
+                    raw_pref = float(maxsum_result.net_crossing_preference.get(vid, 0.0))
+                    base_pref = raw_pref if is_spilled else max(-1.5, raw_pref)
+                    coal_p = coalition_pressure.get(m_key, 0.0) if m_key is not None else 0.0
+                    net_q = base_pref + coal_p
+                    return (_preempt_tier(v), -wants_cross, -net_q, -prec, float(v.free_eta_s), vid)
+
+                # Signal-free continuous weaving: anchor scheduling on physical arrival time with bounded
+                # DBN 2-hop cascade & wait-time priority bonus (eliminates slow-vehicle priority ping-pong!).
+                c_s = (
+                    max(0.0, float(dbn_snapshot.cascade_score.get(vid, 0.0)))
+                    if dbn_snapshot is not None
+                    else 0.0
+                )
+                w_s = min(60.0, max(0.0, float(v.wait_time_s)))
+                base_pref = float(maxsum_result.net_crossing_preference.get(vid, 0.0))
+                dbn_weave_adv_s = min(1.35, 0.28 * c_s + 0.06 * w_s + 0.08 * max(0.0, base_pref))
+                eff_eta_s = float(v.free_eta_s) - dbn_weave_adv_s
+                return (
+                    _preempt_tier(v),
+                    1 if is_spilled else 0,
+                    eff_eta_s,
+                    -prec,
+                    float(v.entered_at),
+                    vid,
+                )
 
         # Enforce physical same-lane FIFO partial order (lane head MUST precede its followers)
         # while sorting across competing lanes/corridors by priority key.
@@ -786,7 +1184,7 @@ class PriorityDAGScheduler:
             if follower_id in veh_by_id and lead_id in veh_by_id:
                 same_lane_follower[lead_id] = follower_id
 
-        heap: list[tuple[tuple[int, float, float, float, str], VehicleBelief]] = []
+        heap: list[tuple[tuple[int, int, float, float, float, str], VehicleBelief]] = []
         for v in approaching:
             if v.veh_id not in lane_leader or lane_leader[v.veh_id] not in veh_by_id:
                 heapq.heappush(heap, (_rank_key(v), v))
@@ -807,6 +1205,7 @@ class PriorityDAGScheduler:
         topology: RoadTopology,
         belief: SwarmBeliefState,
         approaching: list[VehicleBelief],
+        emergency_flush_ids: set[str],
         corridor_q_spill: Mapping[str, float],
         corridor_rem_slots: Mapping[str, int],
         sim_time: float,
@@ -816,6 +1215,23 @@ class PriorityDAGScheduler:
         hold = self._tls_holds.get(junc.tls_id)
         if hold is None or not hold.green_links:
             return set()
+
+        # Preempt min-green hold immediately if an emergency vehicle needs conflicting TLS links!
+        if emergency_flush_ids:
+            emerg_links: set[int] = set()
+            for v_em in approaching:
+                if v_em.veh_id in emergency_flush_ids and v_em.is_emergency:
+                    in_c = topology.corridors[v_em.corridor_id]
+                    if in_c.turn_options:
+                        opt_em = max(
+                            in_c.turn_options,
+                            key=lambda o: (float(v_em.turn_probs[o.turn_idx]), -o.turn_idx),
+                        )
+                        emerg_links.update(opt_em.tls_link_indices)
+            if emerg_links and not are_tls_links_compatible(
+                emerg_links, hold.green_links, junc.tls_link_foe_matrix, junc.junction_id
+            ):
+                return set()
 
         if hold.green_started_at is None and _are_links_live_green(
             hold.green_links, junc.tls_id, belief.tls_states
@@ -832,11 +1248,7 @@ class PriorityDAGScheduler:
             if (sim_time - hold.requested_at) >= max_transition_hold - 1e-9:
                 return set()
 
-        # Retain held unspilled links through tls_min_green_hold_s so scheduler and SumoSimulationAdapter
-        # _apply_tls_guard stay synchronized (never braking vehicles in front of a locked live green).
-        del approaching
         theta_spill = self._cfg.spillback_threshold
-
         valid_links: set[int] = set()
         for in_cid in junc.incoming_corridors:
             in_corr = topology.corridors[in_cid]
@@ -900,10 +1312,13 @@ class PriorityDAGScheduler:
         enable_spillback_gate: bool,
     ) -> None:
         theta_spill = self._cfg.spillback_threshold
+        cw_thresh = self._cfg.crosswalk_conflict_prob_threshold
         turn_pressure: dict[tuple[str, int], float] = {}
         for veh in approaching:
             in_corr = topology.corridors[veh.corridor_id]
             base_p = 1.0 + 0.08 * min(60.0, max(0.0, float(veh.wait_time_s)))
+            if veh.is_emergency:
+                base_p += 30.0
             if maxsum_result is not None:
                 base_p += max(0.0, float(maxsum_result.net_crossing_preference.get(veh.veh_id, 0.0)))
             if dbn_snapshot is not None:
@@ -929,10 +1344,22 @@ class PriorityDAGScheduler:
                         continue
                     if corridor_rem_slots.get(opt.to_corridor, 1) <= 0:
                         continue
+                # Avoid padding idle turns across actively occupied pedestrian crosswalks.
+                if belief.crosswalks and turn_pressure.get((in_cid, opt.turn_idx), 0.0) < 1e-6:
+                    cw_busy = any(
+                        cw_spec.crosswalk_id in belief.crosswalks
+                        and max(
+                            float(belief.crosswalks[cw_spec.crosswalk_id].occupancy_prob),
+                            float(belief.crosswalks[cw_spec.crosswalk_id].jaywalk_prob),
+                        )
+                        >= cw_thresh
+                        for cw_spec in topology.conflicting_crosswalks(junc.junction_id, (in_cid, opt.turn_idx))
+                    )
+                    if cw_busy:
+                        continue
                 is_prot_left = 1 if (n_opts >= 3 and float(opt.angle_rad) > 0.45) else 0
                 mu_links = min(2.0, 0.65 + 0.35 * float(len(opt.tls_link_indices)))
                 pressure = (turn_pressure.get((in_cid, opt.turn_idx), 0.0) + 0.5 * occ) * mu_links
-                # Activate compatible Dual-Through + Right movements before protected left turns.
                 candidates.append(
                     (is_prot_left, -pressure, abs(float(opt.angle_rad)), in_cid, opt.turn_idx, opt.tls_link_indices)
                 )

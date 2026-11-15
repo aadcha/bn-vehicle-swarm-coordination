@@ -8,6 +8,8 @@ from .baselines import (
     ActuatedSignalController,
     FCFSReservationController,
     FixedSignalController,
+    MaxPressureSignalController,
+    UnregulatedUnsignalizedController,
 )
 from .coordinator import (
     DBN_COORDINATOR_POLICY_NAMES,
@@ -15,7 +17,13 @@ from .coordinator import (
     build_policy_controller,
 )
 from .ecoglide import EcoGlideProfile, compute_ecoglide_speeds
-from .maxsum import MaxSumResult, compute_expected_outgoing_spillback, run_damped_maxsum
+from .maxsum import (
+    MaxSumResult,
+    compute_expected_outgoing_spillback,
+    effective_junction_control_mode,
+    is_junction_regulated_tls,
+    run_damped_maxsum,
+)
 from .routing import (
     DBNRouteCostBroadcaster,
     STATIC_ROUTE_POLICIES,
@@ -38,12 +46,14 @@ __all__ = [
     "FCFSReservationController",
     "FactoredSwarmCoordinator",
     "FixedSignalController",
+    "MaxPressureSignalController",
     "MaxSumResult",
     "ObservableSafetyFilter",
     "PriorityDAGScheduler",
     "STATIC_ROUTE_POLICIES",
     "SafetyFilterResult",
     "ScheduleResult",
+    "UnregulatedUnsignalizedController",
     "VoIV2XSelector",
     "are_tls_links_compatible",
     "build_policy_controller",
@@ -51,6 +61,8 @@ __all__ = [
     "compute_ecoglide_speeds",
     "compute_expected_outgoing_spillback",
     "compute_vehicle_voi_score",
+    "effective_junction_control_mode",
+    "is_junction_regulated_tls",
     "run_damped_maxsum",
     "verify_conflict_free_greens",
 ]
