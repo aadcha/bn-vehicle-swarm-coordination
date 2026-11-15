@@ -7,8 +7,8 @@ Guarantees:
    if missing, uncalibrated when required, or trained with ``"ci_micro"`` unless ``allow_ci_micro=True``).
 3. Multi-process ``spawn`` execution via :class:`concurrent.futures.ProcessPoolExecutor` (never threads
    for ``libsumo``!), incremental ``episodes.csv`` / ``episodes.json`` flushing, cryptographic SHA-256
-   provenance manifest, and loud crash-report abort (:class:`~swarm.logging_utils.EpisodeExecutionError`)
-   if any worker fails.
+   provenance manifest, multi-regime / multi-city paired breakdowns, and loud crash-report abort
+   (:class:`~swarm.logging_utils.EpisodeExecutionError`) if any worker fails.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ from ..contracts import (
     DBNStateSnapshot,
     EpisodeMetrics,
     GroundTruthStepRecord,
+    JUNCTION_CONTROL_MODES,
     MAIN_POLICY_NAMES,
     NEURAL_POLICY_NAMES,
     ObservationBatch,
@@ -55,6 +56,7 @@ from ..contracts import (
     SCHEMA_VERSION,
     SwarmBeliefState,
     SwarmControlAction,
+    TRAFFIC_REGIMES,
 )
 from ..logging_utils import (
     CheckpointIntegrityError,
@@ -77,6 +79,14 @@ EVAL_SUMMARY_METRICS: tuple[tuple[str, bool], ...] = (
     ("emergency_brake_rate_per_veh_km", True),
     ("v2x_delivery_efficiency", False),
     ("edge_churn_hamming_rate", True),
+    ("av_mean_total_delay_s", True),
+    ("human_mean_total_delay_s", True),
+    ("emergency_mean_total_delay_s", True),
+    ("pedestrian_mean_waiting_time_s", True),
+    ("pedestrian_collision_count", True),
+    ("weaving_nonstop_traversal_rate", False),
+    ("mean_junction_crossing_speed_mps", False),
+    ("cbf_clamp_count", True),
 )
 
 
@@ -364,9 +374,9 @@ def _compute_metrics_from_step_stream(
     ckpt_sha: str | None,
     cfg_sha: str,
     net_sha: str | None,
+    cbf_clamp_total: int = 0,
 ) -> EpisodeMetrics:
-    """Compute exact cohort & physical safety metrics directly from step records (used when adapter
-    implements ``SimulationAdapterProtocol`` without a custom ``tripinfo.xml`` metrics method)."""
+    """Compute exact cohort, AV/human/emergency, pedestrian, weaving, & safety metrics from step records."""
     warmup_s = scenario.warmup_duration_s
     cohort_end_s = scenario.cohort_end_s
     total_end_s = scenario.total_duration_s
@@ -381,6 +391,8 @@ def _compute_metrics_from_step_stream(
     stop_state: dict[str, bool] = {}
     stop_counts: dict[str, int] = {}
     co2_mg_by_veh: dict[str, float] = {}
+    is_autonomous_by_veh: dict[str, bool] = {}
+    is_emergency_by_veh: dict[str, bool] = {}
     reroutes_cohort = 0
     total_veh_m = 0.0
 
@@ -392,10 +404,22 @@ def _compute_metrics_from_step_stream(
     min_ttc = 999.0
     spillback_corridor_s = 0.0
 
+    ped_cohort_ids: set[str] = set()
+    ped_first_seen: dict[str, float] = {}
+    ped_last_wait: dict[str, float] = {}
+    ped_last_loss: dict[str, float] = {}
+    ped_near_misses = 0
+    ped_collisions = 0
+    weaving_nonstop_total = 0
+    junction_traversals_total = 0
+    junction_crossing_speeds: list[float] = []
+
     for obs, gt in zip(obs_history, gt_history, strict=True):
         t_now = float(obs.sim_time)
         for dep in obs.departed:
             phys_depart.setdefault(dep.veh_id, float(dep.entry_sim_time))
+            is_autonomous_by_veh.setdefault(dep.veh_id, bool(dep.is_v2x_av))
+            is_emergency_by_veh.setdefault(dep.veh_id, bool(dep.is_emergency))
             if warmup_s <= dep.entry_sim_time < cohort_end_s:
                 cohort_ids.add(dep.veh_id)
 
@@ -407,17 +431,23 @@ def _compute_metrics_from_step_stream(
         emerg_stops += int(gt.emergency_stops)
         emerg_brakes += int(gt.emergency_brakes)
         ttc_near_misses += int(gt.near_misses_ttc)
+        ped_near_misses += int(gt.pedestrian_near_misses)
+        ped_collisions += int(gt.pedestrian_collisions)
         if gt.min_ttc_s < min_ttc:
             min_ttc = float(gt.min_ttc_s)
         if t_now >= warmup_s:
             spillback_corridor_s += float(gt.spillback_corridor_count) * dt
             reroutes_cohort += int(gt.reroutes_applied)
+            weaving_nonstop_total += int(gt.weaving_traversals_nonstop)
+            junction_traversals_total += int(gt.junction_traversals_total)
 
         for rv in gt.raw_vehicles:
             vid = rv.veh_id
             s_dep = float(rv.scheduled_depart)
             sched_depart.setdefault(vid, s_dep)
             phys_depart.setdefault(vid, t_now)
+            is_autonomous_by_veh[vid] = bool(rv.is_autonomous)
+            is_emergency_by_veh[vid] = bool(rv.is_emergency)
             if warmup_s <= s_dep < cohort_end_s:
                 cohort_ids.add(vid)
             last_time_loss[vid] = float(rv.time_loss)
@@ -425,6 +455,8 @@ def _compute_metrics_from_step_stream(
             last_rem_eta[vid] = rem_dist / 13.9
             total_veh_m += max(0.0, float(rv.speed)) * dt
             co2_mg_by_veh[vid] = co2_mg_by_veh.get(vid, 0.0) + float(rv.co2_mg_s) * dt
+            if t_now >= warmup_s and rv.road_id.startswith(":"):
+                junction_crossing_speeds.append(max(0.0, float(rv.speed)))
 
             was_stopped = stop_state.get(vid, False)
             if rv.speed < 0.2 and not was_stopped:
@@ -433,34 +465,65 @@ def _compute_metrics_from_step_stream(
             elif rv.speed > 1.0 and was_stopped:
                 stop_state[vid] = False
 
+        for rp in gt.raw_pedestrians:
+            pid = rp.ped_id
+            first_t = ped_first_seen.setdefault(pid, t_now)
+            if warmup_s <= first_t < cohort_end_s:
+                ped_cohort_ids.add(pid)
+            ped_last_wait[pid] = float(rp.waiting_time_s)
+            ped_last_loss[pid] = float(rp.time_loss_s)
+
     cohort_sorted = sorted(cohort_ids)
     n_cohort = len(cohort_sorted)
     total_delays: list[float] = []
     comp_delays: list[float] = []
+    av_delays: list[float] = []
+    human_delays: list[float] = []
+    emerg_delays: list[float] = []
+    av_cohort_n = 0
+    human_cohort_n = 0
     completed_n = 0
     unfinished_n = 0
     undeparted_n = 0
 
     for vid in cohort_sorted:
         t_sched = sched_depart.get(vid, phys_depart.get(vid, warmup_s))
+        is_av = is_autonomous_by_veh.get(vid, True)
+        is_emerg = is_emergency_by_veh.get(vid, False)
+        if is_av:
+            av_cohort_n += 1
+        else:
+            human_cohort_n += 1
+
         if vid not in phys_depart:
             undeparted_n += 1
-            total_delays.append(max(0.0, total_end_s - t_sched))
-            continue
-        dep_delay = max(0.0, phys_depart[vid] - t_sched)
-        t_loss = max(0.0, last_time_loss.get(vid, 0.0))
-        if vid in arrived_time:
-            completed_n += 1
-            d_val = dep_delay + t_loss
-            total_delays.append(d_val)
-            comp_delays.append(d_val)
+            d_val = max(0.0, total_end_s - t_sched)
         else:
-            unfinished_n += 1
-            total_delays.append(dep_delay + t_loss + last_rem_eta.get(vid, 0.0))
+            dep_delay = max(0.0, phys_depart[vid] - t_sched)
+            t_loss = max(0.0, last_time_loss.get(vid, 0.0))
+            if vid in arrived_time:
+                completed_n += 1
+                d_val = dep_delay + t_loss
+                comp_delays.append(d_val)
+            else:
+                unfinished_n += 1
+                d_val = dep_delay + t_loss + last_rem_eta.get(vid, 0.0)
+
+        total_delays.append(d_val)
+        if is_av:
+            av_delays.append(d_val)
+        else:
+            human_delays.append(d_val)
+        if is_emerg:
+            emerg_delays.append(d_val)
 
     mean_tot_delay = float(np.mean(total_delays)) if total_delays else 0.0
     p95_tot_delay = float(np.percentile(total_delays, 95.0)) if total_delays else 0.0
     mean_comp_delay = float(np.mean(comp_delays)) if comp_delays else mean_tot_delay
+    av_mean_delay = float(np.mean(av_delays)) if av_delays else 0.0
+    human_mean_delay = float(np.mean(human_delays)) if human_delays else 0.0
+    emerg_mean_delay = float(np.mean(emerg_delays)) if emerg_delays else 0.0
+
     comp_rate = float(completed_n / max(1, n_cohort))
     meas_hrs = max(1e-6, (total_end_s - warmup_s) / 3600.0)
     throughput_vph = float(completed_n / meas_hrs)
@@ -477,6 +540,23 @@ def _compute_metrics_from_step_stream(
     ebrake_rate = float(emerg_brakes / veh_km)
     clamp_rate = float(clamp_total / max(1, active_veh_step_denom))
     v2x_eff = float(v2x_delivered_total / max(1, v2x_polls_total)) if v2x_polls_total > 0 else 1.0
+
+    ped_sorted = sorted(ped_cohort_ids)
+    ped_cohort_n = len(ped_sorted)
+    final_ped_ids = {rp.ped_id for rp in gt_history[-1].raw_pedestrians} if gt_history else set()
+    ped_completed_n = sum(1 for pid in ped_sorted if pid not in final_ped_ids)
+    ped_mean_wait = (
+        float(np.mean([ped_last_wait.get(pid, 0.0) for pid in ped_sorted])) if ped_sorted else 0.0
+    )
+    ped_mean_loss = (
+        float(np.mean([ped_last_loss.get(pid, 0.0) for pid in ped_sorted])) if ped_sorted else 0.0
+    )
+    weaving_rate = (
+        float(np.clip(weaving_nonstop_total / float(max(1, junction_traversals_total)), 0.0, 1.0))
+        if junction_traversals_total > 0
+        else 0.0
+    )
+    mean_junc_speed = float(np.mean(junction_crossing_speeds)) if junction_crossing_speeds else 0.0
 
     return EpisodeMetrics(
         scenario_id=scenario.scenario_id,
@@ -518,6 +598,22 @@ def _compute_metrics_from_step_stream(
         checkpoint_sha256=ckpt_sha,
         config_sha256=cfg_sha,
         net_xml_sha256=net_sha,
+        traffic_regime=scenario.traffic_regime,
+        junction_control_mode=scenario.junction_control_mode,
+        av_cohort_count=av_cohort_n,
+        human_cohort_count=human_cohort_n,
+        av_mean_total_delay_s=av_mean_delay,
+        human_mean_total_delay_s=human_mean_delay,
+        emergency_mean_total_delay_s=emerg_mean_delay,
+        pedestrian_cohort_count=ped_cohort_n,
+        pedestrian_completed_count=ped_completed_n,
+        pedestrian_mean_waiting_time_s=ped_mean_wait,
+        pedestrian_mean_time_loss_s=ped_mean_loss,
+        pedestrian_near_miss_count=ped_near_misses,
+        pedestrian_collision_count=ped_collisions,
+        weaving_nonstop_traversal_rate=weaving_rate,
+        mean_junction_crossing_speed_mps=mean_junc_speed,
+        cbf_clamp_count=cbf_clamp_total,
     )
 
 
@@ -624,6 +720,7 @@ def run_single_episode(
     prev_edge_set: set[tuple[str, str]] | None = None
 
     clamp_total = 0
+    cbf_clamp_total = 0
     active_veh_step_denom = 0
     deadzone_total = 0
     v2x_polls_total = 0
@@ -661,6 +758,7 @@ def run_single_episode(
                 prev_edge_set = cur_edges
 
             clamp_total += int(action.safety_clamp_count)
+            cbf_clamp_total += int(getattr(action, "cbf_clamp_count", 0))
             active_veh_step_denom += len(obs.active_veh_ids)
             deadzone_total += int(action.zero_speed_deadzone_count)
             v2x_polls_total += len(action.v2x_polls)
@@ -712,6 +810,7 @@ def run_single_episode(
                     "safety_filter_clamp_count": clamp_total,
                     "safety_filter_clamp_rate": float(clamp_total / max(1, active_veh_step_denom)),
                     "zero_speed_deadzone_count": deadzone_total,
+                    "cbf_clamp_count": cbf_clamp_total,
                     "v2x_polls_requested": v2x_polls_total,
                     "wall_time_s": wall_time_s,
                     "sim_steps": sim_steps,
@@ -745,6 +844,7 @@ def run_single_episode(
                 if churn_rates
                 else adapter_metrics.edge_churn_hamming_rate
             ),
+            cbf_clamp_count=max(int(adapter_metrics.cbf_clamp_count), cbf_clamp_total),
             wall_time_s=wall_time_s,
             sim_steps=sim_steps,
             steps_per_sec=float(sim_steps / wall_time_s),
@@ -773,6 +873,7 @@ def run_single_episode(
             ckpt_sha=ckpt_sha,
             cfg_sha=cfg_sha,
             net_sha=net_sha,
+            cbf_clamp_total=cbf_clamp_total,
         )
 
     # Validate finite metrics before returning
@@ -1069,6 +1170,39 @@ def evaluate_experiment_matrix(
         else {}
     )
 
+    scenarios_plot_view = _summarize_policy_group(
+        episodes=completed,
+        scenario_ids=scen_ids,
+        primary_policy=primary_pol,
+        group_policies=list(policies),
+        n_resamples=bootstrap_resamples,
+    )
+
+    by_traffic_regime: dict[str, dict[str, Any]] = {}
+    for regime in TRAFFIC_REGIMES:
+        reg_scens = [s.scenario_id for s in scenarios if s.traffic_regime == regime]
+        if reg_scens:
+            by_traffic_regime[regime] = {
+                sid: scenarios_plot_view[sid] for sid in reg_scens if sid in scenarios_plot_view
+            }
+
+    by_junction_control_mode: dict[str, dict[str, Any]] = {}
+    for mode in JUNCTION_CONTROL_MODES:
+        mode_scens = [s.scenario_id for s in scenarios if s.junction_control_mode == mode]
+        if mode_scens:
+            by_junction_control_mode[mode] = {
+                sid: scenarios_plot_view[sid] for sid in mode_scens if sid in scenarios_plot_view
+            }
+
+    cities_present = sorted({s.city_name for s in scenarios})
+    by_city: dict[str, dict[str, Any]] = {}
+    for city in cities_present:
+        city_scens = [s.scenario_id for s in scenarios if s.city_name == city]
+        if city_scens:
+            by_city[city] = {
+                sid: scenarios_plot_view[sid] for sid in city_scens if sid in scenarios_plot_view
+            }
+
     provenance: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "git_commit": _resolve_git_commit_sha(),
@@ -1082,24 +1216,22 @@ def evaluate_experiment_matrix(
         "seeds": list(clean_seeds),
         "policies": list(policies),
         "scenarios": scen_ids,
+        "traffic_regimes": {s.scenario_id: s.traffic_regime for s in scenarios},
+        "junction_control_modes": {s.scenario_id: s.junction_control_mode for s in scenarios},
+        "cities": {s.scenario_id: s.city_name for s in scenarios},
         "bootstrap_resamples": bootstrap_resamples,
         "num_episodes": len(completed),
     }
     _atomic_write_json(out_dir / "provenance.json", provenance)
-
-    scenarios_plot_view = _summarize_policy_group(
-        episodes=completed,
-        scenario_ids=scen_ids,
-        primary_policy=primary_pol,
-        group_policies=list(policies),
-        n_resamples=bootstrap_resamples,
-    )
 
     summary_payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "primary_policy": primary_pol,
         "scenario_ids": scen_ids,
         "scenarios": scenarios_plot_view,
+        "by_traffic_regime": by_traffic_regime,
+        "by_junction_control_mode": by_junction_control_mode,
+        "by_city": by_city,
         "policies": list(policies),
         "seeds": list(clean_seeds),
         "num_episodes": len(completed),

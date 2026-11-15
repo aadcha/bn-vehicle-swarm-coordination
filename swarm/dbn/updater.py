@@ -1,11 +1,12 @@
 """NeuralDBNUpdater, Differentiable TBPTT Step Runner, Checkpoint Integrity, & Updater Factory.
 
 Satisfies ``DBNUpdaterProtocol`` and Boundary Locks A, B, and C (``#19``):
-- ``torch.load(..., weights_only=True)`` exclusively, with SHA-256 verification, schema/preset/dim
-  checks, fitted-normalizer checks, and ``require_calibrated`` enforcement.
-- Differentiable ``forward_dbn_step`` enabling unrolled multi-step end-to-end PyTorch training
-  through ``STGraphTransformerDBN`` + ``ContinuousDecayGRU`` + ``GeneralizedNoisyOR`` +
-  ``multiplicative_sum_product_lbp``.
+- ``torch.load(..., weights_only=True)`` exclusively, with SHA-256 verification, ``SCHEMA_VERSION = 3``
+  preset/dim checks, fitted-normalizer checks, and ``require_calibrated`` enforcement.
+- Differentiable ``forward_dbn_step`` and ``forward_dbn_precomputed_step`` enabling unrolled
+  multi-step end-to-end PyTorch training through ``STGraphTransformerDBN`` + ``ContinuousDecayGRU``
+  + ``GeneralizedNoisyOR`` (with pedestrian crosswalk & wet-pavement friction hazards) +
+  ``multiplicative_sum_product_lbp`` + continuous weaving arrival-offset & calibrated clearance heads.
 - Runtime ``NeuralDBNUpdater`` supporting ``neural_dbn`` and ablations ``no_temporal_prior``,
   ``static_cpd``, and ``fixed_route`` with bit-identical ``.reset()`` semantics.
 """
@@ -54,10 +55,13 @@ from .cpd import (
     STATIC_CPD_BASE_LEAK,
     STATIC_CPD_PERSIST_WEIGHT,
     STATIC_CPD_SPILL_WEIGHT,
+    compute_node_environmental_hazards,
     expected_downstream_spillback,
     gate_and_prune_edges,
     generalized_noisy_or_base_survival,
     static_edge_cpd_parameters,
+    static_edge_target_headway_s,
+    static_node_weaving_and_clearance,
     temporal_edge_prior,
 )
 from .features import FeatureNormalizer, GraphFeatureBatch, extract_graph_features
@@ -270,8 +274,13 @@ def load_dbn_checkpoint(
         )
 
     pred_h = float(model_meta.get("prediction_horizon_s", 6.0))
+    weave_max = float(model_meta.get("weaving_offset_max_s", 6.0))
     try:
-        model = STGraphTransformerDBN(preset=ckpt_preset, prediction_horizon_s=pred_h)  # type: ignore[arg-type]
+        model = STGraphTransformerDBN(
+            preset=ckpt_preset,
+            prediction_horizon_s=pred_h,
+            weaving_offset_max_s=weave_max,
+        )  # type: ignore[arg-type]
     except ConfigValidationError as exc:
         _LOG.error("Invalid preset in checkpoint %s: %s", ckpt_path, exc)
         raise CheckpointIntegrityError(
@@ -355,6 +364,10 @@ class DifferentiableStepOutput:
     expected_delay_s: Tensor               # [N_t]: continuous horizon delay estimate >= 0
     cascade_score: Tensor                  # [N_t]: 2-hop downstream cascade sensitivity >= 0
     next_memory: TorchTemporalMemory
+    weaving_arrival_offset_s: Tensor       # [N_t]: continuous arrival-time offset in [-W_max, +W_max] s
+    clearance_logits_scaled: Tensor        # [N_t]: clearance_logits / T_cal_clearance
+    conflict_clearance_prob: Tensor        # [N_t]: calibrated nonstop conflict clearance probability
+    target_headway_s: Tensor               # [E_cand]: pairwise conflict target headway (seconds)
 
 
 @dataclass(frozen=True)
@@ -372,6 +385,7 @@ class PrecomputedStepInputs:
     z_corr: Tensor                       # [N_C, CORRIDOR_FEATURE_DIM] float32 on device
     z_edge: Tensor                       # [E_t, EDGE_FEATURE_DIM] float32 on device
     z_cc: Tensor                         # [E_C, CORRIDOR_EDGE_FEATURE_DIM] float32 on device
+    x_veh_raw: Tensor                    # [N_t, NODE_FEATURE_DIM] float32 on device
     x_corr_raw: Tensor                   # [N_C, CORRIDOR_FEATURE_DIM] float32 on device
     x_edge_raw: Tensor | None            # [E_t, EDGE_FEATURE_DIM] float32 on device when needed
     edge_index: Tensor                   # [2, E_t] int64 on device
@@ -400,11 +414,14 @@ def _run_post_transformer_cpd_lbp(
     *,
     tf_out: TransformerStepOutputs,
     edge_index: Tensor,
+    veh_corr_idx: Tensor,
     turn_src_idx: Tensor,
     turn_out_c_idx: Tensor,
     turn_prob: Tensor,
     prev_delay_t: Tensor,
     ev_pos: Tensor,
+    x_veh_raw_t: Tensor,
+    x_corr_raw_t: Tensor,
     x_edge_raw_t: Tensor | None,
     n_v: int,
     dbn_cfg: DBNConfig,
@@ -432,6 +449,14 @@ def _run_post_transformer_cpd_lbp(
             check_invariants=check_invariants,
         )
 
+        h_ped, h_grip = compute_node_environmental_hazards(
+            x_veh_raw_t.float(),
+            x_corr_raw_t.float(),
+            veh_corr_idx,
+            crosswalk_hazard_weight=dbn_cfg.crosswalk_hazard_weight,
+            friction_hazard_weight=dbn_cfg.friction_hazard_weight,
+        )
+
         if use_static_cpd:
             if x_edge_raw_t is None:
                 raise ConfigValidationError(
@@ -441,12 +466,14 @@ def _run_post_transformer_cpd_lbp(
             persist_t = torch.full((n_v,), STATIC_CPD_PERSIST_WEIGHT, dtype=torch.float32, device=dev)
             spill_w_t = torch.full((n_v,), STATIC_CPD_SPILL_WEIGHT, dtype=torch.float32, device=dev)
             kappa_t, gamma_t = static_edge_cpd_parameters(x_edge_raw_t.float())
+            target_headway_t = static_edge_target_headway_s(x_edge_raw_t.float())
         else:
             leak_t = tf_out.leak_prob.float()
             persist_t = tf_out.self_persist_prob.float()
             spill_w_t = tf_out.spill_weight.float()
             kappa_t = tf_out.kappa.float()
             gamma_t = tf_out.gamma.float()
+            target_headway_t = tf_out.target_headway_s.float()
 
         z0 = generalized_noisy_or_base_survival(
             leak_prob=leak_t,
@@ -454,6 +481,8 @@ def _run_post_transformer_cpd_lbp(
             prev_delay_post=prev_delay_t.float(),
             spill_weight=spill_w_t,
             expected_down_spill=exp_down_spill,
+            crosswalk_hazard=h_ped,
+            friction_hazard=h_grip,
             check_invariants=check_invariants,
         )
 
@@ -489,9 +518,24 @@ def _run_post_transformer_cpd_lbp(
             delay_pred_cal = torch.sigmoid(delay_pred_logits_scaled)
             delay_post_cal = torch.sigmoid(delay_post_logits_scaled)
 
+        if use_static_cpd:
+            weaving_offset_t, clearance_logits_raw = static_node_weaving_and_clearance(
+                x_veh_raw_t.float(),
+                delay_post_cal,
+                exp_down_spill,
+                weaving_offset_max_s=dbn_cfg.weaving_offset_max_s,
+            )
+        else:
+            weaving_offset_t = tf_out.weaving_arrival_offset_s.float()
+            clearance_logits_raw = tf_out.clearance_logits.float()
+
+        clearance_logits_scaled = clearance_logits_raw / float(temps.t_clearance)
+        conflict_clearance_prob = torch.sigmoid(clearance_logits_scaled)
+
         if check_invariants:
             require_probability_range(delay_pred_cal, "forward_dbn_step.delay_pred")
             require_probability_range(delay_post_cal, "forward_dbn_step.delay_post")
+            require_probability_range(conflict_clearance_prob, "forward_dbn_step.conflict_clearance_prob")
 
     return DifferentiableStepOutput(
         transformer_out=tf_out,
@@ -510,6 +554,10 @@ def _run_post_transformer_cpd_lbp(
         expected_delay_s=tf_out.expected_delay_s,
         cascade_score=lbp_res.cascade_score,
         next_memory=tf_out.next_memory,
+        weaving_arrival_offset_s=weaving_offset_t,
+        clearance_logits_scaled=clearance_logits_scaled,
+        conflict_clearance_prob=conflict_clearance_prob,
+        target_headway_s=target_headway_t,
     )
 
 
@@ -552,6 +600,7 @@ def forward_dbn_step(
     z_corr = torch.as_tensor(z_c_np, dtype=torch.float32, device=dev)
     z_edge = torch.as_tensor(z_e_np, dtype=torch.float32, device=dev)
     z_cc = torch.as_tensor(z_cc_np, dtype=torch.float32, device=dev)
+    x_veh_raw = torch.as_tensor(feat_batch.x_veh, dtype=torch.float32, device=dev)
     x_corr_raw = torch.as_tensor(feat_batch.x_corridor, dtype=torch.float32, device=dev)
 
     edge_index = torch.as_tensor(cand.edge_index, dtype=torch.long, device=dev)
@@ -563,7 +612,6 @@ def forward_dbn_step(
     topo_prec = torch.as_tensor(feat_batch.topo_precedence, dtype=torch.float32, device=dev)
     ev_pos = torch.as_tensor(feat_batch.speed_evidence_pos, dtype=torch.float32, device=dev)
 
-    # Differentiable temporal carries when unrolling multi-step sequences in TBPTT
     if reset_temporal_prior:
         prev_delay_t = torch.full((n_v,), float(dbn_cfg.prior_base_prob), dtype=torch.float32, device=dev)
         prior_edge_t = torch.full((e_cand,), float(dbn_cfg.prior_base_prob), dtype=torch.float32, device=dev)
@@ -633,6 +681,7 @@ def forward_dbn_step(
         corridor_ids=feat_batch.corridor_ids,
         sim_time=feat_batch.sim_time,
         dt=feat_batch.dt,
+        weaving_offset_max_s=dbn_cfg.weaving_offset_max_s,
         prev_memory=active_prev_mem,
     )
 
@@ -644,11 +693,14 @@ def forward_dbn_step(
     return _run_post_transformer_cpd_lbp(
         tf_out=tf_out,
         edge_index=edge_index,
+        veh_corr_idx=veh_corr_idx,
         turn_src_idx=turn_src_idx,
         turn_out_c_idx=turn_out_c_idx,
         turn_prob=turn_prob,
         prev_delay_t=prev_delay_t,
         ev_pos=ev_pos,
+        x_veh_raw_t=x_veh_raw,
+        x_corr_raw_t=x_corr_raw,
         x_edge_raw_t=x_edge_raw_t,
         n_v=n_v,
         dbn_cfg=dbn_cfg,
@@ -736,6 +788,7 @@ def forward_dbn_precomputed_step(
         corridor_ids=step.corridor_ids,
         sim_time=step.sim_time,
         dt=step.dt,
+        weaving_offset_max_s=dbn_cfg.weaving_offset_max_s,
         prev_memory=active_prev_mem,
         veh_curr_idx=step.veh_curr_idx,
         veh_prev_idx=step.veh_prev_idx,
@@ -753,11 +806,14 @@ def forward_dbn_precomputed_step(
     return _run_post_transformer_cpd_lbp(
         tf_out=tf_out,
         edge_index=step.edge_index,
+        veh_corr_idx=step.veh_corridor_idx,
         turn_src_idx=step.veh_turn_src_idx,
         turn_out_c_idx=step.veh_turn_out_corridor_idx,
         turn_prob=step.veh_turn_prob,
         prev_delay_t=prev_delay_t,
         ev_pos=step.speed_evidence_pos,
+        x_veh_raw_t=step.x_veh_raw,
+        x_corr_raw_t=step.x_corr_raw,
         x_edge_raw_t=step.x_edge_raw,
         n_v=n_v,
         dbn_cfg=dbn_cfg,
@@ -842,7 +898,6 @@ class NeuralDBNUpdater:
             prev_mem = prev_snapshot.temporal_memory
 
         with torch.inference_mode():
-            # Time neural structure/CPD update vs LBP separately for runtime attribution
             step_out = forward_dbn_step(
                 model=self.model,
                 normalizer=self.normalizer,
@@ -862,41 +917,56 @@ class NeuralDBNUpdater:
         veh_ids = cand.veh_ids
         corridor_ids = feat_batch.corridor_ids
 
-        prec_np = step_out.transformer_out.precedence.detach().cpu().numpy()
-        raw_omega_np = step_out.omega_raw.detach().cpu().numpy()
-        act_idx_np = step_out.pruned_dag.active_edge_indices.detach().cpu().numpy()
-        src_np = step_out.pruned_dag.src_idx.detach().cpu().numpy()
-        dst_np = step_out.pruned_dag.dst_idx.detach().cpu().numpy()
-        omega_np = step_out.pruned_dag.omega.detach().cpu().numpy()
-        kappa_np = step_out.pruned_dag.kappa.detach().cpu().numpy()
-        gamma_np = step_out.pruned_dag.gamma.detach().cpu().numpy()
+        prec_list = step_out.transformer_out.precedence.detach().cpu().tolist()
+        raw_omega_list = step_out.omega_raw.detach().cpu().tolist()
+        cand_headway_list = step_out.target_headway_s.detach().cpu().tolist()
+        act_idx_list = step_out.pruned_dag.active_edge_indices.detach().cpu().tolist()
+        src_list = step_out.pruned_dag.src_idx.detach().cpu().tolist()
+        dst_list = step_out.pruned_dag.dst_idx.detach().cpu().tolist()
+        omega_list = step_out.pruned_dag.omega.detach().cpu().tolist()
+        kappa_list = step_out.pruned_dag.kappa.detach().cpu().tolist()
+        gamma_list = step_out.pruned_dag.gamma.detach().cpu().tolist()
 
-        delay_pred_np = step_out.delay_pred.detach().cpu().numpy()
-        delay_post_np = step_out.delay_post.detach().cpu().numpy()
-        exp_delay_np = step_out.expected_delay_s.detach().cpu().numpy()
-        cascade_np = step_out.cascade_score.detach().cpu().numpy()
-        corr_spill_np = step_out.corridor_spillback_prob.detach().cpu().numpy()
+        delay_pred_list = step_out.delay_pred.detach().cpu().tolist()
+        delay_post_list = step_out.delay_post.detach().cpu().tolist()
+        exp_delay_list = step_out.expected_delay_s.detach().cpu().tolist()
+        cascade_list = step_out.cascade_score.detach().cpu().tolist()
+        corr_spill_list = step_out.corridor_spillback_prob.detach().cpu().tolist()
+        weaving_list = step_out.weaving_arrival_offset_s.detach().cpu().tolist()
+        clearance_list = step_out.conflict_clearance_prob.detach().cpu().tolist()
 
-        precedence_scores = {vid: float(prec_np[i]) for i, vid in enumerate(veh_ids)}
+        precedence_scores = dict(zip(veh_ids, prec_list))
         edges_list: list[DBNEdge] = []
         edges_by_dst_lists: dict[str, list[DBNEdge]] = {vid: [] for vid in veh_ids}
         edges_by_src_lists: dict[str, list[DBNEdge]] = {vid: [] for vid in veh_ids}
 
-        for k in range(int(act_idx_np.size)):
-            c_idx = int(act_idx_np[k])
-            s_i = int(src_np[k])
-            d_i = int(dst_np[k])
-            src_id = veh_ids[s_i]
-            dst_id = veh_ids[d_i]
+        has_cell_dt = cand.conflict_cell_d_t_in_s.shape[0] == cand.num_edges
+        has_cand_hw = len(cand_headway_list) == cand.num_edges
+        rel_list = cand.relation_types.tolist() if act_idx_list else []
+        p_conf_list = cand.p_conflict.tolist() if act_idx_list else []
+        p_merge_list = cand.p_merge.tolist() if act_idx_list else []
+        cell_dt_list = cand.conflict_cell_d_t_in_s.tolist() if (act_idx_list and has_cell_dt) else []
+
+        for k, c_idx in enumerate(act_idx_list):
+            src_id = veh_ids[src_list[k]]
+            dst_id = veh_ids[dst_list[k]]
+            hw_val = float(cand_headway_list[c_idx]) if has_cand_hw else 1.15
+            dt_gap = (
+                float(cell_dt_list[c_idx])
+                if has_cell_dt
+                else float(feat_batch.x_edge[c_idx, 4] * 10.0)
+            )
             edge_obj = DBNEdge(
                 src_id=src_id,
                 dst_id=dst_id,
-                relation=RelationType(int(cand.relation_types[c_idx])),
-                omega=float(omega_np[k]),
-                kappa=float(kappa_np[k]),
-                gamma=float(gamma_np[k]),
-                p_conflict=float(cand.p_conflict[c_idx]),
-                p_merge=float(cand.p_merge[c_idx]),
+                relation=RelationType(rel_list[c_idx]),
+                omega=float(omega_list[k]),
+                kappa=float(kappa_list[k]),
+                gamma=float(gamma_list[k]),
+                p_conflict=float(p_conf_list[c_idx]),
+                p_merge=float(p_merge_list[c_idx]),
+                target_headway_s=hw_val,
+                conflict_eta_gap_s=dt_gap,
             )
             edges_list.append(edge_obj)
             edges_by_dst_lists[dst_id].append(edge_obj)
@@ -911,7 +981,7 @@ class NeuralDBNUpdater:
         )
 
         if cand.num_edges > 0:
-            raw_edge_probs = dict(zip(step_out.next_memory.edge_keys, raw_omega_np.tolist()))
+            raw_edge_probs = dict(zip(step_out.next_memory.edge_keys, raw_omega_list))
         else:
             raw_edge_probs = {}
 
@@ -931,15 +1001,17 @@ class NeuralDBNUpdater:
             edges=edges_tuple,
             edges_by_dst={vid: tuple(elist) for vid, elist in edges_by_dst_lists.items()},
             edges_by_src={vid: tuple(elist) for vid, elist in edges_by_src_lists.items()},
-            delay_pred={vid: float(delay_pred_np[i]) for i, vid in enumerate(veh_ids)},
-            delay_post={vid: float(delay_post_np[i]) for i, vid in enumerate(veh_ids)},
-            expected_delay_s={vid: float(exp_delay_np[i]) for i, vid in enumerate(veh_ids)},
-            cascade_score={vid: float(cascade_np[i]) for i, vid in enumerate(veh_ids)},
-            corridor_spillback_pred={cid: float(corr_spill_np[c]) for c, cid in enumerate(corridor_ids)},
+            delay_pred=dict(zip(veh_ids, delay_pred_list)),
+            delay_post=dict(zip(veh_ids, delay_post_list)),
+            expected_delay_s=dict(zip(veh_ids, exp_delay_list)),
+            cascade_score=dict(zip(veh_ids, cascade_list)),
+            corridor_spillback_pred=dict(zip(corridor_ids, corr_spill_list)),
             raw_edge_probs=raw_edge_probs,
             update_latency_ms=float(t_total_ms * 0.85),
             inference_latency_ms=float(t_total_ms * 0.15 + t_assemble_ms),
             temporal_memory=snapshot_mem,
+            weaving_arrival_offsets_s=dict(zip(veh_ids, weaving_list)),
+            conflict_clearance_probs=dict(zip(veh_ids, clearance_list)),
         )
 
 

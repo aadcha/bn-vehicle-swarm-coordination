@@ -2,10 +2,10 @@
 
 Boundary Lock B (``#19`` §2):
 - Temperature calibration executes strictly in ``model.eval()`` mode on held-out validation logits.
-- Fits ``(T_cal_edge, T_cal_delay, T_cal_link)`` via bounded L-BFGS-B on ``[0.1, 10.0]`` minimizing
-  binary cross-entropy negative log-likelihood.
-- Computes publication-grade predictive structure/delay/spillback metrics: ROC-AUC, PR-AUC,
-  Brier score, Log-Loss, 10-bin ECE, MCE, reliability diagram bins, and ROC/PR curves.
+- Fits ``(T_cal_edge, T_cal_delay, T_cal_link, T_cal_clearance)`` via bounded L-BFGS-B on
+  ``[0.1, 10.0]`` minimizing binary cross-entropy negative log-likelihood.
+- Computes publication-grade predictive structure/delay/spillback/clearance metrics: ROC-AUC,
+  PR-AUC, Brier score, Log-Loss, 10-bin ECE, MCE, reliability diagram bins, and ROC/PR curves.
 """
 
 from __future__ import annotations
@@ -56,18 +56,20 @@ def _validate_binary_targets(targets: np.ndarray, name: str) -> np.ndarray:
 
 @dataclass(frozen=True)
 class TemperatureScales:
-    """Post-hoc logit temperature parameters ``(T_cal_edge, T_cal_delay, T_cal_link)``."""
+    """Post-hoc logit temperature parameters ``(T_cal_edge, T_cal_delay, T_cal_link, T_cal_clearance)``."""
 
     t_edge: float = 1.0
     t_delay: float = 1.0
     t_link: float = 1.0
     calibrated: bool = False
+    t_clearance: float = 1.0
 
     def __post_init__(self) -> None:
         for field_name, val in (
             ("t_edge", self.t_edge),
             ("t_delay", self.t_delay),
             ("t_link", self.t_link),
+            ("t_clearance", self.t_clearance),
         ):
             require_finite(val, f"TemperatureScales.{field_name}")
             if not (TEMP_MIN - 1e-7 <= float(val) <= TEMP_MAX + 1e-7):
@@ -88,16 +90,21 @@ class TemperatureScales:
     def T_cal_link(self) -> float:
         return self.t_link
 
+    @property
+    def T_cal_clearance(self) -> float:
+        return self.t_clearance
+
     @classmethod
     def uncalibrated_unit(cls) -> TemperatureScales:
-        """Explicit uncalibrated unit temperatures ``(1.0, 1.0, 1.0, calibrated=False)``."""
-        return cls(t_edge=1.0, t_delay=1.0, t_link=1.0, calibrated=False)
+        """Explicit uncalibrated unit temperatures ``(1.0, 1.0, 1.0, calibrated=False, t_clearance=1.0)``."""
+        return cls(t_edge=1.0, t_delay=1.0, t_link=1.0, calibrated=False, t_clearance=1.0)
 
     def to_dict(self) -> dict[str, float | bool]:
         return {
             "t_edge": float(self.t_edge),
             "t_delay": float(self.t_delay),
             "t_link": float(self.t_link),
+            "t_clearance": float(self.t_clearance),
             "calibrated": bool(self.calibrated),
         }
 
@@ -117,6 +124,7 @@ class TemperatureScales:
             t_delay=float(data["t_delay"]),
             t_link=float(data["t_link"]),
             calibrated=bool(data["calibrated"]),
+            t_clearance=float(data.get("t_clearance", 1.0)),
         )
 
 
@@ -138,7 +146,6 @@ def fit_binary_temperature(
     def _nll_and_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
         temp = float(params[0])
         scaled = z / temp
-        # Stable BCE NLL: -y * log(sigmoid(s)) - (1 - y) * log(sigmoid(-s))
         loss_vec = -(y * log_expit(scaled) + (1.0 - y) * log_expit(-scaled))
         nll = float(np.mean(loss_vec))
         probs = expit(scaled)
@@ -166,19 +173,40 @@ def calibrate_temperatures(
     delay_targets: np.ndarray | Tensor,
     link_logits: np.ndarray | Tensor,
     link_targets: np.ndarray | Tensor,
+    clearance_logits: np.ndarray | Tensor | None = None,
+    clearance_targets: np.ndarray | Tensor | None = None,
     model: nn.Module | None = None,
 ) -> TemperatureScales:
-    """Fit ``(T_cal_edge, T_cal_delay, T_cal_link)`` on validation logits (Boundary Lock B)."""
+    """Fit ``(T_cal_edge, T_cal_delay, T_cal_link, T_cal_clearance)`` on validation logits (Boundary Lock B)."""
     if model is not None and model.training:
         raise ConfigValidationError(
             "Boundary Lock B violation: calibrate_temperatures called while model.training is True. "
             "Switch to model.eval() before collecting validation logits and calibrating temperatures."
         )
+    if (clearance_logits is None) != (clearance_targets is None):
+        raise ConfigValidationError(
+            "clearance_logits and clearance_targets must be provided together or omitted together."
+        )
 
     t_edge = fit_binary_temperature(edge_logits, edge_targets, name="edge")
     t_delay = fit_binary_temperature(delay_logits, delay_targets, name="delay")
     t_link = fit_binary_temperature(link_logits, link_targets, name="link")
-    return TemperatureScales(t_edge=t_edge, t_delay=t_delay, t_link=t_link, calibrated=True)
+    if clearance_logits is not None and clearance_targets is not None:
+        z_cl = _to_1d_float64(clearance_logits, "clearance.logits")
+        t_clearance = (
+            fit_binary_temperature(clearance_logits, clearance_targets, name="clearance")
+            if z_cl.size > 0
+            else 1.0
+        )
+    else:
+        t_clearance = 1.0
+    return TemperatureScales(
+        t_edge=t_edge,
+        t_delay=t_delay,
+        t_link=t_link,
+        calibrated=True,
+        t_clearance=t_clearance,
+    )
 
 
 # Alias for external callers
@@ -198,12 +226,10 @@ def _compute_roc_and_pr(
     if n_pos == 0 or n_neg == 0:
         return None, None, {"fpr": [], "tpr": []}, {"recall": [], "precision": []}
 
-    # Sort descending by predicted probability; break ties deterministically
     order = np.argsort(-probs, kind="mergesort")
     p_sorted = probs[order]
     y_sorted = targets[order]
 
-    # Distinct score threshold indices (last index of each tied score group)
     distinct_mask = np.r_[np.diff(p_sorted) != 0.0, True]
     thresh_idx = np.nonzero(distinct_mask)[0]
 
@@ -220,7 +246,6 @@ def _compute_roc_and_pr(
     recall = tps / float(n_pos)
     recall_ext = np.r_[0.0, recall]
     precision_ext = np.r_[1.0, precision]
-    # Exact step-wise Average Precision: sum_k (R_k - R_{k-1}) * P_k
     pr_auc = float(np.sum((recall_ext[1:] - recall_ext[:-1]) * precision_ext[1:]))
 
     if fpr.size > max_curve_points:

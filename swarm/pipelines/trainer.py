@@ -2,9 +2,10 @@
 
 Implements:
 1. Contiguous multi-step trajectory window unrolling (``T_burn`` burn-in + ``T_seq`` BPTT ticks)
-   through :func:`swarm.dbn.updater.forward_dbn_step` so ``ContinuousDecayGRU`` vehicle/corridor
-   states learn real temporal filtering across sensor & V2X dropouts without cross-episode leakage.
-2. Multi-task causal loss:
+   through :func:`swarm.dbn.updater.forward_dbn_precomputed_step` so ``ContinuousDecayGRU``
+   vehicle/corridor states learn real temporal filtering across sensor & V2X dropouts without
+   cross-episode leakage.
+2. 10-term multi-task causal loss:
    - Generalized Causal Noisy-OR predictive delay BCE (``delay_pred``)
    - Post-LBP posterior delay BCE (``delay_post``)
    - Class-balanced focal directed causal edge BCE (``edge_logits``)
@@ -12,14 +13,16 @@ Implements:
    - Continuous horizon delay Huber loss (``expected_delay_s``)
    - Corridor upstream-tail spillback BCE (``corridor_spillback_logits``)
    - Temporal edge smoothness penalty + sparse edge ``L_1`` regularization
+   - Continuous signal-free weaving arrival-offset + target headway Huber loss (``weaving_offset``)
+   - Nonstop conflict clearance BCE (``clearance``)
 3. Cloud + local compute readiness: explicit ``ComputeDevice`` (``cpu``, ``mps``, ``cuda``),
    ``PrecisionMode`` (``fp32``, ``bf16`` autocast), ``torch.compile``, and ``DistributedDataParallel``
    via ``torchrun`` environment variables (``RANK``, ``LOCAL_RANK``, ``WORLD_SIZE``).
-4. Boundary Lock B (``#19`` §2): validation selection & post-hoc bounded L-BFGS-B temperature
-   calibration ``(T_cal_edge, T_cal_delay, T_cal_link)`` executed strictly in ``model.eval()``
+4. Boundary Lock B: validation selection & post-hoc bounded L-BFGS-B temperature calibration
+   ``(T_cal_edge, T_cal_delay, T_cal_link, T_cal_clearance)`` executed strictly in ``model.eval()``
    hard-DAG mode on ``VAL_SEEDS`` (``2000..2009``).
-5. Held-out predictive structure & delay evaluation (``ROC-AUC``, ``PR-AUC``, ``Brier``,
-   ``Log-Loss``, ``10-bin ECE`` pre- & post-``T_cal``) across ID & Zero-Shot OOD ``TEST_SEEDS``.
+5. Held-out predictive structure, delay, clearance, & weaving evaluation across ID & Zero-Shot OOD
+   ``TEST_SEEDS``.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch import Tensor, nn
+from torch import Tensor
 
 from ..config import (
     DBNConfig,
@@ -67,7 +70,7 @@ from ..dbn.calibration import (
 from ..dbn.candidates import CandidateGraph
 from ..dbn.cpd import temporal_edge_prior
 from ..dbn.features import FeatureNormalizer, GraphFeatureBatch
-from ..dbn.transformer import STGraphTransformerDBN, TorchTemporalMemory, TransformerStepOutputs
+from ..dbn.transformer import STGraphTransformerDBN, TorchTemporalMemory
 from ..dbn.updater import (
     DifferentiableStepOutput,
     PrecomputedStepInputs,
@@ -80,7 +83,6 @@ from ..logging_utils import (
     CheckpointIntegrityError,
     ConfigValidationError,
     DAGInvariantError,
-    NumericalInvariantError,
     get_logger,
     require_finite,
     require_shape,
@@ -100,6 +102,8 @@ _LOSS_COMPONENT_KEYS: tuple[str, ...] = (
     "spillback",
     "smooth",
     "l1",
+    "weaving_offset",
+    "clearance",
 )
 
 
@@ -205,6 +209,26 @@ def shard_step_to_feature_batch(
         if "signed_path_gap_m" in step_dict
         else ((x_edge[:, 6] * 50.0).astype(np.float32) if e_cand > 0 else np.zeros((0,), dtype=np.float32))
     )
+    conflict_cell_dt = (
+        _to_numpy_f32(step_dict["conflict_cell_d_t_in_s"], "step.conflict_cell_d_t_in_s").reshape(e_cand)
+        if "conflict_cell_d_t_in_s" in step_dict
+        else ((x_edge[:, 18] * 10.0).astype(np.float32) if e_cand > 0 else np.zeros((0,), dtype=np.float32))
+    )
+    conflict_cell_ov = (
+        _to_numpy_f32(step_dict["conflict_cell_overlap_prob"], "step.conflict_cell_overlap_prob").reshape(e_cand)
+        if "conflict_cell_overlap_prob" in step_dict
+        else (np.clip(x_edge[:, 19], 0.0, 1.0).astype(np.float32) if e_cand > 0 else np.zeros((0,), dtype=np.float32))
+    )
+    conflict_cross_sin = (
+        _to_numpy_f32(step_dict["conflict_crossing_sin"], "step.conflict_crossing_sin").reshape(e_cand)
+        if "conflict_crossing_sin" in step_dict
+        else (np.clip(x_edge[:, 20], 0.0, 1.0).astype(np.float32) if e_cand > 0 else np.zeros((0,), dtype=np.float32))
+    )
+    kinematic_hw = (
+        _to_numpy_f32(step_dict["kinematic_target_headway_s"], "step.kinematic_target_headway_s").reshape(e_cand)
+        if "kinematic_target_headway_s" in step_dict
+        else (np.full((e_cand,), 1.30, dtype=np.float32) if e_cand > 0 else np.zeros((0,), dtype=np.float32))
+    )
 
     veh_corridor_idx = _to_numpy_i64(step_dict["veh_corridor_idx"]).reshape(n_v)
 
@@ -285,6 +309,10 @@ def shard_step_to_feature_batch(
         p_conflict=p_conflict,
         p_merge=p_merge,
         signed_path_gap_m=signed_gap,
+        conflict_cell_d_t_in_s=conflict_cell_dt,
+        conflict_cell_overlap_prob=conflict_cell_ov,
+        conflict_crossing_sin=conflict_cross_sin,
+        kinematic_target_headway_s=kinematic_hw,
     )
 
     return GraphFeatureBatch(
@@ -331,6 +359,7 @@ class RolloutSequenceDataset:
 
         self.episodes: list[list[tuple[GraphFeatureBatch, dict[str, Tensor]]]] = []
         self.windows: list[tuple[int, int, int]] = []
+        w_max = float(dbn_cfg.weaving_offset_max_s)
 
         for ep_idx, shard in enumerate(shards):
             raw_steps = shard.get("steps")
@@ -342,6 +371,26 @@ class RolloutSequenceDataset:
             for s_dict in raw_steps:
                 fb = shard_step_to_feature_batch(shard, s_dict, dbn_cfg)
                 y_delay_t = torch.as_tensor(s_dict["y_delay"], dtype=torch.float32)
+                tau_delay_t = torch.as_tensor(s_dict["tau_delay_s"], dtype=torch.float32)
+                y_spill_t = torch.as_tensor(s_dict["y_spillback"], dtype=torch.float32)
+                y_edge_t = torch.as_tensor(s_dict["y_edge"], dtype=torch.float32)
+
+                y_weaving_t = (
+                    torch.as_tensor(s_dict["y_weaving_offset_s"], dtype=torch.float32)
+                    if "y_weaving_offset_s" in s_dict
+                    else torch.clamp(tau_delay_t - 0.5 * float(dbn_cfg.delay_threshold_s), -w_max, w_max)
+                )
+                y_clear_t = (
+                    torch.as_tensor(s_dict["y_clearance"], dtype=torch.float32)
+                    if "y_clearance" in s_dict
+                    else (1.0 - y_delay_t).clamp(0.0, 1.0)
+                )
+                y_headway_t = (
+                    torch.as_tensor(s_dict["y_target_headway_s"], dtype=torch.float32)
+                    if "y_target_headway_s" in s_dict
+                    else torch.full((int(y_edge_t.numel()),), 1.30, dtype=torch.float32)
+                )
+
                 raw_rp = torch.as_tensor(s_dict["rank_pairs"], dtype=torch.long)
                 if raw_rp.numel() == 0:
                     rank_pairs_t = raw_rp.reshape(0, 2)
@@ -356,12 +405,27 @@ class RolloutSequenceDataset:
                             f"Shard[{ep_idx}] rank_pairs indices out of range [0, {n_v_step})."
                         )
                     rank_pairs_t = raw_rp
+
+                n_v_exp = fb.candidate_graph.num_vehicles
+                n_c_exp = len(fb.corridor_ids)
+                n_e_exp = fb.candidate_graph.num_edges
+                require_shape(y_delay_t, (n_v_exp,), f"shard[{ep_idx}].y_delay")
+                require_shape(tau_delay_t, (n_v_exp,), f"shard[{ep_idx}].tau_delay_s")
+                require_shape(y_spill_t, (n_c_exp,), f"shard[{ep_idx}].y_spillback")
+                require_shape(y_edge_t, (n_e_exp,), f"shard[{ep_idx}].y_edge")
+                require_shape(y_weaving_t, (n_v_exp,), f"shard[{ep_idx}].y_weaving_offset_s")
+                require_shape(y_clear_t, (n_v_exp,), f"shard[{ep_idx}].y_clearance")
+                require_shape(y_headway_t, (n_e_exp,), f"shard[{ep_idx}].y_target_headway_s")
+
                 lbls = {
                     "y_delay": y_delay_t,
-                    "tau_delay_s": torch.as_tensor(s_dict["tau_delay_s"], dtype=torch.float32),
-                    "y_spillback": torch.as_tensor(s_dict["y_spillback"], dtype=torch.float32),
-                    "y_edge": torch.as_tensor(s_dict["y_edge"], dtype=torch.float32),
+                    "tau_delay_s": tau_delay_t,
+                    "y_spillback": y_spill_t,
+                    "y_edge": y_edge_t,
                     "rank_pairs": rank_pairs_t,
+                    "y_weaving_offset_s": y_weaving_t,
+                    "y_clearance": y_clear_t,
+                    "y_target_headway_s": y_headway_t,
                 }
                 for lname, lten in lbls.items():
                     if lname != "rank_pairs":
@@ -414,7 +478,7 @@ def compute_step_multitask_loss(
     prev_edge_omega_detached: Mapping[tuple[str, str], Tensor] | None,
     device: torch.device,
 ) -> tuple[Tensor, dict[str, float]]:
-    """Compute the 8-term multi-task causal loss in FP32 for one supervised unrolled step."""
+    """Compute the 10-term multi-task causal loss in FP32 for one supervised unrolled step."""
     zero = torch.zeros((), dtype=torch.float32, device=device)
 
     y_delay = labels["y_delay"].to(device=device, dtype=torch.float32)
@@ -426,6 +490,23 @@ def compute_step_multitask_loss(
     n_v = int(y_delay.numel())
     n_c = int(y_spill.numel())
     e_cand = int(y_edge.numel())
+
+    y_weaving = (
+        labels["y_weaving_offset_s"].to(device=device, dtype=torch.float32)
+        if "y_weaving_offset_s" in labels
+        else torch.zeros((n_v,), dtype=torch.float32, device=device)
+    )
+    y_clearance = (
+        labels["y_clearance"].to(device=device, dtype=torch.float32)
+        if "y_clearance" in labels
+        else (1.0 - y_delay).clamp(0.0, 1.0)
+    )
+    y_headway = (
+        labels["y_target_headway_s"].to(device=device, dtype=torch.float32)
+        if "y_target_headway_s" in labels
+        else torch.full((e_cand,), 1.30, dtype=torch.float32, device=device)
+    )
+
     if rank_pairs.numel() == 0:
         rank_pairs = rank_pairs.reshape(0, 2)
     else:
@@ -439,7 +520,7 @@ def compute_step_multitask_loss(
             )
     m_rank = int(rank_pairs.shape[0])
 
-    # 1 & 2. Predictive Noisy-OR delay BCE + Post-LBP posterior delay BCE
+    # 1, 2, 5, 9, 10. Node-level predictive/posterior delay BCE, tau Huber, weaving Huber, & clearance BCE
     if n_v > 0:
         n_pos_d = float((y_delay > 0.5).sum().item())
         n_neg_d = float(n_v) - n_pos_d
@@ -466,12 +547,38 @@ def compute_step_multitask_loss(
         )
         w_tau = torch.where(y_delay > 0.5, 1.0, 0.35)
         loss_tau = torch.mean(w_tau * huber_vec)
+
+        weav_pred = getattr(step_out, "weaving_arrival_offset_s", None)
+        loss_weav_node = (
+            F.huber_loss(weav_pred.float(), y_weaving, reduction="mean", delta=1.5)
+            if weav_pred is not None
+            else zero
+        )
+
+        cl_logits = getattr(step_out, "clearance_logits_scaled", None)
+        if cl_logits is not None:
+            n_pos_cl = float((y_clearance > 0.5).sum().item())
+            n_neg_cl = float(n_v) - n_pos_cl
+            pos_w_cl = torch.tensor(
+                min(8.0, max(1.0, (n_neg_cl + 1.0) / (n_pos_cl + 1.0))),
+                dtype=torch.float32,
+                device=device,
+            )
+            loss_clearance = F.binary_cross_entropy_with_logits(
+                cl_logits.float(),
+                y_clearance,
+                pos_weight=pos_w_cl,
+            )
+        else:
+            loss_clearance = zero
     else:
         loss_delay_pred = zero
         loss_delay_post = zero
         loss_tau = zero
+        loss_weav_node = zero
+        loss_clearance = zero
 
-    # 3 & 8. Class-balanced focal directed edge BCE + sparse edge L1 penalty
+    # 3, 8, & pairwise target headway auxiliary term
     if e_cand > 0:
         logits_e = step_out.edge_logits_scaled.float()
         bce_raw = F.binary_cross_entropy_with_logits(logits_e, y_edge, reduction="none")
@@ -486,9 +593,19 @@ def compute_step_multitask_loss(
 
         loss_edge = torch.mean(alpha_w * focal_mod * bce_raw)
         loss_l1 = torch.mean(step_out.omega_raw.float())
+
+        hw_pred = getattr(step_out, "target_headway_s", None)
+        loss_hw_edge = (
+            F.huber_loss(hw_pred.float(), y_headway, reduction="mean", delta=1.0)
+            if hw_pred is not None
+            else zero
+        )
     else:
         loss_edge = zero
         loss_l1 = zero
+        loss_hw_edge = zero
+
+    loss_weaving = loss_weav_node + 0.25 * loss_hw_edge
 
     # 4. Pairwise causal precedence margin ranking loss
     if m_rank > 0 and n_v >= 2:
@@ -548,6 +665,8 @@ def compute_step_multitask_loss(
         + float(train_cfg.loss_w_spillback) * loss_spill
         + float(train_cfg.loss_w_smooth) * loss_smooth
         + float(train_cfg.loss_w_l1) * loss_l1
+        + float(train_cfg.loss_w_weaving_offset) * loss_weaving
+        + float(train_cfg.loss_w_clearance) * loss_clearance
     )
     require_finite(total_loss, "compute_step_multitask_loss.total_loss")
 
@@ -561,6 +680,8 @@ def compute_step_multitask_loss(
         "spillback": float(loss_spill.detach().item()),
         "smooth": float(loss_smooth.detach().item()),
         "l1": float(loss_l1.detach().item()),
+        "weaving_offset": float(loss_weaving.detach().item()),
+        "clearance": float(loss_clearance.detach().item()),
     }
     return total_loss, parts
 
@@ -597,21 +718,25 @@ class PrecomputedDeviceStep:
     """Pre-staged step inputs, supervised targets, and per-element loss weights on compute device."""
 
     inputs: PrecomputedStepInputs
-    batch_count: int        # B >= 1 windows/episodes collated into this super-graph step
-    y_delay: Tensor         # [sum N_v] float32 on device
-    pos_w_d_vec: Tensor     # [sum N_v] float32 on device: pos_w_d[b] per node
-    inv_nv_vec: Tensor      # [sum N_v] float32 on device: 1 / N_v[b] per node
-    tau_delay: Tensor       # [sum N_v] float32 on device
-    w_tau_scaled: Tensor    # [sum N_v] float32 on device: w_tau[i] / N_v[b]
-    y_spill: Tensor         # [sum N_c] float32 on device
-    pos_w_c_vec: Tensor     # [sum N_c] float32 on device: pos_w_c[b] per corridor
-    inv_nc_vec: Tensor      # [sum N_c] float32 on device: 1 / N_c[b] per corridor
-    y_edge: Tensor          # [sum E] float32 on device
-    alpha_w_scaled: Tensor  # [sum E] float32 on device: alpha_w_edge[e] / E[b]
-    inv_ne_vec: Tensor      # [sum E] float32 on device: 1 / E[b] per edge
-    rank_pairs: Tensor      # [sum M_valid, 2] int64 on device (valid iff M_b > 0 and N_v[b] >= 2)
-    inv_mrank_vec: Tensor   # [sum M_valid] float32 on device: 1 / M_b per valid rank pair
-    inv_me_vec: Tensor      # [sum M_e] float32 on device: 1 / M_e[b] per persisted edge in edge_curr_idx
+    batch_count: int            # B >= 1 windows/episodes collated into this super-graph step
+    y_delay: Tensor             # [sum N_v] float32 on device
+    pos_w_d_vec: Tensor         # [sum N_v] float32 on device: pos_w_d[b] per node
+    inv_nv_vec: Tensor          # [sum N_v] float32 on device: 1 / N_v[b] per node
+    tau_delay: Tensor           # [sum N_v] float32 on device
+    w_tau_scaled: Tensor        # [sum N_v] float32 on device: w_tau[i] / N_v[b]
+    y_spill: Tensor             # [sum N_c] float32 on device
+    pos_w_c_vec: Tensor         # [sum N_c] float32 on device: pos_w_c[b] per corridor
+    inv_nc_vec: Tensor          # [sum N_c] float32 on device: 1 / N_c[b] per corridor
+    y_edge: Tensor              # [sum E] float32 on device
+    alpha_w_scaled: Tensor      # [sum E] float32 on device: alpha_w_edge[e] / E[b]
+    inv_ne_vec: Tensor          # [sum E] float32 on device: 1 / E[b] per edge
+    rank_pairs: Tensor          # [sum M_valid, 2] int64 on device (valid iff M_b > 0 and N_v[b] >= 2)
+    inv_mrank_vec: Tensor       # [sum M_valid] float32 on device: 1 / M_b per valid rank pair
+    inv_me_vec: Tensor          # [sum M_e] float32 on device: 1 / M_e[b] per persisted edge in edge_curr_idx
+    y_weaving_offset: Tensor    # [sum N_v] float32 on device
+    y_clearance: Tensor         # [sum N_v] float32 on device
+    pos_w_cl_vec: Tensor        # [sum N_v] float32 on device: pos_w_cl[b] per node
+    y_target_headway: Tensor    # [sum E] float32 on device
 
 
 def _compute_string_alignment_np(
@@ -836,12 +961,16 @@ def prestage_rollout_dataset(
                 edge_same=edge_same,
                 edge_curr_idx=edge_curr_idx,
                 edge_prev_idx=edge_prev_idx,
+                x_veh_raw=torch.as_tensor(fb.x_veh, dtype=torch.float32, device=device),
             )
 
             y_d_cpu = lbls["y_delay"].to(dtype=torch.float32)
             tau_cpu = lbls["tau_delay_s"].to(dtype=torch.float32)
             y_s_cpu = lbls["y_spillback"].to(dtype=torch.float32)
             y_e_cpu = lbls["y_edge"].to(dtype=torch.float32)
+            y_w_cpu = lbls["y_weaving_offset_s"].to(dtype=torch.float32)
+            y_cl_cpu = lbls["y_clearance"].to(dtype=torch.float32)
+            y_hw_cpu = lbls["y_target_headway_s"].to(dtype=torch.float32)
             rp_cpu = lbls["rank_pairs"].to(dtype=torch.long)
             if rp_cpu.numel() == 0 or n_v < 2:
                 rp_cpu = torch.zeros((0, 2), dtype=torch.long)
@@ -850,14 +979,21 @@ def prestage_rollout_dataset(
                 n_pos_d = float((y_d_cpu > 0.5).sum().item())
                 n_neg_d = float(n_v) - n_pos_d
                 pos_w_d_val = min(8.0, max(1.0, (n_neg_d + 1.0) / (n_pos_d + 1.0)))
+
+                n_pos_cl = float((y_cl_cpu > 0.5).sum().item())
+                n_neg_cl = float(n_v) - n_pos_cl
+                pos_w_cl_val = min(8.0, max(1.0, (n_neg_cl + 1.0) / (n_pos_cl + 1.0)))
+
                 inv_nv_val = 1.0 / float(n_v)
                 pos_w_d_vec = torch.full((n_v,), pos_w_d_val, dtype=torch.float32, device=device)
+                pos_w_cl_vec = torch.full((n_v,), pos_w_cl_val, dtype=torch.float32, device=device)
                 inv_nv_vec = torch.full((n_v,), inv_nv_val, dtype=torch.float32, device=device)
                 w_tau_scaled = (torch.where(y_d_cpu > 0.5, 1.0, 0.35) * inv_nv_val).to(
                     device=device, dtype=torch.float32
                 )
             else:
                 pos_w_d_vec = empty_f32_dev
+                pos_w_cl_vec = empty_f32_dev
                 inv_nv_vec = empty_f32_dev
                 w_tau_scaled = empty_f32_dev
 
@@ -914,6 +1050,10 @@ def prestage_rollout_dataset(
                     rank_pairs=rp_cpu.to(device=device),
                     inv_mrank_vec=inv_mrank_vec,
                     inv_me_vec=inv_me_vec,
+                    y_weaving_offset=y_w_cpu.to(device=device),
+                    y_clearance=y_cl_cpu.to(device=device),
+                    pos_w_cl_vec=pos_w_cl_vec,
+                    y_target_headway=y_hw_cpu.to(device=device),
                 )
             )
             prev_fb = fb
@@ -1080,7 +1220,8 @@ def collate_precomputed_window_batch(
         ]
         inv_mr_parts = [st.inv_mrank_vec for st in step_list if st.inv_mrank_vec.numel() > 0]
 
-        has_raw_e = step_list[0].inputs.x_edge_raw is not None
+        has_raw_e = all(st.inputs.x_edge_raw is not None for st in step_list)
+        has_raw_v = all(st.inputs.x_veh_raw is not None for st in step_list)
         super_inputs = PrecomputedStepInputs(
             sim_time=synth_sim_t,
             dt=dt,
@@ -1119,6 +1260,11 @@ def collate_precomputed_window_batch(
             edge_same=edge_same,
             edge_curr_idx=edge_curr_idx,
             edge_prev_idx=edge_prev_idx,
+            x_veh_raw=(
+                torch.cat([st.inputs.x_veh_raw for st in step_list], dim=0)  # type: ignore[misc]
+                if has_raw_v
+                else None
+            ),
         )
 
         collated.append(
@@ -1139,6 +1285,10 @@ def collate_precomputed_window_batch(
                 rank_pairs=torch.cat(rp_parts, dim=0) if rp_parts else empty_02_long_dev,
                 inv_mrank_vec=torch.cat(inv_mr_parts, dim=0) if inv_mr_parts else empty_f32_dev,
                 inv_me_vec=inv_me_vec,
+                y_weaving_offset=torch.cat([st.y_weaving_offset for st in step_list], dim=0),
+                y_clearance=torch.cat([st.y_clearance for st in step_list], dim=0),
+                pos_w_cl_vec=torch.cat([st.pos_w_cl_vec for st in step_list], dim=0),
+                y_target_headway=torch.cat([st.y_target_headway for st in step_list], dim=0),
             )
         )
         prev_v_offs = curr_v_offs
@@ -1156,7 +1306,7 @@ def compute_precomputed_step_loss(
     prev_omega_det_vec: Tensor | None,
     device: torch.device,
 ) -> tuple[Tensor, Tensor]:
-    """Compute exact per-window-averaged 8-term multi-task causal loss in FP32 on a (super-)graph step."""
+    """Compute exact per-window-averaged 10-term multi-task causal loss in FP32 on a (super-)graph step."""
     zero = torch.zeros((), dtype=torch.float32, device=device)
     inp = pstep.inputs
     n_v = inp.num_vehicles
@@ -1189,10 +1339,28 @@ def compute_precomputed_step_loss(
             delta=2.0,
         )
         loss_tau = torch.sum(pstep.w_tau_scaled * huber_vec) * inv_b
+
+        huber_weav = F.huber_loss(
+            step_out.weaving_arrival_offset_s.float(),
+            pstep.y_weaving_offset,
+            reduction="none",
+            delta=1.5,
+        )
+        loss_weav_node = torch.sum(pstep.inv_nv_vec * huber_weav) * inv_b
+
+        bce_cl = F.binary_cross_entropy_with_logits(
+            step_out.clearance_logits_scaled.float(),
+            pstep.y_clearance,
+            pos_weight=pstep.pos_w_cl_vec,
+            reduction="none",
+        )
+        loss_clearance = torch.sum(pstep.inv_nv_vec * bce_cl) * inv_b
     else:
         loss_delay_pred = zero
         loss_delay_post = zero
         loss_tau = zero
+        loss_weav_node = zero
+        loss_clearance = zero
 
     if e_cand > 0:
         logits_e = step_out.edge_logits_scaled.float()
@@ -1202,9 +1370,20 @@ def compute_precomputed_step_loss(
         focal_mod = (1.0 - p_t).clamp(min=0.0).pow(float(train_cfg.focal_gamma))
         loss_edge = torch.sum(pstep.alpha_w_scaled * focal_mod * bce_raw) * inv_b
         loss_l1 = torch.sum(pstep.inv_ne_vec * step_out.omega_raw.float()) * inv_b
+
+        huber_hw = F.huber_loss(
+            step_out.target_headway_s.float(),
+            pstep.y_target_headway,
+            reduction="none",
+            delta=1.0,
+        )
+        loss_hw_edge = torch.sum(pstep.inv_ne_vec * huber_hw) * inv_b
     else:
         loss_edge = zero
         loss_l1 = zero
+        loss_hw_edge = zero
+
+    loss_weaving = loss_weav_node + 0.25 * loss_hw_edge
 
     if m_rank > 0:
         prec = step_out.transformer_out.precedence.float()
@@ -1244,6 +1423,8 @@ def compute_precomputed_step_loss(
         + float(train_cfg.loss_w_spillback) * loss_spill
         + float(train_cfg.loss_w_smooth) * loss_smooth
         + float(train_cfg.loss_w_l1) * loss_l1
+        + float(train_cfg.loss_w_weaving_offset) * loss_weaving
+        + float(train_cfg.loss_w_clearance) * loss_clearance
     )
 
     parts_vec = torch.stack(
@@ -1257,6 +1438,8 @@ def compute_precomputed_step_loss(
             loss_spill.detach(),
             loss_smooth.detach(),
             loss_l1.detach(),
+            loss_weaving.detach(),
+            loss_clearance.detach(),
         ),
         dim=0,
     )
@@ -1329,6 +1512,10 @@ def _evaluate_validation_episodes(
     delay_targets_all: list[Tensor] = []
     link_logits_all: list[Tensor] = []
     link_targets_all: list[Tensor] = []
+    clearance_logits_all: list[Tensor] = []
+    clearance_targets_all: list[Tensor] = []
+    weaving_preds_all: list[Tensor] = []
+    weaving_targets_all: list[Tensor] = []
 
     ep_groups: dict[tuple[Any, ...], list[Sequence[PrecomputedDeviceStep]]] = {}
     for ep_steps in episodes_dev:
@@ -1385,6 +1572,12 @@ def _evaluate_validation_episodes(
                                 step_out.lbp_result.delay_post_logits.detach().float().reshape(-1)
                             )
                             delay_targets_all.append(pstep.y_delay.detach().float().reshape(-1))
+                            clearance_logits_all.append(
+                                step_out.transformer_out.clearance_logits.detach().float().reshape(-1)
+                            )
+                            clearance_targets_all.append(pstep.y_clearance.detach().float().reshape(-1))
+                            weaving_preds_all.append(step_out.weaving_arrival_offset_s.detach().float().reshape(-1))
+                            weaving_targets_all.append(pstep.y_weaving_offset.detach().float().reshape(-1))
                         if pstep.inputs.num_corridors > 0:
                             link_logits_all.append(
                                 step_out.transformer_out.corridor_spillback_logits.detach().float().reshape(-1)
@@ -1435,6 +1628,26 @@ def _evaluate_validation_episodes(
             "link_targets": (
                 torch.cat(link_targets_all, dim=0).cpu().numpy()
                 if link_targets_all
+                else np.zeros((0,), dtype=np.float32)
+            ),
+            "clearance_logits": (
+                torch.cat(clearance_logits_all, dim=0).cpu().numpy()
+                if clearance_logits_all
+                else np.zeros((0,), dtype=np.float32)
+            ),
+            "clearance_targets": (
+                torch.cat(clearance_targets_all, dim=0).cpu().numpy()
+                if clearance_targets_all
+                else np.zeros((0,), dtype=np.float32)
+            ),
+            "weaving_offset_preds": (
+                torch.cat(weaving_preds_all, dim=0).cpu().numpy()
+                if weaving_preds_all
+                else np.zeros((0,), dtype=np.float32)
+            ),
+            "weaving_offset_targets": (
+                torch.cat(weaving_targets_all, dim=0).cpu().numpy()
+                if weaving_targets_all
                 else np.zeros((0,), dtype=np.float32)
             ),
         }
@@ -1499,6 +1712,28 @@ def _format_head_predictive_summary(
         summary["roc_auc"] = float(post_m["roc_auc"])
         summary["pr_auc"] = float(post_m["pr_auc"])
     return summary
+
+
+def _format_weaving_regression_summary(
+    preds: np.ndarray,
+    targets: np.ndarray,
+    *,
+    name: str,
+) -> dict[str, Any]:
+    """Compute continuous weaving arrival-offset regression diagnostics (MAE, RMSE, bias)."""
+    if preds.size == 0 or targets.size == 0:
+        return {"n_samples": 0, "mae_s": 0.0, "rmse_s": 0.0, "bias_s": 0.0}
+    p_f64 = np.asarray(preds, dtype=np.float64).reshape(-1)
+    t_f64 = np.asarray(targets, dtype=np.float64).reshape(-1)
+    require_finite(p_f64, f"{name}.preds")
+    require_finite(t_f64, f"{name}.targets")
+    err = p_f64 - t_f64
+    return {
+        "n_samples": int(p_f64.size),
+        "mae_s": float(np.mean(np.abs(err))),
+        "rmse_s": float(np.sqrt(np.mean(err * err))),
+        "bias_s": float(np.mean(err)),
+    }
 
 
 def _setup_distributed(train_cfg: TrainConfig, device_type: str) -> tuple[bool, int, int, torch.device]:
@@ -1615,6 +1850,7 @@ def train_neural_dbn(
     raw_model = STGraphTransformerDBN(
         preset=preset_spec,
         prediction_horizon_s=dbn_cfg.prediction_horizon_s,
+        weaving_offset_max_s=dbn_cfg.weaving_offset_max_s,
     ).to(device)
 
     use_bf16 = precision == "bf16"
@@ -1677,7 +1913,6 @@ def train_neural_dbn(
         epoch_rng = np.random.default_rng(train_cfg.seed * 10007 + epoch)
         perm = epoch_rng.permutation(num_windows).tolist()
         if is_ddp:
-            # Pad deterministically so every DDP rank executes identical batch counts
             padded_len = windows_per_rank * world_size
             while len(perm) < padded_len:
                 perm.extend(perm[: padded_len - len(perm)])
@@ -1899,10 +2134,12 @@ def train_neural_dbn(
         delay_targets=val_logits["delay_targets"],
         link_logits=val_logits["link_logits"],
         link_targets=val_logits["link_targets"],
+        clearance_logits=val_logits["clearance_logits"],
+        clearance_targets=val_logits["clearance_targets"],
         model=raw_model,
     )
 
-    val_predictive = {
+    val_predictive: dict[str, Any] = {
         "edge": _format_head_predictive_summary(
             val_logits["edge_logits"],
             val_logits["edge_targets"],
@@ -1927,6 +2164,17 @@ def train_neural_dbn(
             temperatures.t_link,
             name="val.spillback",
         ),
+        "clearance": _format_head_predictive_summary(
+            val_logits["clearance_logits"],
+            val_logits["clearance_targets"],
+            temperatures.t_clearance,
+            name="val.clearance",
+        ),
+        "weaving_offset": _format_weaving_regression_summary(
+            val_logits["weaving_offset_preds"],
+            val_logits["weaving_offset_targets"],
+            name="val.weaving_offset",
+        ),
     }
 
     wall_time_s = float(time.perf_counter() - t_train_start)
@@ -1941,6 +2189,8 @@ def train_neural_dbn(
         "epochs_completed": len(epoch_history),
         "train_seeds": sorted(train_seeds),
         "val_seeds": sorted(val_seeds),
+        "train_scenarios": sorted({str(s.get("scenario_id", "")) for s in train_shards}),
+        "val_scenarios": sorted({str(s.get("scenario_id", "")) for s in val_shards}),
         "wall_time_s": wall_time_s,
     }
 
@@ -2116,6 +2366,17 @@ def evaluate_heldout_predictive(
                 raw_logits["link_targets"],
                 bundle.temperatures.t_link,
                 name=f"{split_label}.spillback",
+            ),
+            "clearance": _format_head_predictive_summary(
+                raw_logits["clearance_logits"],
+                raw_logits["clearance_targets"],
+                bundle.temperatures.t_clearance,
+                name=f"{split_label}.clearance",
+            ),
+            "weaving_offset": _format_weaving_regression_summary(
+                raw_logits["weaving_offset_preds"],
+                raw_logits["weaving_offset_targets"],
+                name=f"{split_label}.weaving_offset",
             ),
         }
 

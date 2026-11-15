@@ -3,7 +3,8 @@
 Pure-PyTorch implementation of ``STGraphTransformerDBN`` (zero external C++ GNN wheel
 dependencies; portable across CPU, Apple MPS, and CUDA in FP32/BF16):
 - ``RMSNorm`` (FP32 variance accumulation) & zero-bias ``SwiGLU`` FFNs with LayerScale.
-- ``MultiScaleBasisEncoder`` combining learnable Gaussian RBF kernels and log-spaced Fourier scales.
+- ``MultiScaleBasisEncoder`` combining learnable Gaussian RBF kernels and log-spaced Fourier scales,
+  including a dedicated 2D conflict-cell spatio-temporal basis stem for irregular/angled junctions.
 - ``segment_softmax`` with smooth ``20 * tanh(s / 20)`` logit capping and out-of-place ``index_add``.
 - ``ContinuousDecayGRU`` carrying recurrent latent representations for Vehicles, Corridors, and
   Candidate Edges across control ticks via ``DBNTemporalMemory`` / ``TorchTemporalMemory``.
@@ -11,6 +12,9 @@ dependencies; portable across CPU, Apple MPS, and CUDA in FP32/BF16):
   line-graph message passing, ``Corridor -> Vehicle`` turn-belief-weighted bottleneck injection
   (strictly respecting Boundary Lock A), and node-first factorized ``Vehicle <-> Vehicle``
   edge-augmented multi-head attention.
+- Amortized DBN output heads producing causal precedence residuals, Generalized Noisy-OR CPD
+  parameters, continuous horizon delay, continuous signal-free weaving arrival-time offsets,
+  calibrated nonstop conflict clearance logits, and pairwise target headways.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from ..contracts import (
     DBNTemporalMemory,
     EDGE_FEATURE_DIM,
     NODE_FEATURE_DIM,
+    SCHEMA_VERSION,
 )
 from ..logging_utils import (
     CheckpointIntegrityError,
@@ -40,8 +45,10 @@ from ..logging_utils import (
 from .cpd import CorridorSpillbackCPD
 
 NUM_RELATION_TYPES: int = 4
-SPATIOTEMP_EDGE_SLICE: slice = slice(4, 8)  # signed_d_eta, abs_d_eta, signed_path_gap, rel_speed
+SPATIOTEMP_EDGE_SLICE: slice = slice(4, 8)      # signed_d_eta, abs_d_eta, signed_path_gap, rel_speed
 SPATIOTEMP_EDGE_DIM: int = 4
+CONFLICT_CELL_EDGE_SLICE: slice = slice(18, 21)  # conflict_cell_d_t_in_scaled, overlap_prob, crossing_sin
+CONFLICT_CELL_EDGE_DIM: int = 3
 
 
 def segment_softmax(raw_scores: Tensor, dst_idx: Tensor, num_nodes: int) -> Tensor:
@@ -151,12 +158,10 @@ class MultiScaleBasisEncoder(nn.Module):
             return u.new_empty((0, self.out_dim))
 
         u_clamped = u.clamp(min=-8.0, max=8.0)
-        # RBF expansion: [N, in_dim, n_rbf]
         diff = u_clamped.unsqueeze(-1) - self.rbf_centers.to(dtype=u.dtype)
         gamma = torch.exp(self.log_rbf_gamma).clamp(min=1e-3, max=50.0).to(dtype=u.dtype)
         rbf_feat = torch.exp(-gamma * diff.pow(2)).reshape(u.shape[0], -1)
 
-        # Multi-frequency Fourier expansion: [N, in_dim, n_fourier_freqs]
         angles = u_clamped.unsqueeze(-1) * self.fourier_freqs.to(dtype=u.dtype)
         sin_feat = torch.sin(angles).reshape(u.shape[0], -1)
         cos_feat = torch.cos(angles).reshape(u.shape[0], -1)
@@ -486,7 +491,6 @@ class STGraphTransformerBlock(nn.Module):
                 dst_v = edge_index[1]
                 nv_e = self.norm_v_for_e(h_v)
                 ne_u = self.norm_e_upd(h_e)
-                # Node-first factorized projection: projects O(N_t) nodes BEFORE gathering onto O(E_cand) edges!
                 e_fused = (
                     self.we_src(nv_e).index_select(0, src_v)
                     + self.we_dst(nv_e).index_select(0, dst_v)
@@ -500,7 +504,7 @@ class STGraphTransformerBlock(nn.Module):
 
 @dataclass(frozen=True)
 class TransformerStepOutputs:
-    """Amortized DBN structural, precedence, and CPD head outputs for one control tick."""
+    """Amortized DBN structural, precedence, CPD, weaving-offset, and clearance outputs for tick ``t``."""
 
     precedence: Tensor                 # [N_t]: r_topo + delta_r
     delta_precedence: Tensor           # [N_t]: bounded learned residual in (-8, +8)
@@ -513,6 +517,9 @@ class TransformerStepOutputs:
     gamma: Tensor                      # [E_cand]: delay cascade amplification in (0.02, 0.98)
     corridor_spillback_logits: Tensor  # [N_C]: uncalibrated corridor spillback logits
     next_memory: TorchTemporalMemory
+    weaving_arrival_offset_s: Tensor   # [N_t]: bounded arrival-time offset in (-W_max, +W_max) s
+    clearance_logits: Tensor           # [N_t]: uncalibrated nonstop conflict clearance logits
+    target_headway_s: Tensor           # [E_cand]: learned pairwise conflict headway in (0.65, 4.00) s
 
 
 def _align_entity_memory(
@@ -588,11 +595,14 @@ class STGraphTransformerDBN(nn.Module):
         preset: ModelPresetSpec | ModelPresetName = "sota_local",
         *,
         prediction_horizon_s: float = 6.0,
+        weaving_offset_max_s: float = 6.0,
     ) -> None:
         super().__init__()
         spec = get_model_preset(preset) if isinstance(preset, str) else preset
         if prediction_horizon_s <= 0.0:
             raise ConfigValidationError(f"prediction_horizon_s must be > 0, got {prediction_horizon_s}.")
+        if weaving_offset_max_s <= 0.0:
+            raise ConfigValidationError(f"weaving_offset_max_s must be > 0, got {weaving_offset_max_s}.")
 
         self.preset_spec: ModelPresetSpec = spec
         self.preset_name: str = spec.name
@@ -601,8 +611,9 @@ class STGraphTransformerDBN(nn.Module):
         self.n_layers: int = spec.n_layers
         self.n_heads: int = spec.n_heads
         self.prediction_horizon_s: float = float(prediction_horizon_s)
+        self.weaving_offset_max_s: float = float(weaving_offset_max_s)
 
-        # 1. Multi-Scale Spatio-Temporal Stems
+        # 1. Multi-Scale Spatio-Temporal & 2D Conflict-Cell Stems
         self.veh_stem = MultiScaleBasisEncoder(
             NODE_FEATURE_DIM,
             spec.d_model,
@@ -618,6 +629,12 @@ class STGraphTransformerDBN(nn.Module):
         self.edge_linear_embed = nn.Linear(EDGE_FEATURE_DIM, spec.d_edge, bias=False)
         self.edge_cont_stem = MultiScaleBasisEncoder(
             SPATIOTEMP_EDGE_DIM,
+            spec.d_edge,
+            n_rbf=spec.n_rbf,
+            n_fourier_freqs=spec.n_fourier_freqs,
+        )
+        self.conflict_cell_stem = MultiScaleBasisEncoder(
+            CONFLICT_CELL_EDGE_DIM,
             spec.d_edge,
             n_rbf=spec.n_rbf,
             n_fourier_freqs=spec.n_fourier_freqs,
@@ -655,26 +672,27 @@ class STGraphTransformerDBN(nn.Module):
         self.final_norm_c = RMSNorm(spec.d_model)
         self.final_norm_e = RMSNorm(spec.d_edge)
 
-        # Node heads: [delta_r, leak_logit, persist_logit, spill_logit, expected_delay_raw]
+        # Node heads: [delta_r, leak_logit, persist_logit, spill_logit, expected_delay_raw,
+        #              weaving_offset_raw, clearance_logit]
         self.node_head_mlp = nn.Sequential(
             nn.Linear(spec.d_model, spec.d_model),
             nn.SiLU(),
-            nn.Linear(spec.d_model, 5),
+            nn.Linear(spec.d_model, 7),
         )
-        # Initialize node head biases for physically sensible initial regime before training:
-        # delta_r ~ 0, leak ~ 0.08, persist ~ 0.45, spill ~ 0.50, expected_delay ~ 1.0s
         with torch.no_grad():
             nn.init.normal_(self.node_head_mlp[-1].weight, mean=0.0, std=0.01)
-            self.node_head_mlp[-1].bias.copy_(torch.tensor([0.0, -2.1, -0.2, 0.0, 0.5], dtype=torch.float32))
+            self.node_head_mlp[-1].bias.copy_(
+                torch.tensor([0.0, -2.1, -0.2, 0.0, 0.5, 0.0, 0.6], dtype=torch.float32)
+            )
 
-        # Node-first factorized Edge Head: combines h_V[src], h_V[dst], and h_E -> [edge_logit, kappa, gamma]
+        # Node-first factorized Edge Head: [edge_logit, kappa_raw, gamma_raw, headway_raw]
         self.edge_head_src = nn.Linear(spec.d_model, spec.d_edge, bias=False)
         self.edge_head_dst = nn.Linear(spec.d_model, spec.d_edge, bias=False)
         self.edge_head_e = nn.Linear(spec.d_edge, spec.d_edge)
-        self.edge_head_out = nn.Linear(spec.d_edge, 3)
+        self.edge_head_out = nn.Linear(spec.d_edge, 4)
         with torch.no_grad():
             nn.init.normal_(self.edge_head_out.weight, mean=0.0, std=0.02)
-            self.edge_head_out.bias.copy_(torch.tensor([0.0, -0.4, 0.0], dtype=torch.float32))
+            self.edge_head_out.bias.copy_(torch.tensor([0.0, -0.4, 0.0, -1.4], dtype=torch.float32))
 
         # Learnable Markov edge prior log-odds blend weight (> 0 via softplus; init ~ 0.75)
         self.raw_prior_blend = nn.Parameter(
@@ -712,6 +730,7 @@ class STGraphTransformerDBN(nn.Module):
         corridor_ids: tuple[str, ...],
         sim_time: float,
         dt: float,
+        weaving_offset_max_s: float | None = None,
         prev_memory: TorchTemporalMemory | DBNTemporalMemory | None = None,
         veh_curr_idx: Tensor | None = None,
         veh_prev_idx: Tensor | None = None,
@@ -761,7 +780,6 @@ class STGraphTransformerDBN(nn.Module):
             else float(dt)
         )
 
-        # Build canonical candidate edge keys (src_id, dst_id) only when online dict alignment needs them
         if e_cand > 0 and not skip_edge_keys:
             src_cpu = edge_index[0].detach().cpu().tolist()
             dst_cpu = edge_index[1].detach().cpu().tolist()
@@ -771,13 +789,14 @@ class STGraphTransformerDBN(nn.Module):
         else:
             edge_keys = ()
 
-        # 1. Encode continuous & relational stems
+        # 1. Encode continuous, relational, & 2D conflict-cell stems
         stem_v = self.veh_stem(z_veh)
         stem_c = self.corridor_stem(z_corridor)
         if e_cand > 0:
             lin_part = self.edge_linear_embed(z_edge)
             st_part = self.edge_cont_stem(z_edge[:, SPATIOTEMP_EDGE_SLICE])
-            stem_e = F.silu(self.edge_stem_norm(lin_part + st_part))
+            cc_part = self.conflict_cell_stem(z_edge[:, CONFLICT_CELL_EDGE_SLICE])
+            stem_e = F.silu(self.edge_stem_norm(lin_part + st_part + cc_part))
         else:
             stem_e = z_edge.new_empty((0, self.d_edge))
         stem_cc = self.corridor_edge_stem(z_corridor_edge)
@@ -885,6 +904,7 @@ class STGraphTransformerDBN(nn.Module):
         ne_out = self.final_norm_e(h_e)
 
         # 4. Amortized Node Heads (promoted to FP32 so downstream log-odds/Noisy-OR/LBP are bf16-hazard-free)
+        w_max = float(self.weaving_offset_max_s if weaving_offset_max_s is None else weaving_offset_max_s)
         if n_v > 0:
             node_raw = self.node_head_mlp(nv_out).float()
             delta_r = 8.0 * torch.tanh(node_raw[:, 0] / 8.0)
@@ -893,6 +913,8 @@ class STGraphTransformerDBN(nn.Module):
             self_persist_prob = 0.05 + 0.90 * torch.sigmoid(node_raw[:, 2])
             spill_weight = 0.05 + 0.90 * torch.sigmoid(node_raw[:, 3])
             expected_delay_s = F.softplus(node_raw[:, 4])
+            weaving_arrival_offset_s = w_max * torch.tanh(node_raw[:, 5] / max(0.5 * w_max, 1.0))
+            clearance_logits = node_raw[:, 6]
         else:
             empty_n = torch.empty((0,), device=device, dtype=torch.float32)
             delta_r = empty_n
@@ -901,6 +923,8 @@ class STGraphTransformerDBN(nn.Module):
             self_persist_prob = empty_n
             spill_weight = empty_n
             expected_delay_s = empty_n
+            weaving_arrival_offset_s = empty_n
+            clearance_logits = empty_n
 
         # 5. Amortized Pairwise Edge Heads + Markov Prior Blending (promoted to FP32)
         if e_cand > 0:
@@ -918,11 +942,13 @@ class STGraphTransformerDBN(nn.Module):
             edge_logits = edge_raw[:, 0] + prior_weight * prior_logit
             kappa = 0.02 + 0.96 * torch.sigmoid(edge_raw[:, 1])
             gamma = 0.02 + 0.96 * torch.sigmoid(edge_raw[:, 2])
+            target_headway_s = 0.65 + 3.35 * torch.sigmoid(edge_raw[:, 3])
         else:
             empty_e = torch.empty((0,), device=device, dtype=torch.float32)
             edge_logits = empty_e
             kappa = empty_e
             gamma = empty_e
+            target_headway_s = empty_e
 
         # 6. Hybrid Physical + Neural Corridor Spillback Logits (promoted to FP32)
         if n_c > 0:
@@ -935,14 +961,15 @@ class STGraphTransformerDBN(nn.Module):
         else:
             corridor_spillback_logits = torch.empty((0,), device=device, dtype=torch.float32)
 
-        # Post-forward numerical guards
         if check_invariants:
             require_finite(precedence, "STGraphTransformerDBN.precedence")
             require_finite(edge_logits, "STGraphTransformerDBN.edge_logits")
             require_finite(corridor_spillback_logits, "STGraphTransformerDBN.corridor_spillback_logits")
             require_finite(expected_delay_s, "STGraphTransformerDBN.expected_delay_s")
+            require_finite(weaving_arrival_offset_s, "STGraphTransformerDBN.weaving_arrival_offset_s")
+            require_finite(clearance_logits, "STGraphTransformerDBN.clearance_logits")
+            require_finite(target_headway_s, "STGraphTransformerDBN.target_headway_s")
 
-        # Update stored hidden states in FP32 with post-transformer contextualized residuals for next tick
         next_mem = TorchTemporalMemory(
             sim_time=float(sim_time),
             veh_ids=veh_ids,
@@ -965,11 +992,15 @@ class STGraphTransformerDBN(nn.Module):
             gamma=gamma,
             corridor_spillback_logits=corridor_spillback_logits,
             next_memory=next_mem,
+            weaving_arrival_offset_s=weaving_arrival_offset_s,
+            clearance_logits=clearance_logits,
+            target_headway_s=target_headway_s,
         )
 
     def metadata_dict(self) -> dict[str, int | float | str]:
         """Return architecture metadata verified on checkpoint load."""
         return {
+            "schema_version": int(SCHEMA_VERSION),
             "preset_name": self.preset_name,
             "d_model": self.d_model,
             "d_edge": self.d_edge,
@@ -983,6 +1014,7 @@ class STGraphTransformerDBN(nn.Module):
             "edge_feature_dim": EDGE_FEATURE_DIM,
             "corridor_edge_feature_dim": CORRIDOR_EDGE_FEATURE_DIM,
             "prediction_horizon_s": self.prediction_horizon_s,
+            "weaving_offset_max_s": self.weaving_offset_max_s,
         }
 
     def verify_metadata(self, meta: dict[str, object]) -> None:
@@ -1009,9 +1041,13 @@ class STGraphTransformerDBN(nn.Module):
 
 
 __all__ = [
+    "CONFLICT_CELL_EDGE_DIM",
+    "CONFLICT_CELL_EDGE_SLICE",
     "ContinuousDecayGRU",
     "MultiScaleBasisEncoder",
     "RMSNorm",
+    "SPATIOTEMP_EDGE_DIM",
+    "SPATIOTEMP_EDGE_SLICE",
     "STGraphTransformerBlock",
     "STGraphTransformerDBN",
     "SwiGLU",

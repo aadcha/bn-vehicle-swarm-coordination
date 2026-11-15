@@ -9,15 +9,15 @@ control module.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
-from typing import Any
 
 import numpy as np
 
 from ..contracts import (
     GroundTruthStepRecord,
+    PedestrianRawTelemetry,
     RelationType,
     RoadTopology,
     SwarmBeliefState,
@@ -40,11 +40,29 @@ class StepSupervisionLabels:
     veh_ids: tuple[str, ...]
     corridor_ids: tuple[str, ...]
     candidate_edges: tuple[tuple[str, str, int], ...]
-    y_delay: np.ndarray          # float32 shape (N_t,) in {0.0, 1.0}
-    tau_delay_s: np.ndarray      # float32 shape (N_t,) in [0.0, H_p]
-    y_spillback: np.ndarray      # float32 shape (N_C,) in {0.0, 1.0}
-    y_edge: np.ndarray           # float32 shape (E_cand,) in {0.0, 1.0}
-    rank_pairs: np.ndarray       # int64 shape (M, 2) indices (winner_idx, loser_idx) into veh_ids
+    y_delay: np.ndarray                     # float32 shape (N_t,) in {0.0, 1.0}
+    tau_delay_s: np.ndarray                 # float32 shape (N_t,) in [0.0, H_p]
+    y_spillback: np.ndarray                 # float32 shape (N_C,) in {0.0, 1.0}
+    y_edge: np.ndarray                      # float32 shape (E_cand,) in {0.0, 1.0}
+    rank_pairs: np.ndarray                  # int64 shape (M, 2) indices (winner_idx, loser_idx) into veh_ids
+    y_weaving_offset_s: np.ndarray = None   # type: ignore[assignment]  # float32 shape (N_t,) in [-W_max, +W_max]
+    y_clearance: np.ndarray = None          # type: ignore[assignment]  # float32 shape (N_t,) in {0.0, 1.0}
+    y_target_headway_s: np.ndarray = None   # type: ignore[assignment]  # float32 shape (E_cand,) in [0.65, 4.00]
+
+    def __post_init__(self) -> None:
+        n_v = len(self.veh_ids)
+        n_e = len(self.candidate_edges)
+        if self.y_weaving_offset_s is None:
+            object.__setattr__(self, "y_weaving_offset_s", np.zeros((n_v,), dtype=np.float32))
+        if self.y_clearance is None:
+            default_cl = (
+                np.clip(1.0 - np.asarray(self.y_delay, dtype=np.float32), 0.0, 1.0)
+                if self.y_delay.shape == (n_v,)
+                else np.ones((n_v,), dtype=np.float32)
+            )
+            object.__setattr__(self, "y_clearance", default_cl)
+        if self.y_target_headway_s is None:
+            object.__setattr__(self, "y_target_headway_s", np.full((n_e,), 1.30, dtype=np.float32))
 
     def validate(self) -> None:
         """Enforce strict shape and finiteness invariants across all label arrays."""
@@ -56,10 +74,16 @@ class StepSupervisionLabels:
         require_shape(self.y_spillback, (n_c,), "StepSupervisionLabels.y_spillback")
         require_shape(self.y_edge, (n_e,), "StepSupervisionLabels.y_edge")
         require_shape(self.rank_pairs, (None, 2), "StepSupervisionLabels.rank_pairs")
+        require_shape(self.y_weaving_offset_s, (n_v,), "StepSupervisionLabels.y_weaving_offset_s")
+        require_shape(self.y_clearance, (n_v,), "StepSupervisionLabels.y_clearance")
+        require_shape(self.y_target_headway_s, (n_e,), "StepSupervisionLabels.y_target_headway_s")
         require_finite(self.y_delay, "StepSupervisionLabels.y_delay")
         require_finite(self.tau_delay_s, "StepSupervisionLabels.tau_delay_s")
         require_finite(self.y_spillback, "StepSupervisionLabels.y_spillback")
         require_finite(self.y_edge, "StepSupervisionLabels.y_edge")
+        require_finite(self.y_weaving_offset_s, "StepSupervisionLabels.y_weaving_offset_s")
+        require_finite(self.y_clearance, "StepSupervisionLabels.y_clearance")
+        require_finite(self.y_target_headway_s, "StepSupervisionLabels.y_target_headway_s")
 
 
 def _raw_corridor_and_pos(
@@ -99,6 +123,37 @@ def _realized_next_corridor(
     return None, None
 
 
+def _pedestrians_impeding_vehicle(
+    rv: VehicleRawTelemetry,
+    vb_corridor_id: str,
+    to_junction_id: str | None,
+    raw_peds: Sequence[PedestrianRawTelemetry],
+    topology: RoadTopology,
+) -> bool:
+    """Return True if a crosswalk or jaywalking pedestrian actively conflicts with ``rv``."""
+    if not raw_peds:
+        return False
+    vx, vy = rv.center_xy
+    for ped in raw_peds:
+        px, py = ped.center_xy
+        dist_m = math.hypot(px - vx, py - vy)
+        if ped.is_jaywalking and dist_m <= 14.0:
+            return True
+        if ped.crosswalk_id is not None and ped.crosswalk_id in topology.crosswalks:
+            cw = topology.crosswalks[ped.crosswalk_id]
+            cw_edge_cid = topology.edge_to_corridor.get(cw.edge_id)
+            cw_conflicts_corr = (
+                cw_edge_cid == vb_corridor_id
+                or any(tc_id == vb_corridor_id for tc_id, _ in cw.conflicting_turns)
+            )
+            if (cw.junction_id == to_junction_id or cw_conflicts_corr) and dist_m <= 18.0:
+                if ped.speed_mps >= 0.08 or dist_m <= 10.0:
+                    return True
+        elif dist_m <= 9.5 and ped.speed_mps >= 0.15:
+            return True
+    return False
+
+
 def compute_step_causal_labels(
     step_idx: int,
     belief_steps: Sequence[SwarmBeliefState],
@@ -110,11 +165,12 @@ def compute_step_causal_labels(
     veh_order: Sequence[str] | None = None,
     horizon_s: float = 6.0,
     delay_threshold_s: float = 1.5,
+    weaving_offset_max_s: float = 6.0,
     spillback_tail_m: float = 22.0,
     spillback_crawl_mps: float = 1.5,
     jam_spacing_m: float = 7.0,
 ) -> StepSupervisionLabels:
-    """Compute future-window ``[t, t + H_p]`` causal delay, spillback, edge, and precedence labels."""
+    """Compute future-window ``[t, t + H_p]`` causal delay, spillback, 2D weaving, clearance, & edge labels."""
     if len(belief_steps) != len(gt_steps):
         raise ConfigValidationError(
             f"belief_steps ({len(belief_steps)}) and gt_steps ({len(gt_steps)}) length mismatch."
@@ -123,13 +179,16 @@ def compute_step_causal_labels(
         raise ConfigValidationError(
             f"step_idx={step_idx} out of range [0, {len(belief_steps)})."
         )
-    if horizon_s <= 0.0 or delay_threshold_s <= 0.0:
-        raise ConfigValidationError("horizon_s and delay_threshold_s must be positive.")
+    if horizon_s <= 0.0 or delay_threshold_s <= 0.0 or weaving_offset_max_s <= 0.0:
+        raise ConfigValidationError(
+            "horizon_s, delay_threshold_s, and weaving_offset_max_s must be positive."
+        )
 
     b_now = belief_steps[step_idx]
     gt_now = gt_steps[step_idx]
     t0 = float(b_now.sim_time)
     t_limit = t0 + float(horizon_s) + 1e-6
+    w_max = float(weaving_offset_max_s)
 
     # Collect window indices w in [t, t + H_p]
     win_indices: list[int] = []
@@ -154,18 +213,23 @@ def compute_step_causal_labels(
         {rv.veh_id: rv for rv in gt_steps[w].raw_vehicles} for w in win_indices
     ]
     now_raw_map = gt_by_step_veh[0]
+    grip_mu_now = max(0.20, float(getattr(gt_now, "grip_mu", b_now.grip_mu)))
+    friction_scale = min(2.2, 0.85 / grip_mu_now)
 
     # -------------------------------------------------------------------------
-    # 1. Per-Vehicle Continuous Delay tau_delay_s & Binary Delay Onset y_delay
+    # 1. Per-Vehicle Delay, Nonstop Clearance, & Continuous Weaving Offset
     # -------------------------------------------------------------------------
     n_v = len(ordered_vehs)
     tau_delay_s = np.zeros((n_v,), dtype=np.float32)
     y_delay = np.zeros((n_v,), dtype=np.float32)
+    y_weaving_offset_s = np.zeros((n_v,), dtype=np.float32)
+    y_clearance = np.ones((n_v,), dtype=np.float32)
 
-    # Track junction entry timestamps per vehicle inside [t, t + H_p] for conflict precedence
     junction_entry_time: dict[str, tuple[str, float]] = {}
+    junction_entry_speed: dict[str, float] = {}
     decel_triggered: dict[str, bool] = {}
     min_speed_in_win: dict[str, float] = {}
+    ped_impeded_in_win: dict[str, bool] = {}
 
     for idx, vid in enumerate(ordered_vehs):
         vb = b_now.vehicles.get(vid)
@@ -173,22 +237,28 @@ def compute_step_causal_labels(
             raise ConfigValidationError(f"Vehicle {vid!r} not present in belief_steps[{step_idx}].")
         corr_spec = topology.corridors.get(vb.corridor_id)
         v_free = corr_spec.speed_limit_mps if corr_spec is not None else max(vb.mean_v_mps, 13.89)
+        to_junc = vb.in_junction_id or (corr_spec.to_junction if corr_spec is not None else None)
 
         rv_start = now_raw_map.get(vid)
         if rv_start is None:
-            # Vehicle exited on this boundary tick -> zero future delay
             tau_delay_s[idx] = 0.0
             y_delay[idx] = 0.0
+            y_weaving_offset_s[idx] = 0.0
+            y_clearance[idx] = 1.0
             decel_triggered[vid] = False
             min_speed_in_win[vid] = float(vb.mean_v_mps)
+            ped_impeded_in_win[vid] = False
             continue
 
+        cid_start, _ = _raw_corridor_and_pos(rv_start, topology)
         last_rv = rv_start
         last_sim_t = float(gt_steps[win_indices[0]].sim_time)
+        prev_sim_t = last_sim_t
         prev_xy = rv_start.center_xy
         dist_traveled = 0.0
         had_decel = rv_start.accel < -0.45
         v_min = float(rv_start.speed)
+        ped_conflict = False
 
         for local_k, w in enumerate(win_indices):
             rv_w = gt_by_step_veh[local_k].get(vid)
@@ -205,13 +275,26 @@ def compute_step_causal_labels(
                 had_decel = True
             if rv_w.speed < v_min:
                 v_min = float(rv_w.speed)
-            if rv_w.road_id.startswith(":") and vid not in junction_entry_time:
-                # Extract junction ID from SUMO internal edge `:J_id_...`
-                j_guess = vb.in_junction_id or (corr_spec.to_junction if corr_spec is not None else "")
-                junction_entry_time[vid] = (j_guess, sim_w)
+            if not ped_conflict and _pedestrians_impeding_vehicle(
+                rv_w, vb.corridor_id, to_junc, gt_steps[w].raw_pedestrians, topology
+            ):
+                ped_conflict = True
+            if vid not in junction_entry_time:
+                if rv_w.road_id.startswith(":"):
+                    j_guess = vb.in_junction_id or (corr_spec.to_junction if corr_spec is not None else "")
+                    junction_entry_time[vid] = (j_guess, sim_w)
+                    junction_entry_speed[vid] = float(max(rv_w.speed, 2.0))
+                elif cid_start is not None:
+                    cid_w, _ = _raw_corridor_and_pos(rv_w, topology)
+                    if cid_w is not None and cid_w != cid_start:
+                        j_guess = vb.in_junction_id or (corr_spec.to_junction if corr_spec is not None else "")
+                        junction_entry_time[vid] = (j_guess, 0.5 * (prev_sim_t + sim_w))
+                        junction_entry_speed[vid] = float(max(rv_w.speed, 2.0))
+            prev_sim_t = sim_w
 
         decel_triggered[vid] = had_decel
         min_speed_in_win[vid] = v_min
+        ped_impeded_in_win[vid] = ped_conflict
 
         dt_eff = max(0.0, last_sim_t - float(gt_steps[win_indices[0]].sim_time))
         delta_timeloss = max(0.0, float(last_rv.time_loss) - float(rv_start.time_loss))
@@ -220,20 +303,55 @@ def compute_step_causal_labels(
         tau_delay_s[idx] = float(realized_delay)
         y_delay[idx] = 1.0 if realized_delay >= delay_threshold_s else 0.0
 
+        crawl_thresh = min(2.2, max(1.2, 0.22 * v_free))
+        cleared_nonstop = (
+            v_min >= crawl_thresh
+            and realized_delay < delay_threshold_s
+            and not (ped_conflict and had_decel)
+        )
+        y_clearance[idx] = 1.0 if cleared_nonstop else 0.0
+
+        # Continuous causal arrival-time offset relative to free-flow ETA (positive = yield/hold, negative = advance)
+        if vid in junction_entry_time and not rv_start.road_id.startswith(":"):
+            realized_eta_s = max(0.0, junction_entry_time[vid][1] - t0)
+            eta_shift = realized_eta_s - float(vb.free_eta_s)
+            if realized_delay > 0.35:
+                offset_s = max(eta_shift, 0.85 * realized_delay)
+            else:
+                offset_s = eta_shift
+        elif rv_start.is_emergency and cleared_nonstop:
+            offset_s = -min(1.5, 0.20 * max(0.5, float(vb.free_eta_s)))
+        elif cleared_nonstop and rv_start.speed > 0.85 * v_free and realized_delay < 0.25:
+            offset_s = -min(1.2, max(0.0, (float(rv_start.speed) - 0.85 * v_free) * 0.25))
+        else:
+            offset_s = float(realized_delay) + (0.60 if ped_conflict else 0.0)
+
+        y_weaving_offset_s[idx] = float(np.clip(offset_s, -w_max, w_max))
+
     # -------------------------------------------------------------------------
-    # 2. Unified Corridor Spillback Labels y_spillback (`#13` §2)
+    # 2. Unified Corridor Spillback Labels y_spillback
     # -------------------------------------------------------------------------
     n_c = len(ordered_corridors)
     y_spillback = np.zeros((n_c,), dtype=np.float32)
     corr_to_cidx = {cid: i for i, cid in enumerate(ordered_corridors)}
 
-    # Also record which vehicles occupy upstream tail (<= 25m, speed < 2.0 m/s) of each corridor in window
     corridor_tail_halted_vehs: dict[str, set[str]] = {cid: set() for cid in ordered_corridors}
+    corridor_crosswalk_blocked: dict[str, bool] = {cid: False for cid in ordered_corridors}
 
-    for local_k, w in enumerate(win_indices):
+    for w in win_indices:
         b_w = belief_steps[w]
         counts_by_corr: dict[str, int] = {cid: 0 for cid in ordered_corridors}
         speeds_by_corr: dict[str, list[float]] = {cid: [] for cid in ordered_corridors}
+
+        for ped in gt_steps[w].raw_pedestrians:
+            if ped.crosswalk_id is not None and ped.crosswalk_id in topology.crosswalks:
+                cw_obj = topology.crosswalks[ped.crosswalk_id]
+                cw_cid = topology.edge_to_corridor.get(cw_obj.edge_id)
+                if cw_cid is not None and cw_cid in corridor_crosswalk_blocked:
+                    corridor_crosswalk_blocked[cw_cid] = True
+                for tc_id, _ in cw_obj.conflicting_turns:
+                    if tc_id in corridor_crosswalk_blocked:
+                        corridor_crosswalk_blocked[tc_id] = True
 
         for rv in gt_steps[w].raw_vehicles:
             cid, cpos = _raw_corridor_and_pos(rv, topology)
@@ -258,10 +376,11 @@ def compute_step_causal_labels(
                 y_spillback[cidx] = 1.0
 
     # -------------------------------------------------------------------------
-    # 3. Directed Causal Edge Labels y_edge & Precedence Pairs (j > i)
+    # 3. Directed Causal Edge Labels y_edge, Target Headways, & Precedence Pairs
     # -------------------------------------------------------------------------
     n_e = len(candidate_edges)
     y_edge = np.zeros((n_e,), dtype=np.float32)
+    y_target_headway_s = np.full((n_e,), 1.30, dtype=np.float32)
     normalized_cands: list[tuple[str, str, int]] = []
     positive_directed: set[tuple[int, int]] = set()
 
@@ -284,20 +403,35 @@ def compute_step_causal_labels(
         cid_src, pos_src = _raw_corridor_and_pos(rv_src, topology)
         cid_dst, pos_dst = _raw_corridor_and_pos(rv_dst, topology)
         is_causal = False
+        cross_sin = 0.0
+
+        len_bonus = max(0.0, (float(rv_src.length) - 4.5) * 0.08)
+        human_bonus = 0.35 if (not rv_src.is_autonomous or not rv_dst.is_autonomous) else 0.0
+        emerg_bonus = 0.60 if rv_src.is_emergency else 0.0
 
         if rel == int(RelationType.SAME_CORRIDOR):
             if cid_src is not None and cid_src == cid_dst and pos_src > pos_dst:
                 gap_m = pos_src - pos_dst - 0.5 * (rv_src.length + rv_dst.length)
                 same_or_adj_lane = abs(rv_src.lane_index - rv_dst.lane_index) <= 1
-                headway_thresh = max(14.0, 2.5 * max(float(rv_dst.speed), 1.0))
+                human_mult = 1.25 if not rv_src.is_autonomous else 1.0
+                headway_thresh = human_mult * max(14.0, 2.5 * max(float(rv_dst.speed), 1.0)) * min(1.4, friction_scale)
                 spec = topology.corridors[cid_src]
                 dst_impeded = (
                     decel_triggered.get(dst_id, False)
                     or min_speed_in_win.get(dst_id, rv_dst.speed) < 0.75 * spec.speed_limit_mps
                     or tau_delay_s[dst_i] >= 0.75
+                    or ped_impeded_in_win.get(dst_id, False)
                 )
                 if same_or_adj_lane and gap_m <= headway_thresh and dst_impeded:
                     is_causal = True
+            elif (
+                cid_src is not None
+                and cid_src == cid_dst
+                and rv_src.is_emergency
+                and not rv_dst.is_emergency
+                and abs(pos_src - pos_dst) <= 45.0
+            ):
+                is_causal = True
 
         elif rel == int(RelationType.SAME_JUNCTION_CONFLICT):
             spec_src = topology.corridors.get(cid_src) if cid_src is not None else None
@@ -305,6 +439,10 @@ def compute_step_causal_labels(
             j_src = vb_src.in_junction_id or (spec_src.to_junction if spec_src is not None else None)
             j_dst = vb_dst.in_junction_id or (spec_dst.to_junction if spec_dst is not None else None)
             if j_src is not None and j_src == j_dst and j_src in topology.junctions:
+                jspec = topology.junctions[j_src]
+                j_mode = b_now.junction_control_modes.get(j_src, jspec.control_mode)
+                is_unregulated = j_mode == "unregulated" or jspec.tls_id is None
+
                 out_src, opt_src = (
                     _realized_next_corridor(rv_src, cid_src, topology)
                     if spec_src is not None and spec_src.to_junction == j_src
@@ -315,28 +453,91 @@ def compute_step_causal_labels(
                     if spec_dst is not None and spec_dst.to_junction == j_src
                     else (cid_dst, None)
                 )
-                paths_conflict = False
-                if opt_src is not None and opt_dst is not None:
-                    paths_conflict = topology.turn_conflict(j_src, opt_src, opt_dst) or (out_src == out_dst)
-                elif out_src is not None and out_src == out_dst:
-                    paths_conflict = True
-                elif rv_src.road_id.startswith(":") or vb_src.in_junction_id == j_src:
-                    paths_conflict = True
+
+                cell = (
+                    topology.find_conflict_cell(
+                        j_src,
+                        (cid_src, opt_src.turn_idx),
+                        (cid_dst, opt_dst.turn_idx),
+                    )
+                    if (cid_src is not None and opt_src is not None and cid_dst is not None and opt_dst is not None)
+                    else None
+                )
+                if cell is not None:
+                    cross_sin = abs(math.sin(float(cell.crossing_angle_rad)))
+                else:
+                    cross_sin = 0.65
+
+                paths_conflict = cell is not None
+                if not paths_conflict:
+                    if opt_src is not None and opt_dst is not None:
+                        paths_conflict = topology.turn_conflict(j_src, opt_src, opt_dst) or (out_src == out_dst)
+                    elif out_src is not None and out_src == out_dst:
+                        paths_conflict = True
+                    elif rv_src.road_id.startswith(":") or vb_src.in_junction_id == j_src:
+                        paths_conflict = True
 
                 if paths_conflict:
-                    ent_src = junction_entry_time.get(src_id, (j_src, t0 + vb_src.free_eta_s))[1]
-                    ent_dst = junction_entry_time.get(dst_id, (j_dst, t0 + vb_dst.free_eta_s))[1]
-                    if ent_src <= ent_dst + 0.25 and abs(ent_dst - ent_src) <= 4.0:
-                        if decel_triggered.get(dst_id, False) or tau_delay_s[dst_i] >= 0.6 or vb_dst.free_eta_s <= 8.0:
+                    ent_src = junction_entry_time.get(
+                        src_id,
+                        (j_src, t0 + float(vb_src.free_eta_s) + float(tau_delay_s[src_i])),
+                    )[1]
+                    ent_dst = junction_entry_time.get(
+                        dst_id,
+                        (j_dst, t0 + float(vb_dst.free_eta_s) + float(tau_delay_s[dst_i])),
+                    )[1]
+                    if cell is not None:
+                        v_s_in = junction_entry_speed.get(src_id, max(float(vb_src.mean_v_mps), 3.0))
+                        v_d_in = junction_entry_speed.get(dst_id, max(float(vb_dst.mean_v_mps), 3.0))
+                        t_conf_src = ent_src + float(cell.s_a_in_m) / v_s_in
+                        t_conf_dst = ent_dst + float(cell.s_b_in_m) / v_d_in
+                    else:
+                        t_conf_src = ent_src
+                        t_conf_dst = ent_dst
+
+                    gap_limit_s = 5.5 if is_unregulated else 4.0
+                    src_leads = (t_conf_src < t_conf_dst - 1e-4) or (
+                        abs(t_conf_src - t_conf_dst) <= 1e-4
+                        and (float(vb_src.free_eta_s), src_id) < (float(vb_dst.free_eta_s), dst_id)
+                    )
+
+                    if rv_src.is_emergency and not rv_dst.is_emergency:
+                        if vb_src.free_eta_s <= 14.0 and vb_dst.free_eta_s <= 14.0:
+                            is_causal = True
+                    elif rv_dst.is_emergency and not rv_src.is_emergency:
+                        is_causal = False
+                    elif (
+                        not rv_src.is_autonomous
+                        and rv_dst.is_autonomous
+                        and src_leads
+                        and abs(t_conf_dst - t_conf_src) <= 5.5
+                        and vb_dst.free_eta_s <= 9.0
+                    ):
+                        is_causal = True
+                    elif src_leads and abs(t_conf_dst - t_conf_src) <= gap_limit_s:
+                        if (
+                            decel_triggered.get(dst_id, False)
+                            or tau_delay_s[dst_i] >= (0.45 if is_unregulated else 0.60)
+                            or (rv_dst.is_autonomous and vb_dst.free_eta_s <= (9.5 if is_unregulated else 8.0))
+                        ):
                             is_causal = True
 
         elif rel == int(RelationType.DOWNSTREAM_SPILLBACK):
             out_dst, _ = _realized_next_corridor(rv_dst, cid_dst, topology)
-            effective_targets = {out_dst} if out_dst is not None else set(
-                opt.to_corridor for opt in topology.corridors[vb_dst.corridor_id].turn_options
+            effective_targets = (
+                {out_dst}
+                if out_dst is not None
+                else {opt.to_corridor for opt in topology.corridors[vb_dst.corridor_id].turn_options}
             )
-            if cid_src in effective_targets and src_id in corridor_tail_halted_vehs.get(cid_src, set()):
-                if vb_dst.free_eta_s <= 10.0 and (decel_triggered.get(dst_id, False) or tau_delay_s[dst_i] >= 0.75):
+            downstream_blocked = (
+                cid_src in effective_targets
+                and (
+                    src_id in corridor_tail_halted_vehs.get(cid_src, set())
+                    or (corridor_crosswalk_blocked.get(cid_src, False) and rv_src.speed < 2.2)
+                )
+            )
+            if downstream_blocked and vb_dst.free_eta_s <= 10.0:
+                if decel_triggered.get(dst_id, False) or tau_delay_s[dst_i] >= 0.75:
                     is_causal = True
 
         elif rel == int(RelationType.UPSTREAM_FEEDER):
@@ -344,6 +545,9 @@ def compute_step_causal_labels(
             if out_src is not None and out_src == cid_dst:
                 if vb_src.free_eta_s <= 6.0 and pos_dst <= 45.0:
                     is_causal = True
+
+        base_hw = (1.10 + 0.30 * cross_sin) * friction_scale + len_bonus + human_bonus + emerg_bonus
+        y_target_headway_s[e_idx] = float(np.clip(base_hw, 0.65, 4.00))
 
         if is_causal:
             y_edge[e_idx] = 1.0
@@ -369,6 +573,9 @@ def compute_step_causal_labels(
         y_spillback=y_spillback,
         y_edge=y_edge,
         rank_pairs=rank_pairs,
+        y_weaving_offset_s=y_weaving_offset_s,
+        y_clearance=y_clearance,
+        y_target_headway_s=y_target_headway_s,
     )
     out.validate()
     return out
@@ -384,6 +591,7 @@ def compute_episode_causal_labels(
     veh_orders_by_step: Sequence[Sequence[str]] | None = None,
     horizon_s: float = 6.0,
     delay_threshold_s: float = 1.5,
+    weaving_offset_max_s: float = 6.0,
     spillback_tail_m: float = 22.0,
     spillback_crawl_mps: float = 1.5,
 ) -> list[StepSupervisionLabels]:
@@ -409,6 +617,7 @@ def compute_episode_causal_labels(
             veh_order=veh_orders_by_step[t] if veh_orders_by_step is not None else None,
             horizon_s=horizon_s,
             delay_threshold_s=delay_threshold_s,
+            weaving_offset_max_s=weaving_offset_max_s,
             spillback_tail_m=spillback_tail_m,
             spillback_crawl_mps=spillback_crawl_mps,
         )

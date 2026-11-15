@@ -1,7 +1,7 @@
 """Publication-grade paired bootstrap 95% CIs and Holm-Bonferroni Wilcoxon hypothesis testing.
 
-Implements exact paired seed-level comparisons across scenarios, controllers, and surgical
-ablations without normal-distribution small-sample approximations:
+Implements exact paired seed-level comparisons across multi-city scenarios, traffic regimes,
+controllers, and surgical ablations without normal-distribution small-sample approximations:
 - 10,000-resample paired percentile bootstrap 95% confidence intervals on means and mean differences.
 - Exact two-sided Wilcoxon signed-rank p-values (handling zero-difference ties deterministically).
 - Step-down Holm-Bonferroni family-wise error rate adjustment across all baselines per scenario/metric.
@@ -20,7 +20,7 @@ from ..contracts import EpisodeMetrics
 from ..logging_utils import ConfigValidationError, NumericalInvariantError, require_finite
 
 # True => smaller value is better (e.g., delay, stops, spillback, CO2, braking, collisions).
-# False => larger value is better (e.g., throughput, completion rate, V2X efficiency).
+# False => larger value is better (e.g., throughput, completion rate, weaving nonstop rate).
 METRIC_LOWER_IS_BETTER: Final[dict[str, bool]] = {
     "cohort_mean_total_delay_s": True,
     "cohort_p95_total_delay_s": True,
@@ -46,6 +46,16 @@ METRIC_LOWER_IS_BETTER: Final[dict[str, bool]] = {
     "mean_dbn_inference_latency_ms": True,
     "mean_control_latency_ms": True,
     "edge_churn_hamming_rate": True,
+    "av_mean_total_delay_s": True,
+    "human_mean_total_delay_s": True,
+    "emergency_mean_total_delay_s": True,
+    "pedestrian_mean_waiting_time_s": True,
+    "pedestrian_mean_time_loss_s": True,
+    "pedestrian_near_miss_count": True,
+    "pedestrian_collision_count": True,
+    "weaving_nonstop_traversal_rate": False,
+    "mean_junction_crossing_speed_mps": False,
+    "cbf_clamp_count": True,
 }
 
 DEFAULT_SUMMARY_METRICS: Final[tuple[str, ...]] = (
@@ -65,6 +75,12 @@ DEFAULT_SUMMARY_METRICS: Final[tuple[str, ...]] = (
     "v2x_delivery_efficiency",
     "edge_churn_hamming_rate",
     "mean_dbn_update_latency_ms",
+    "av_mean_total_delay_s",
+    "human_mean_total_delay_s",
+    "pedestrian_mean_waiting_time_s",
+    "pedestrian_collision_count",
+    "weaving_nonstop_traversal_rate",
+    "cbf_clamp_count",
 )
 
 
@@ -185,6 +201,15 @@ def compute_paired_statistics(
     rows = [_as_row_dict(ep) for ep in episodes]
     rng = np.random.default_rng(rng_seed)
 
+    # Filter default metrics to keys present across all rows when custom dicts omit optional columns
+    effective_metrics = [m for m in metrics if all(m in r for r in rows)]
+    if not effective_metrics:
+        missing = [m for m in metrics if any(m not in r for r in rows)]
+        raise ConfigValidationError(
+            f"Episode rows missing requested summary metrics: {missing}.",
+            context={"missing_metrics": missing},
+        )
+
     # Group strictly by scenario_id -> policy_name -> seed -> row
     grouped: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
     for row in rows:
@@ -211,7 +236,7 @@ def compute_paired_statistics(
             seed_map = pol_map[pol_name]
             ordered_seeds = sorted(seed_map)
             metric_stats: dict[str, Any] = {}
-            for m_name in metrics:
+            for m_name in effective_metrics:
                 vals = np.asarray([float(seed_map[s][m_name]) for s in ordered_seeds], dtype=np.float64)
                 require_finite(vals, f"{scen_id}.{pol_name}.{m_name}")
                 mean_v, ci_lo, ci_hi = bootstrap_mean_ci(vals, n_resamples=n_resamples, alpha=alpha, rng=rng)
@@ -253,7 +278,7 @@ def compute_paired_statistics(
                     )
                 paired_vs_baselines[base_pol] = {}
 
-            for m_name in metrics:
+            for m_name in effective_metrics:
                 lower_better = METRIC_LOWER_IS_BETTER.get(m_name, True)
                 ref_vals = np.asarray([float(ref_seeds_map[s][m_name]) for s in ref_seeds], dtype=np.float64)
                 raw_pvals: list[float] = []
@@ -309,7 +334,10 @@ def compute_paired_statistics(
                     entry["significance_stars"] = significance_stars(p_adj)
                     paired_vs_baselines[base_pol][m_name] = entry
 
+        sample_row = next(iter(next(iter(pol_map.values())).values()))
         scenarios_out[scen_id] = {
+            "traffic_regime": sample_row.get("traffic_regime", "pure_av_no_peds"),
+            "junction_control_mode": sample_row.get("junction_control_mode", "regulated"),
             "policies": policy_summaries,
             "paired_comparisons": paired_vs_baselines,
         }
@@ -318,7 +346,7 @@ def compute_paired_statistics(
         "reference_policy": reference_policy,
         "bootstrap_resamples": n_resamples,
         "alpha": alpha,
-        "metrics": list(metrics),
+        "metrics": list(effective_metrics),
         "scenarios": scenarios_out,
     }
 

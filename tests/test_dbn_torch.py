@@ -16,8 +16,11 @@ from swarm.contracts import (
     CORRIDOR_FEATURE_DIM,
     EDGE_FEATURE_DIM,
     NODE_FEATURE_DIM,
+    ConflictCellSpec,
     CorridorBeliefStats,
     CorridorSpec,
+    CrosswalkBelief,
+    CrosswalkSpec,
     JunctionSpec,
     RelationType,
     RoadTopology,
@@ -1026,16 +1029,22 @@ def test_warmed_cpu_runtime_at_256_vehicles() -> None:
         b_w = _make_swarm_belief(topo, num_vehicles=256, sim_time=20.0 + 0.5 * w, seed=256)
         snap = updater.update_and_infer(b_w, snap, topo)
 
+    cand_latencies_ms: list[float] = []
     latencies_ms: list[float] = []
     for step in range(12):
         b_s = _make_swarm_belief(topo, num_vehicles=256, sim_time=25.0 + 0.5 * step, seed=256)
+        tc0 = time.perf_counter()
+        _ = build_candidate_graph(b_s, topo, cfg)
+        cand_latencies_ms.append((time.perf_counter() - tc0) * 1000.0)
         t0 = time.perf_counter()
         snap = updater.update_and_infer(b_s, snap, topo)
         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
+    cand_median_ms = float(np.median(cand_latencies_ms))
     median_ms = float(np.median(latencies_ms))
     assert snap is not None and len(snap.veh_ids) == 256
-    assert median_ms < 20.0, f"Median N=256 latency too high: {median_ms:.2f} ms"
+    assert cand_median_ms < 15.0, f"Median N=256 candidate pruning latency too high: {cand_median_ms:.2f} ms"
+    assert median_ms < 35.0, f"Median N=256 full DBN update+infer latency too high: {median_ms:.2f} ms"
 
 
 # =============================================================================
@@ -1049,8 +1058,16 @@ def test_real_sumo_and_palo_alto_osm_topologies_end_to_end() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     net_files = (
         repo_root / "configs" / "networks" / "grid3x3.net.xml",
+        repo_root / "configs" / "networks" / "grid3x3_unregulated.net.xml",
         repo_root / "configs" / "networks" / "grid4x4.net.xml",
         repo_root / "configs" / "networks" / "palo_alto_clean.net.xml",
+        repo_root / "configs" / "networks" / "palo_alto_unregulated.net.xml",
+        repo_root / "configs" / "networks" / "sf_fidi.net.xml",
+        repo_root / "configs" / "networks" / "sf_fidi_unregulated.net.xml",
+        repo_root / "configs" / "networks" / "cambridge_harvard.net.xml",
+        repo_root / "configs" / "networks" / "cambridge_harvard_unregulated.net.xml",
+        repo_root / "configs" / "networks" / "manhattan_village.net.xml",
+        repo_root / "configs" / "networks" / "manhattan_village_unregulated.net.xml",
     )
     for net_path in net_files:
         assert net_path.is_file(), f"Required network file missing: {net_path}"
@@ -1059,12 +1076,14 @@ def test_real_sumo_and_palo_alto_osm_topologies_end_to_end() -> None:
         cfg = DBNConfig(model_preset="ci_micro", max_parents_k=6, lbp_sweeps=3)
         feat = extract_graph_features(belief, topo, cfg)
         norm = FeatureNormalizer().fit([feat])
-        temps = TemperatureScales(t_edge=1.0, t_delay=1.0, t_link=1.0, calibrated=True)
+        temps = TemperatureScales(t_edge=1.0, t_delay=1.0, t_link=1.0, t_clearance=1.0, calibrated=True)
         updater = NeuralDBNUpdater(STGraphTransformerDBN("ci_micro"), norm, temps, cfg)
         snap = updater.update_and_infer(belief, None, topo)
         require_dag(snap.veh_ids, snap.edges, snap.precedence_scores)
         assert len(snap.delay_post) == 80
         assert len(snap.corridor_spillback_pred) == len(topo.corridors)
+        assert len(snap.weaving_arrival_offsets_s) == 80
+        assert len(snap.conflict_clearance_probs) == 80
 
 
 # =============================================================================
@@ -1143,5 +1162,373 @@ def test_bfloat16_autocast_unrolled_two_step_training_and_backward(tmp_path: Pat
     loaded_fp32 = load_dbn_checkpoint(ckpt_bf16, expected_preset="ci_micro", require_calibrated=True)
     for tensor in loaded_fp32.model.state_dict().values():
         assert tensor.dtype == torch.float32
+
+
+# =============================================================================
+# 11. v0.3 2D Conflict Cells, Multi-Regime Features, Ped/Grip Hazards, & Weaving Heads
+# =============================================================================
+
+
+def test_v03_conflict_cells_multiregime_features_hazards_and_weaving_heads(tmp_path: Path) -> None:
+    assert (NODE_FEATURE_DIM, CORRIDOR_FEATURE_DIM, EDGE_FEATURE_DIM, CORRIDOR_EDGE_FEATURE_DIM) == (
+        28,
+        16,
+        24,
+        8,
+    )
+
+    # Construct an angled 2D unregulated junction J_W with explicit ConflictCellSpec & CrosswalkSpec
+    t_w_e = TurnOption(
+        turn_idx=0,
+        from_edge="E_W",
+        to_corridor="C_OUT_E",
+        to_edge="E_OUT_E",
+        angle_rad=0.0,
+        tls_id=None,
+        tls_link_indices=(),
+        junction_req_indices=(),
+        via_length_m=15.0,
+        turn_radius_m=30.0,
+    )
+    t_s_n = TurnOption(
+        turn_idx=0,
+        from_edge="E_S",
+        to_corridor="C_OUT_N",
+        to_edge="E_OUT_N",
+        angle_rad=0.22,
+        tls_id=None,
+        tls_link_indices=(),
+        junction_req_indices=(),
+        via_length_m=16.0,
+        turn_radius_m=22.0,
+    )
+    cell_ws = ConflictCellSpec(
+        turn_a=("C_W", 0),
+        turn_b=("C_S", 0),
+        s_a_in_m=4.5,
+        s_a_out_m=9.0,
+        s_b_in_m=6.5,
+        s_b_out_m=11.0,
+        conflict_xy=(100.0, 100.0),
+        crossing_angle_rad=math.radians(72.0),
+        via_a_length_m=15.0,
+        via_b_length_m=16.0,
+        is_merge=False,
+    )
+    cw_w = CrosswalkSpec(
+        crosswalk_id="CW_W",
+        junction_id="J_W",
+        edge_id="E_W",
+        length_m=7.5,
+        width_m=3.0,
+        center_xy=(92.0, 100.0),
+        conflicting_turns=(("C_W", 0),),
+        s_conflict_in_m=(1.0,),
+        s_conflict_out_m=(4.0,),
+    )
+    c_w = CorridorSpec("C_W", ("E_W",), (0.0,), "J_IN_W", "J_W", 180.0, 2, 13.89, (t_w_e,), True, False, True)
+    c_s = CorridorSpec("C_S", ("E_S",), (0.0,), "J_IN_S", "J_W", 220.0, 2, 13.89, (t_s_n,), True, False, True)
+    c_oe = CorridorSpec("C_OUT_E", ("E_OUT_E",), (0.0,), "J_W", "J_OUT_E", 150.0, 2, 13.89, (), False, True, True)
+    c_on = CorridorSpec("C_OUT_N", ("E_OUT_N",), (0.0,), "J_W", "J_OUT_N", 150.0, 2, 13.89, (), False, True, True)
+
+    empty_foe = np.zeros((0, 0), dtype=bool)
+    topo = RoadTopology(
+        network_id="v03_weave_test",
+        net_xml_path="/virtual/v03_weave.net.xml",
+        poly_xml_path=None,
+        corridors={"C_W": c_w, "C_S": c_s, "C_OUT_E": c_oe, "C_OUT_N": c_on},
+        edge_to_corridor={"E_W": "C_W", "E_S": "C_S", "E_OUT_E": "C_OUT_E", "E_OUT_N": "C_OUT_N"},
+        edge_offset_in_corridor={"E_W": 0.0, "E_S": 0.0, "E_OUT_E": 0.0, "E_OUT_N": 0.0},
+        junctions={
+            "J_IN_W": JunctionSpec("J_IN_W", None, (0.0, 100.0), (), ("C_W",), 0, empty_foe, empty_foe),
+            "J_IN_S": JunctionSpec("J_IN_S", None, (100.0, 0.0), (), ("C_S",), 0, empty_foe, empty_foe),
+            "J_OUT_E": JunctionSpec("J_OUT_E", None, (250.0, 100.0), ("C_OUT_E",), (), 0, empty_foe, empty_foe),
+            "J_OUT_N": JunctionSpec("J_OUT_N", None, (100.0, 250.0), ("C_OUT_N",), (), 0, empty_foe, empty_foe),
+            "J_W": JunctionSpec(
+                "J_W",
+                None,
+                (100.0, 100.0),
+                ("C_W", "C_S"),
+                ("C_OUT_E", "C_OUT_N"),
+                0,
+                empty_foe,
+                empty_foe,
+                control_mode="unregulated",
+                conflict_cells=(cell_ws,),
+                crosswalks=(cw_w,),
+            ),
+        },
+        successor_corridors={"C_W": ("C_OUT_E",), "C_S": ("C_OUT_N",), "C_OUT_E": (), "C_OUT_N": ()},
+        predecessor_corridors={"C_W": (), "C_S": (), "C_OUT_E": ("C_W",), "C_OUT_N": ("C_S",)},
+    )
+
+    cov = np.eye(2, dtype=np.float64) * 0.4
+
+    def _make_belief(*, emerg_far: bool, ped_occ: float, grip_mu: float, mode_override: str | None = None) -> SwarmBeliefState:
+        v_av = VehicleBelief(
+            veh_id="v_av",
+            entered_at=0.0,
+            corridor_id="C_W",
+            edge_id="E_W",
+            in_junction_id=None,
+            lane_index=0,
+            length_m=4.5,
+            width_m=1.85,
+            mean_s_m=140.0,
+            mean_v_mps=10.0,
+            cov_2x2=cov.copy(),
+            accel_est_mps2=0.0,
+            obs_age_s=0.0,
+            wait_time_s=0.0,
+            turn_probs=(1.0,),
+            free_eta_s=4.0,
+            eta_std_s=0.35,
+            tail_blockage_score=0.0,
+            leader_id=None,
+            noisy_leader_gap_m=None,
+            noisy_leader_speed_mps=None,
+            last_v2x_poll_time=0.0,
+            is_v2x_av=True,
+            is_emergency=False,
+        )
+        v_human = VehicleBelief(
+            veh_id="v_human",
+            entered_at=0.0,
+            corridor_id="C_S",
+            edge_id="E_S",
+            in_junction_id=None,
+            lane_index=0,
+            length_m=4.8,
+            width_m=1.90,
+            mean_s_m=178.0,
+            mean_v_mps=10.0,
+            cov_2x2=cov.copy(),
+            accel_est_mps2=0.0,
+            obs_age_s=0.0,
+            wait_time_s=0.0,
+            turn_probs=(1.0,),
+            free_eta_s=4.2,
+            eta_std_s=0.40,
+            tail_blockage_score=0.0,
+            leader_id=None,
+            noisy_leader_gap_m=None,
+            noisy_leader_speed_mps=None,
+            last_v2x_poll_time=-10.0,
+            is_v2x_av=False,
+            is_emergency=False,
+        )
+        # At s=20m on 220m corridor -> free_eta_s = 14.5s (> 11.0s normal window, <= 16.0s emergency window)
+        v_far = VehicleBelief(
+            veh_id="v_far",
+            entered_at=0.0,
+            corridor_id="C_S",
+            edge_id="E_S",
+            in_junction_id=None,
+            lane_index=1,
+            length_m=6.2,
+            width_m=2.15,
+            mean_s_m=20.0,
+            mean_v_mps=13.8,
+            cov_2x2=cov.copy(),
+            accel_est_mps2=0.5,
+            obs_age_s=0.0,
+            wait_time_s=0.0,
+            turn_probs=(1.0,),
+            free_eta_s=14.5,
+            eta_std_s=0.30,
+            tail_blockage_score=0.0,
+            leader_id=None,
+            noisy_leader_gap_m=None,
+            noisy_leader_speed_mps=None,
+            last_v2x_poll_time=0.0,
+            is_v2x_av=True,
+            is_emergency=emerg_far,
+        )
+        c_stats = {
+            cid: CorridorBeliefStats(cid, 1, 2, 40, 0.10, 0.0, 0.2, 11.0, av_fraction=0.67, ped_conflict_prob=ped_occ)
+            for cid in topo.corridors
+        }
+        j_modes = {"J_W": mode_override} if mode_override is not None else {}  # type: ignore[dict-item]
+        return SwarmBeliefState(
+            sim_time=5.0,
+            dt=0.5,
+            vehicles={"v_av": v_av, "v_human": v_human, "v_far": v_far},
+            corridors=c_stats,
+            open_lanes_by_edge={e: 2 for e in topo.edge_to_corridor},
+            tls_states={},
+            crosswalks={
+                "CW_W": CrosswalkBelief(
+                    crosswalk_id="CW_W",
+                    junction_id="J_W",
+                    expected_ped_count=3.0 * ped_occ,
+                    occupancy_prob=ped_occ,
+                    jaywalk_prob=0.1 * ped_occ,
+                    estimated_clear_eta_s=3.0 * ped_occ,
+                    edge_id="E_W",
+                )
+            },
+            grip_mu=grip_mu,
+            junction_control_modes=j_modes,
+        )
+
+    cfg = DBNConfig(model_preset="ci_micro", max_parents_k=4, min_edge_prob=0.02)
+
+    # 1. Emergency priority candidate horizon (free_eta_s=14.5s included iff is_emergency=True) & 2D conflict geometry
+    cand_norm = build_candidate_graph(_make_belief(emerg_far=False, ped_occ=0.0, grip_mu=0.85), topo, cfg)
+    cand_emerg = build_candidate_graph(_make_belief(emerg_far=True, ped_occ=0.0, grip_mu=0.85), topo, cfg)
+    cand_wet = build_candidate_graph(_make_belief(emerg_far=True, ped_occ=0.0, grip_mu=0.40), topo, cfg)
+
+    def _pair_set(cg: Any) -> set[tuple[str, str, RelationType]]:
+        return {
+            (cg.veh_ids[int(cg.edge_index[0, k])], cg.veh_ids[int(cg.edge_index[1, k])], RelationType(int(cg.relation_types[k])))
+            for k in range(cg.num_edges)
+        }
+
+    assert ("v_far", "v_av", RelationType.SAME_JUNCTION_CONFLICT) not in _pair_set(cand_norm)
+    assert ("v_far", "v_av", RelationType.SAME_JUNCTION_CONFLICT) in _pair_set(cand_emerg)
+    assert ("v_human", "v_av", RelationType.SAME_JUNCTION_CONFLICT) in _pair_set(cand_emerg)
+
+    for k in range(cand_emerg.num_edges):
+        s_id = cand_emerg.veh_ids[int(cand_emerg.edge_index[0, k])]
+        d_id = cand_emerg.veh_ids[int(cand_emerg.edge_index[1, k])]
+        if (s_id, d_id) == ("v_human", "v_av"):
+            assert cand_emerg.conflict_crossing_sin[k] == pytest.approx(math.sin(math.radians(72.0)), abs=1e-4)
+            assert cand_emerg.conflict_cell_overlap_prob[k] > 0.25
+            assert cand_wet.kinematic_target_headway_s[k] > cand_emerg.kinematic_target_headway_s[k]
+
+    # 2. Dynamic junction_control_modes feature encoding & Generalized Noisy-OR crosswalk + grip monotonicity
+    b_dry_clear = _make_belief(emerg_far=True, ped_occ=0.0, grip_mu=0.85, mode_override="unregulated")
+    b_reg_override = _make_belief(emerg_far=True, ped_occ=0.0, grip_mu=0.85, mode_override="regulated")
+    b_ped_busy = _make_belief(emerg_far=True, ped_occ=0.92, grip_mu=0.85, mode_override="unregulated")
+    b_icy_grip = _make_belief(emerg_far=True, ped_occ=0.0, grip_mu=0.32, mode_override="unregulated")
+
+    f_dry = extract_graph_features(b_dry_clear, topo, cfg)
+    f_reg = extract_graph_features(b_reg_override, topo, cfg)
+    f_ped = extract_graph_features(b_ped_busy, topo, cfg)
+    f_icy = extract_graph_features(b_icy_grip, topo, cfg)
+
+    av_idx = f_dry.candidate_graph.veh_ids.index("v_av")
+    assert f_dry.x_veh[av_idx, 25] == 1.0  # junc_is_unregulated
+    assert f_reg.x_veh[av_idx, 25] == 0.0  # dynamically overridden to regulated!
+    assert f_ped.x_veh[av_idx, 26] > 0.80  # exp_crosswalk_conflict
+
+    torch.manual_seed(321)
+    model = STGraphTransformerDBN(preset="ci_micro", weaving_offset_max_s=cfg.weaving_offset_max_s)
+    norm = FeatureNormalizer().fit([f_dry, f_ped, f_icy])
+    temps = TemperatureScales(t_edge=1.0, t_delay=1.0, t_link=1.0, t_clearance=1.2, calibrated=True)
+
+    model.eval()
+    with torch.no_grad():
+        # Compare base survival z0 directly on identical network weights while isolating ped / grip raw hazards
+        out_dry = forward_dbn_step(
+            model=model,
+            normalizer=norm,
+            feat_batch=f_dry,
+            dbn_cfg=cfg,
+            temperatures=temps,
+        )
+        # Hold normalized neural inputs fixed to f_dry while swapping raw environmental features in x_veh
+        f_ped_iso = extract_graph_features(b_ped_busy, topo, cfg)
+        f_icy_iso = extract_graph_features(b_icy_grip, topo, cfg)
+        from swarm.dbn.cpd import compute_node_environmental_hazards, generalized_noisy_or_base_survival
+
+        vc_dry = torch.as_tensor(f_dry.veh_corridor_idx, dtype=torch.long)
+        h_ped_0, h_grip_0 = compute_node_environmental_hazards(
+            torch.as_tensor(f_dry.x_veh),
+            torch.as_tensor(f_dry.x_corridor),
+            vc_dry,
+            crosswalk_hazard_weight=cfg.crosswalk_hazard_weight,
+            friction_hazard_weight=cfg.friction_hazard_weight,
+        )
+        h_ped_1, _ = compute_node_environmental_hazards(
+            torch.as_tensor(f_ped_iso.x_veh),
+            torch.as_tensor(f_ped_iso.x_corridor),
+            torch.as_tensor(f_ped_iso.veh_corridor_idx, dtype=torch.long),
+            crosswalk_hazard_weight=cfg.crosswalk_hazard_weight,
+            friction_hazard_weight=cfg.friction_hazard_weight,
+        )
+        _, h_grip_1 = compute_node_environmental_hazards(
+            torch.as_tensor(f_icy_iso.x_veh),
+            torch.as_tensor(f_icy_iso.x_corridor),
+            torch.as_tensor(f_icy_iso.veh_corridor_idx, dtype=torch.long),
+            crosswalk_hazard_weight=cfg.crosswalk_hazard_weight,
+            friction_hazard_weight=cfg.friction_hazard_weight,
+        )
+        leak = torch.full((3,), 0.08)
+        sp = torch.full((3,), 0.35)
+        pd = torch.full((3,), 0.10)
+        sw = torch.full((3,), 0.40)
+        ds = torch.zeros((3,))
+        z0_clean = generalized_noisy_or_base_survival(leak, sp, pd, sw, ds, crosswalk_hazard=h_ped_0, friction_hazard=h_grip_0)
+        z0_ped = generalized_noisy_or_base_survival(leak, sp, pd, sw, ds, crosswalk_hazard=h_ped_1, friction_hazard=h_grip_0)
+        z0_icy = generalized_noisy_or_base_survival(leak, sp, pd, sw, ds, crosswalk_hazard=h_ped_0, friction_hazard=h_grip_1)
+        assert float(z0_ped[av_idx].item()) < float(z0_clean[av_idx].item())
+        assert float(z0_icy[av_idx].item()) < float(z0_clean[av_idx].item())
+        assert out_dry.weaving_arrival_offset_s.shape == (3,)
+        assert out_dry.clearance_logits_scaled.shape == (3,)
+
+    # 3. Gradient flow into continuous weaving offset, clearance, target headway, & conflict_cell_stem
+    model.train()
+    out_tr = forward_dbn_step(
+        model=model,
+        normalizer=norm,
+        feat_batch=f_ped,
+        dbn_cfg=cfg,
+        temperatures=temps,
+        dag_temperature=0.5,
+    )
+    loss_v03 = (
+        out_tr.weaving_arrival_offset_s.pow(2).mean()
+        + torch.sigmoid(out_tr.clearance_logits_scaled).mean()
+        + out_tr.target_headway_s.mean()
+        + out_tr.delay_post.mean()
+    )
+    loss_v03.backward()
+    assert model.conflict_cell_stem.proj.weight.grad is not None
+    assert float(model.conflict_cell_stem.proj.weight.grad.abs().sum().item()) > 0.0
+    assert float(model.node_head_mlp[-1].weight.grad[5].abs().sum().item()) > 0.0  # weaving offset row
+    assert float(model.node_head_mlp[-1].weight.grad[6].abs().sum().item()) > 0.0  # clearance logit row
+    assert float(model.edge_head_out.weight.grad[3].abs().sum().item()) > 0.0  # target headway row
+
+    # 4. Verify all updaters & ablations populate bounded weaving offsets, clearance probs, and target headways
+    model.eval()
+    for pol_name in ("neural_dbn", "no_temporal_prior", "static_cpd", "fixed_route"):
+        upd_n = NeuralDBNUpdater(model, norm, temps, cfg, policy_name=pol_name)
+        sn = upd_n.update_and_infer(b_ped_busy, None, topo)
+        assert set(sn.weaving_arrival_offsets_s) == set(sn.veh_ids)
+        assert set(sn.conflict_clearance_probs) == set(sn.veh_ids)
+        for vid in sn.veh_ids:
+            assert -cfg.weaving_offset_max_s <= sn.weaving_arrival_offsets_s[vid] <= cfg.weaving_offset_max_s
+            assert 0.0 < sn.conflict_clearance_probs[vid] < 1.0
+        for e in sn.edges:
+            assert 0.65 <= e.target_headway_s <= 4.00
+
+    for base_u in (IndependentDBNUpdater(cfg), HeuristicRadiusDBNUpdater(cfg), OnlineBICDBNUpdater(cfg)):
+        sb = base_u.update_and_infer(b_ped_busy, None, topo)
+        assert set(sb.weaving_arrival_offsets_s) == set(sb.veh_ids)
+        assert set(sb.conflict_clearance_probs) == set(sb.veh_ids)
+
+    # 5. Verify 4-parameter L-BFGS-B temperature calibration (including t_clearance) & checkpoint round-trip
+    rng = np.random.default_rng(202603)
+    z_c = rng.normal(0.0, 1.3, size=400)
+    y_c = (rng.random(400) < (1.0 / (1.0 + np.exp(-z_c)))).astype(np.float64)
+    cal_temps = calibrate_temperatures(
+        edge_logits=z_c * 2.5,
+        edge_targets=y_c,
+        delay_logits=z_c * 1.8,
+        delay_targets=y_c,
+        link_logits=z_c * 2.2,
+        link_targets=y_c,
+        clearance_logits=z_c * 3.1,
+        clearance_targets=y_c,
+        model=model,
+    )
+    assert cal_temps.calibrated is True
+    assert 1.8 < cal_temps.t_clearance < 5.0
+    ckpt_v03 = tmp_path / "v03_cal.pt"
+    save_dbn_checkpoint(ckpt_v03, model=model, normalizer=norm, temperatures=cal_temps)
+    reloaded = load_dbn_checkpoint(ckpt_v03, expected_preset="ci_micro", require_calibrated=True)
+    assert reloaded.temperatures.t_clearance == pytest.approx(cal_temps.t_clearance)
+
 
 

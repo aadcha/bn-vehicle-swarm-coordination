@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -137,7 +138,9 @@ def test_boundary_lock_c_static_ast_firewall_and_zero_fallbacks() -> None:
     forbidden_firewall_tokens = (
         "libsumo",
         "traci",
+        "sumolib",
         "VehicleRawTelemetry",
+        "PedestrianRawTelemetry",
         "GroundTruthStepRecord",
         "pipelines.labels",
     )
@@ -179,9 +182,9 @@ def test_boundary_lock_c_static_ast_firewall_and_zero_fallbacks() -> None:
                     if isinstance(sub, ast.Import) and any(a.name == "traci" for a in sub.names):
                         pytest.fail(f"Forbidden `import traci` fallback inside except in {rel}:{sub.lineno}")
 
-        # 3. Runtime privilege firewall on belief.py, swarm/dbn/*, and swarm/control/*
+        # 3. Runtime privilege firewall on belief.py, observations.py, swarm/dbn/*, and swarm/control/*
         is_firewalled = (
-            rel == "swarm/env/belief.py"
+            rel in ("swarm/env/belief.py", "swarm/env/observations.py")
             or rel.startswith("swarm/dbn/")
             or rel.startswith("swarm/control/")
         )
@@ -197,10 +200,13 @@ def test_boundary_lock_c_static_ast_firewall_and_zero_fallbacks() -> None:
             forbidden_runtime_symbols = {
                 "libsumo",
                 "traci",
+                "sumolib",
                 "VehicleRawTelemetry",
+                "PedestrianRawTelemetry",
                 "GroundTruthStepRecord",
                 "EpisodeMetrics",
                 "route_goal",
+                "route_edges",
             }
 
             class _StripTypeChecking(ast.NodeTransformer):
@@ -349,6 +355,33 @@ def test_seed_split_and_ood_anti_leakage_guards() -> None:
         validate_eval_seeds([TRAIN_SEEDS[0]], require_test_seeds=True)
     with pytest.raises(ConfigValidationError):
         validate_eval_seeds([VAL_SEEDS[0]], require_test_seeds=True)
+
+    # Multi-city ID scenarios (is_ood_regime=False) allowed in train/val; OOD (is_ood_regime=True) rejected
+    pa_id = ScenarioConfig(
+        scenario_id="palo_alto_id_train",
+        network_id="palo_alto_clean",
+        net_xml_path="configs/networks/palo_alto_clean.net.xml",
+        city_name="palo_alto",
+        is_ood_regime=False,
+    )
+    sf_ood = ScenarioConfig(
+        scenario_id="sf_fidi_unregulated_weave",
+        network_id="sf_fidi_unregulated",
+        net_xml_path="configs/networks/sf_fidi_unregulated.net.xml",
+        city_name="sf_fidi",
+        junction_control_mode="unregulated",
+        is_ood_regime=True,
+    )
+    assert validate_rollout_split(pa_id, [TRAIN_SEEDS[0]], "train") == (TRAIN_SEEDS[0],)
+    with pytest.raises(ConfigValidationError):
+        validate_rollout_split(sf_ood, [TRAIN_SEEDS[0]], "train")
+
+    from swarm.pipelines.rollout_collector import select_behavior_policy
+
+    for s in TRAIN_SEEDS[:10]:
+        pol_unreg, exp_u = select_behavior_policy(s, junction_control_mode="unregulated")
+        assert pol_unreg not in ("actuated_signal", "fixed_signal", "max_pressure_signal")
+        assert exp_u == ((s % 10) in (8, 9))
 
 
 def test_future_horizon_causal_label_extractor() -> None:
@@ -680,6 +713,11 @@ def _write_synthetic_rollout_split(
                     "y_spillback": torch.from_numpy(y_spill_np),
                     "y_edge": torch.from_numpy(y_edge_np),
                     "rank_pairs": torch.tensor([[0, 3], [1, 4], [2, 5]], dtype=torch.long),
+                    "y_weaving_offset_s": torch.from_numpy((y_delay_np * 1.4 - 0.5).astype(np.float32)),
+                    "y_clearance": torch.from_numpy((1.0 - y_delay_np).astype(np.float32)),
+                    "y_target_headway_s": torch.from_numpy(
+                        np.where(y_edge_np > 0.5, 1.65, 1.05).astype(np.float32)
+                    ),
                 }
             )
 
@@ -819,6 +857,7 @@ def test_unrolled_neural_dbn_training_lock_b_calibration_and_heldout_predictive(
     assert 0.1 <= bundle.temperatures.t_edge <= 10.0
     assert 0.1 <= bundle.temperatures.t_delay <= 10.0
     assert 0.1 <= bundle.temperatures.t_link <= 10.0
+    assert 0.1 <= bundle.temperatures.t_clearance <= 10.0
 
     # Enforce ci_micro anti-claim guard when allow_ci_micro=False
     with pytest.raises(CheckpointIntegrityError):
@@ -844,6 +883,10 @@ def test_unrolled_neural_dbn_training_lock_b_calibration_and_heldout_predictive(
         assert 0.0 <= edge_m["roc_auc"] <= 1.0
         assert 0.0 <= edge_m["pr_auc"] <= 1.0
         assert 0.0 <= edge_m["ece_post"] <= 1.0
+        clear_m = pred_rep["splits"][split_key]["clearance"]
+        assert 0.0 <= clear_m["ece_post"] <= 1.0
+        weave_m = pred_rep["splits"][split_key]["weaving_offset"]
+        assert weave_m["mae_s"] >= 0.0
 
     cal_png = plot_calibration_and_roc_pr(pred_rep, tmp_path / "plots" / "calibration_roc_pr.png")
     assert cal_png.is_file() and cal_png.stat().st_size > 1000
@@ -1398,6 +1441,9 @@ def test_rank_pairs_loss_exactness_and_rollout_temporal_safety_invariants(tmp_pa
         edge_logits_scaled=torch.zeros((n_e,), dtype=torch.float32),
         omega_raw=torch.zeros((n_e,), dtype=torch.float32),
         corridor_spillback_logits_scaled=torch.zeros((2,), dtype=torch.float32),
+        weaving_arrival_offset_s=torch.zeros((6,), dtype=torch.float32),
+        clearance_logits_scaled=torch.zeros((6,), dtype=torch.float32),
+        target_headway_s=torch.ones((n_e,), dtype=torch.float32),
         transformer_out=SimpleNamespace(precedence=prec_t),
     )
     lbl_m3 = {
@@ -1451,16 +1497,25 @@ def test_rank_pairs_loss_exactness_and_rollout_temporal_safety_invariants(tmp_pa
         tls_desired_greens=None,
         broadcast_edge_costs={"E0": 10.0, "E1": 10.0},
     )
+    from dataclasses import replace as dc_replace_v
+
+    vehs_mixed = dict(vehs)
+    vehs_mixed["v3"] = dc_replace_v(vehs_mixed["v3"], is_v2x_av=False)
+    vehs_mixed["v4"] = dc_replace_v(vehs_mixed["v4"], is_emergency=True)
+    belief_6_mixed = dc_replace_v(belief_6, vehicles=vehs_mixed)
+
     rng = np.random.default_rng(12345)
     for _ in range(50):
-        pert_act = _apply_exploratory_perturbation(base_act, obs_6, belief_6, topo, rng)
+        pert_act = _apply_exploratory_perturbation(base_act, obs_6, belief_6_mixed, topo, rng)
         assert pert_act.target_speeds["v0"] == 0.0
         assert pert_act.target_speeds["v1"] == 0.10
+        assert pert_act.target_speeds["v3"] == base_speeds["v3"]  # human driver never perturbed!
+        assert pert_act.target_speeds["v4"] == base_speeds["v4"]  # emergency vehicle never perturbed!
         for vid, orig_v in base_speeds.items():
             new_v = pert_act.target_speeds[vid]
             assert 0.0 <= new_v <= orig_v
             if new_v != orig_v:
-                expected_acc = float(np.clip((new_v - belief_6.vehicles[vid].mean_v_mps) / 0.5, -4.5, 2.6))
+                expected_acc = float(np.clip((new_v - belief_6_mixed.vehicles[vid].mean_v_mps) / 0.5, -4.5, 2.6))
                 assert pert_act.post_safety_accels[vid] == pytest.approx(expected_acc)
 
     # 2b. Verify rollout_collector passes step t-1 snapshot (NOT step t!) into feature_extractor_fn
@@ -1874,6 +1929,9 @@ def test_vectorized_precomputed_unrolled_matches_reference_loss_and_grads() -> N
                 "y_spillback": y_spill,
                 "y_edge": y_edge,
                 "rank_pairs": rank_pairs,
+                "y_weaving_offset_s": (y_delay * 1.2 - 0.3).to(dtype=torch.float32),
+                "y_clearance": (1.0 - y_delay).to(dtype=torch.float32),
+                "y_target_headway_s": torch.full((e_cand,), 1.35, dtype=torch.float32),
             }
         )
 
@@ -2353,6 +2411,9 @@ def test_disjoint_supergraph_batch_matches_sequential_loss_and_grads(
                     "y_spillback": y_spill,
                     "y_edge": y_edge,
                     "rank_pairs": rank_pairs,
+                    "y_weaving_offset_s": (y_delay * 1.5 - 0.4).to(dtype=torch.float32),
+                    "y_clearance": (1.0 - y_delay).to(dtype=torch.float32),
+                    "y_target_headway_s": torch.full((e_cand,), 1.40, dtype=torch.float32),
                 }
             )
         synth_shards.append(
@@ -2379,25 +2440,346 @@ def test_disjoint_supergraph_batch_matches_sequential_loss_and_grads(
         batch_size=8,
     )
 
-    # Part B: Real SUMO rollout shards (sota_local, exact window_len=10/eff_burn=2, batch_size=8 across 3 scenarios)
+    # Part B: Real SUMO rollout shards (sota_local, exact window_len=10/eff_burn=2, batch_size=8 across scenarios)
     real_manifest_path = REPO_ROOT / "outputs" / "rollouts" / "train" / "manifest.json"
     if real_manifest_path.is_file():
         manifest_obj = json.loads(real_manifest_path.read_text(encoding="utf-8"))
-        real_shards: list[dict[str, Any]] = []
-        for rec in manifest_obj["shards"][:4]:
-            s_path = real_manifest_path.parent / str(rec["shard_file"])
-            assert file_sha256(s_path) == rec["shard_sha256"]
-            loaded = dict(torch.load(s_path, map_location="cpu", weights_only=True))
-            loaded["steps"] = list(loaded["steps"][:16])
-            real_shards.append(loaded)
+        if manifest_obj.get("schema_version") == SCHEMA_VERSION:
+            real_shards: list[dict[str, Any]] = []
+            for rec in manifest_obj["shards"][:4]:
+                s_path = real_manifest_path.parent / str(rec["shard_file"])
+                assert file_sha256(s_path) == rec["shard_sha256"]
+                loaded = dict(torch.load(s_path, map_location="cpu", weights_only=True))
+                loaded["steps"] = list(loaded["steps"][:16])
+                real_shards.append(loaded)
 
-        _run_equivalence_check(
-            real_shards,
-            preset_name="sota_local",
-            window_len=10,
-            stride=4,
-            eff_burn=2,
-            batch_size=8,
+            _run_equivalence_check(
+                real_shards,
+                preset_name="sota_local",
+                window_len=10,
+                stride=4,
+                eff_burn=2,
+                batch_size=8,
+            )
+
+
+def test_v03_multiregime_causal_labels_evaluator_and_colab_notebook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify v0.3 2D conflict-cell + ped/human/emergency causal labels, multi-regime evaluator, & Colab notebook."""
+    monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / ".mpl_cache"))
+    from swarm.contracts import ConflictCellSpec, CrosswalkBelief, CrosswalkSpec, PedestrianRawTelemetry
+
+    # 1. Unregulated 2D ConflictCellSpec + CrosswalkSpec causal labeling test
+    t_a = TurnOption(0, "EA", "COUT_A", "EOA", 0.0, None, (), (), via_length_m=15.0, turn_radius_m=30.0)
+    t_b = TurnOption(0, "EB", "COUT_B", "EOB", 0.25, None, (), (), via_length_m=15.0, turn_radius_m=22.0)
+    cell = ConflictCellSpec(
+        turn_a=("CA", 0),
+        turn_b=("CB", 0),
+        s_a_in_m=4.0,
+        s_a_out_m=8.5,
+        s_b_in_m=5.0,
+        s_b_out_m=9.5,
+        conflict_xy=(100.0, 100.0),
+        crossing_angle_rad=math.radians(80.0),
+        via_a_length_m=15.0,
+        via_b_length_m=15.0,
+        is_merge=False,
+    )
+    cw = CrosswalkSpec(
+        crosswalk_id="CW0",
+        junction_id="JX",
+        edge_id="EA",
+        length_m=7.0,
+        width_m=3.0,
+        center_xy=(94.0, 100.0),
+        conflicting_turns=(("CA", 0),),
+        s_conflict_in_m=(1.0,),
+        s_conflict_out_m=(4.0,),
+    )
+    empty_foe = np.zeros((0, 0), dtype=bool)
+    topo_x = RoadTopology(
+        network_id="v03_label_net",
+        net_xml_path="configs/networks/grid3x3_unregulated.net.xml",
+        poly_xml_path=None,
+        corridors={
+            "CA": CorridorSpec("CA", ("EA",), (0.0,), "JIN_A", "JX", 120.0, 2, 13.89, (t_a,), True, False, True),
+            "CB": CorridorSpec("CB", ("EB",), (0.0,), "JIN_B", "JX", 120.0, 2, 13.89, (t_b,), True, False, True),
+            "COUT_A": CorridorSpec("COUT_A", ("EOA",), (0.0,), "JX", "JOUT_A", 120.0, 2, 13.89, (), False, True, True),
+            "COUT_B": CorridorSpec("COUT_B", ("EOB",), (0.0,), "JX", "JOUT_B", 120.0, 2, 13.89, (), False, True, True),
+        },
+        edge_to_corridor={"EA": "CA", "EB": "CB", "EOA": "COUT_A", "EOB": "COUT_B"},
+        edge_offset_in_corridor={"EA": 0.0, "EB": 0.0, "EOA": 0.0, "EOB": 0.0},
+        junctions={
+            "JIN_A": JunctionSpec("JIN_A", None, (0.0, 100.0), (), ("CA",), 0, empty_foe, empty_foe),
+            "JIN_B": JunctionSpec("JIN_B", None, (100.0, 0.0), (), ("CB",), 0, empty_foe, empty_foe),
+            "JOUT_A": JunctionSpec("JOUT_A", None, (220.0, 100.0), ("COUT_A",), (), 0, empty_foe, empty_foe),
+            "JOUT_B": JunctionSpec("JOUT_B", None, (100.0, 220.0), ("COUT_B",), (), 0, empty_foe, empty_foe),
+            "JX": JunctionSpec(
+                "JX",
+                None,
+                (100.0, 100.0),
+                ("CA", "CB"),
+                ("COUT_A", "COUT_B"),
+                0,
+                empty_foe,
+                empty_foe,
+                control_mode="unregulated",
+                conflict_cells=(cell,),
+                crosswalks=(cw,),
+            ),
+        },
+        successor_corridors={"CA": ("COUT_A",), "CB": ("COUT_B",), "COUT_A": (), "COUT_B": ()},
+        predecessor_corridors={"CA": (), "CB": (), "COUT_A": ("CA",), "COUT_B": ("CB",)},
+    )
+
+    cov = np.eye(2, dtype=np.float64) * 0.4
+    b_steps: list[SwarmBeliefState] = []
+    gt_steps: list[GroundTruthStepRecord] = []
+    cands_steps: list[list[tuple[str, str, RelationType]]] = []
+
+    # 5 steps at dt=1.0s:
+    # - v_emerg on CB enters JX at k=1 cleanly without stopping (y_clearance=1, preempts v_av)
+    # - v_human on CB crosses JX at k=2 ahead of v_av on CA (which slows at k=1..3 for crosswalk ped + conflict)
+    for k in range(5):
+        sim_t = float(k)
+        v_av_b = VehicleBelief(
+            "v_av", 0.0, "CA", "EA", None, 0, 4.5, 1.85,
+            min(118.0, 96.0 + k * 4.0), 2.2 if 1 <= k <= 3 else 11.0, cov.copy(),
+            -2.0 if k == 1 else 0.0, 0.0, float(k), (1.0,), 2.2, 0.3, 0.0, None, None, None, 0.0,
+            is_v2x_av=True, is_emergency=False,
         )
+        v_hum_b = VehicleBelief(
+            "v_human", 0.0, "CB" if k < 2 else "COUT_B", "EB" if k < 2 else "EOB", None, 0, 4.8, 1.9,
+            106.0 + k * 8.0 if k < 2 else 10.0 + (k - 2) * 12.0, 12.0, cov.copy(),
+            0.0, 0.0, 0.0, (1.0,) if k < 2 else (), 1.2, 0.3, 0.0, None, None, None, -10.0,
+            is_v2x_av=False, is_emergency=False,
+        )
+        v_em_b = VehicleBelief(
+            "v_emerg", 0.0, "CB" if k < 1 else "COUT_B", "EB" if k < 1 else "EOB", None, 1, 6.2, 2.15,
+            114.0 if k == 0 else 14.0 + k * 15.0, 15.0, cov.copy(),
+            0.5, 0.0, 0.0, (1.0,) if k < 1 else (), 0.5, 0.2, 0.0, None, None, None, 0.0,
+            is_v2x_av=True, is_emergency=True,
+        )
+        b_steps.append(
+            SwarmBeliefState(
+                sim_time=sim_t,
+                dt=1.0,
+                vehicles={"v_av": v_av_b, "v_human": v_hum_b, "v_emerg": v_em_b},
+                corridors={
+                    cid: CorridorBeliefStats(cid, 1, 2, 30, 0.1, 0.0, 0.2, 11.0) for cid in topo_x.corridors
+                },
+                open_lanes_by_edge={"EA": 2, "EB": 2, "EOA": 2, "EOB": 2},
+                tls_states={},
+                crosswalks={
+                    "CW0": CrosswalkBelief("CW0", "JX", 2.0, 0.85, 0.0, 2.5, 0.0, "EA")
+                },
+                grip_mu=0.65,
+                junction_control_modes={"JX": "unregulated"},
+            )
+        )
+        gt_steps.append(
+            GroundTruthStepRecord(
+                sim_time=sim_t,
+                raw_vehicles=(
+                    VehicleRawTelemetry(
+                        "v_av", "passenger_urban", (92.0 + k * 3.0, 100.0), 0.0,
+                        1.8 if 1 <= k <= 3 else 11.0, -2.0 if k == 1 else 0.0,
+                        "EA" if k < 4 else "EOA", "EA_0", 0, min(118.0, 96.0 + k * 4.0) if k < 4 else 6.0,
+                        120.0, ("EA", "EOA"), 0 if k < 4 else 1, "EOA", 4.5, 1.85, k in (1, 2), 0,
+                        None, None, float(min(k, 3) * 0.9), 0.0, 1200.0, 0.0, is_autonomous=True, is_emergency=False,
+                    ),
+                    VehicleRawTelemetry(
+                        "v_human", "human_urban", (100.0, 95.0 + k * 10.0), 1.57,
+                        12.0, 0.0, "EB" if k < 2 else (":JX_1" if k == 2 else "EOB"), "EB_0", 0,
+                        106.0 + k * 8.0 if k < 2 else 12.0, 120.0, ("EB", "EOB"), 0 if k < 3 else 1, "EOB",
+                        4.8, 1.9, False, 0, None, None, 0.1 * k, 0.0, 1100.0, 0.0, is_autonomous=False, is_emergency=False,
+                    ),
+                    VehicleRawTelemetry(
+                        "v_emerg", "av_emergency", (100.0, 102.0 + k * 14.0), 1.57,
+                        15.0, 0.4, "EB" if k == 0 else (":JX_2" if k == 1 else "EOB"), "EB_1", 1,
+                        114.0 if k == 0 else 18.0, 120.0, ("EB", "EOB"), 0 if k < 2 else 1, "EOB",
+                        6.2, 2.15, False, 0, None, None, 0.0, 0.0, 1500.0, 0.0, is_autonomous=True, is_emergency=True,
+                    ),
+                ),
+                collisions=0,
+                teleports=0,
+                emergency_stops=0,
+                emergency_brakes=0,
+                near_misses_ttc=0,
+                min_ttc_s=999.0,
+                reroutes_applied=0,
+                v2x_sent=1,
+                v2x_delivered=1,
+                step_co2_mg=3800.0,
+                raw_pedestrians=(
+                    PedestrianRawTelemetry(
+                        ped_id="ped_0",
+                        center_xy=(94.0, 100.0),
+                        yaw_ccw_rad=1.57,
+                        speed_mps=1.35,
+                        edge_id=":JX_c0",
+                        lane_pos_m=2.0,
+                        waiting_time_s=1.5,
+                        time_loss_s=0.4,
+                        crosswalk_id="CW0",
+                    ),
+                ),
+                weaving_traversals_nonstop=1 if k in (1, 2) else 0,
+                junction_traversals_total=1 if k in (1, 2) else 0,
+                grip_mu=0.65,
+            )
+        )
+        cands_steps.append(
+            [
+                ("v_human", "v_av", RelationType.SAME_JUNCTION_CONFLICT),
+                ("v_emerg", "v_av", RelationType.SAME_JUNCTION_CONFLICT),
+                ("v_av", "v_human", RelationType.SAME_JUNCTION_CONFLICT),
+            ]
+        )
+
+    ep_lbls = compute_episode_causal_labels(
+        belief_steps=b_steps,
+        gt_steps=gt_steps,
+        topology=topo_x,
+        candidate_edges_by_step=cands_steps,
+        horizon_s=4.0,
+        delay_threshold_s=1.2,
+    )
+    l0 = ep_lbls[0]
+    idx_av = l0.veh_ids.index("v_av")
+    idx_em = l0.veh_ids.index("v_emerg")
+    assert l0.y_delay[idx_av] == 1.0
+    assert l0.y_clearance[idx_av] == 0.0  # yielded to crosswalk/conflict
+    assert l0.y_clearance[idx_em] == 1.0  # nonstop emergency traversal
+    assert l0.y_weaving_offset_s[idx_av] > 0.5
+    assert l0.y_edge[0] == 1.0  # v_human -> v_av active!
+    assert l0.y_edge[1] == 1.0  # v_emerg -> v_av active!
+    assert l0.y_edge[2] == 0.0  # reverse v_av -> v_human inactive!
+    assert np.all((l0.y_target_headway_s >= 0.65) & (l0.y_target_headway_s <= 4.00))
+
+    # 2. Multi-regime / unregulated evaluator metrics & grouped summary verification
+    class _MultiRegimeMockAdapter(_DeterministicMockAdapter):
+        def _emit(self, target_speed: float) -> tuple[ObservationBatch, GroundTruthStepRecord]:
+            obs, gt = super()._emit(target_speed)
+            if not gt.raw_vehicles:
+                return obs, gt
+            rv0 = gt.raw_vehicles[0]
+            rv_hum = VehicleRawTelemetry(
+                veh_id="vh0",
+                vtype="human_urban",
+                center_xy=(40.0, 0.0),
+                yaw_ccw_rad=0.0,
+                speed=9.0,
+                accel=0.0,
+                road_id=":J0_0" if self._step == 2 else "E0",
+                lane_id="E0_1",
+                lane_index=1,
+                lane_pos=40.0,
+                lane_length=120.0,
+                route_edges=("E0", "E1"),
+                route_index=0,
+                route_goal="E1",
+                length=4.8,
+                width=1.9,
+                brake_light=False,
+                turn_signal=0,
+                leader_id=None,
+                leader_gap=None,
+                time_loss=2.4,
+                waiting_time=0.5,
+                co2_mg_s=1300.0,
+                scheduled_depart=0.0,
+                is_autonomous=False,
+                is_emergency=False,
+            )
+            peds = (
+                (
+                    PedestrianRawTelemetry(
+                        ped_id="p0",
+                        center_xy=(118.0, 2.0),
+                        yaw_ccw_rad=1.57,
+                        speed_mps=1.3,
+                        edge_id=":J0_c0",
+                        lane_pos_m=1.5,
+                        waiting_time_s=3.2,
+                        time_loss_s=1.1,
+                    ),
+                )
+                if self._step < 3
+                else ()
+            )
+            gt2 = GroundTruthStepRecord(
+                sim_time=gt.sim_time,
+                raw_vehicles=(rv0, rv_hum),
+                collisions=0,
+                teleports=0,
+                emergency_stops=0,
+                emergency_brakes=0,
+                near_misses_ttc=0,
+                min_ttc_s=999.0,
+                reroutes_applied=0,
+                v2x_sent=0,
+                v2x_delivered=0,
+                step_co2_mg=2400.0,
+                raw_pedestrians=peds,
+                weaving_traversals_nonstop=1 if self._step == 2 else 0,
+                junction_traversals_total=1 if self._step == 2 else 0,
+            )
+            return obs, gt2
+
+    scen_mixed_unreg = ScenarioConfig(
+        scenario_id="palo_alto_unregulated_weave",
+        network_id="palo_alto_unregulated",
+        net_xml_path="configs/networks/palo_alto_unregulated.net.xml",
+        city_name="palo_alto",
+        traffic_regime="mixed_human_av_peds",
+        junction_control_mode="unregulated",
+        av_share=0.65,
+        pedestrian_rate_per_min=18.0,
+        step_length_s=1.0,
+        warmup_duration_s=0.0,
+        cohort_duration_s=4.0,
+        drain_duration_s=1.0,
+    )
+    eval_v03_dir = tmp_path / "eval_v03"
+    sum_v03 = evaluate_experiment_matrix(
+        scenarios=[scen_mixed_unreg],
+        policies=["unregulated_unsignalized", "max_pressure_signal"],
+        seeds=TEST_SEEDS[:3],
+        output_dir=eval_v03_dir,
+        max_workers=1,
+        bootstrap_resamples=500,
+        topology_loader=lambda _s: _make_two_corridor_topology(),
+        adapter_factory=lambda s, t, seed: _MultiRegimeMockAdapter(s, t, seed),
+        controller_factory=lambda pol, _t, _c, _ck: _DeterministicMockController(pol),
+    )
+    assert "mixed_human_av_peds" in sum_v03["by_traffic_regime"]
+    assert "unregulated" in sum_v03["by_junction_control_mode"]
+    assert "palo_alto" in sum_v03["by_city"]
+    eps_loaded = json.loads((eval_v03_dir / "episodes.json").read_text(encoding="utf-8"))
+    assert eps_loaded[0]["av_cohort_count"] == 1
+    assert eps_loaded[0]["human_cohort_count"] == 1
+    assert eps_loaded[0]["pedestrian_cohort_count"] == 1
+    assert eps_loaded[0]["pedestrian_completed_count"] == 1
+    assert eps_loaded[0]["pedestrian_mean_waiting_time_s"] == pytest.approx(3.2)
+    assert eps_loaded[0]["weaving_nonstop_traversal_rate"] == pytest.approx(1.0)
+
+    # 3. Validate notebooks/train_colab_gpu.ipynb JSON & Python AST syntax across every code cell
+    nb_path = REPO_ROOT / "notebooks" / "train_colab_gpu.ipynb"
+    assert nb_path.is_file()
+    nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb_obj["nbformat"] == 4
+    assert nb_obj["metadata"]["accelerator"] == "GPU"
+    code_cells = [c for c in nb_obj["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) >= 5
+    full_nb_src = "\n".join("".join(c["source"]) for c in code_cells)
+    assert "SCHEMA_VERSION == 3" in full_nb_src
+    assert "--precision" in full_nb_src and "bf16" in full_nb_src
+    assert "sota_local" in full_nb_src
+    for c_idx, cell_item in enumerate(code_cells):
+        cell_src = "".join(cell_item["source"])
+        ast.parse(cell_src, filename=f"train_colab_gpu.ipynb#cell_{c_idx}")
+
 
 

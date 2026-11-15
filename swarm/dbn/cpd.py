@@ -2,13 +2,15 @@
 
 Implements:
 1. Temporal Markov edge persistence prior ``E_{t-1} -> E_t``.
-2. Parameter-tied physical queue-conservation Corridor Spillback CPD ``Q_c^t``.
+2. Parameter-tied physical queue-conservation Corridor Spillback CPD ``Q_c^t`` (with v0.3
+   crosswalk occupancy, wet-pavement friction deficit, and unregulated saturation terms).
 3. Boundary-Lock-A-compliant expected downstream corridor spillback per vehicle.
 4. Generalized Causal Noisy-OR Vehicle Delay CPD fixing prototype flaw D1:
    ``phi_{j->i}(0) = 1 - omega * kappa < 1`` so undelayed conflicting leaders (``D_j = 0``)
    still exert physical right-of-way / headway delay pressure on follower ``i``, while
    delayed leaders (``D_j = 1``) exert stronger cascade pressure
-   ``phi_{j->i}(1) = 1 - omega * (kappa + (1 - kappa) * gamma)``.
+   ``phi_{j->i}(1) = 1 - omega * (kappa + (1 - kappa) * gamma)``, augmented with physical
+   pedestrian crosswalk & wet-pavement friction survival hazards.
 5. Boundary-Lock-B precedence DAG gating & top-``K_max`` parent pruning (smooth annealed gate
    during ``model.train()``, strict acyclic total-order indicator during ``model.eval()``).
 """
@@ -23,6 +25,7 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from ..contracts import CORRIDOR_FEATURE_DIM, EDGE_FEATURE_DIM, NODE_FEATURE_DIM
 from ..logging_utils import (
     DAGInvariantError,
     NumericalInvariantError,
@@ -98,8 +101,9 @@ class CorridorSpillbackCPD(nn.Module):
     """Parameter-tied physical queue-conservation CPD for corridor spillback ``Q_c^t``.
 
     Shared across all road corridors regardless of network size so the model generalizes to
-    unseen corridor counts and lane-drop perturbations. Monotone physical sensitivities are
-    parameterized via ``softplus`` to preserve conservation semantics.
+    unseen corridor counts, multi-city OSM layouts, crosswalk activity, wet-pavement friction
+    drops, and lane-drop perturbations. Monotone physical sensitivities are parameterized via
+    ``softplus`` to preserve conservation semantics.
     """
 
     def __init__(self) -> None:
@@ -112,10 +116,13 @@ class CorridorSpillbackCPD(nn.Module):
         self.raw_w_speed = nn.Parameter(torch.tensor(math.log(math.exp(1.4) - 1.0), dtype=torch.float32))
         self.raw_w_lane = nn.Parameter(torch.tensor(math.log(math.exp(1.2) - 1.0), dtype=torch.float32))
         self.raw_w_prev = nn.Parameter(torch.tensor(math.log(math.exp(0.55) - 1.0), dtype=torch.float32))
+        self.raw_w_crosswalk = nn.Parameter(torch.tensor(math.log(math.exp(0.85) - 1.0), dtype=torch.float32))
+        self.raw_w_wet = nn.Parameter(torch.tensor(math.log(math.exp(0.65) - 1.0), dtype=torch.float32))
+        self.raw_w_unreg_sat = nn.Parameter(torch.tensor(math.log(math.exp(0.50) - 1.0), dtype=torch.float32))
 
     def forward(self, x_corridor_raw: Tensor, *, check_invariants: bool = True) -> Tensor:
-        """Compute physical spillback logits ``[N_C]`` from unnormalized ``X_C [N_C, 12]``."""
-        require_shape(x_corridor_raw, (None, 12), "CorridorSpillbackCPD.x_corridor_raw")
+        """Compute physical spillback logits ``[N_C]`` from unnormalized ``X_C [N_C, 16]``."""
+        require_shape(x_corridor_raw, (None, CORRIDOR_FEATURE_DIM), "CorridorSpillbackCPD.x_corridor_raw")
         if check_invariants:
             require_finite(x_corridor_raw, "CorridorSpillbackCPD.x_corridor_raw")
         if x_corridor_raw.shape[0] == 0:
@@ -128,6 +135,10 @@ class CorridorSpillbackCPD(nn.Module):
         speed_ratio = x_corridor_raw[:, 8]
         tls_green = x_corridor_raw[:, 9]
         prev_q = x_corridor_raw[:, 10]
+        to_unreg = x_corridor_raw[:, 12]
+        crosswalk_occ = x_corridor_raw[:, 14]
+        grip_norm = x_corridor_raw[:, 15]
+        wet_deficit = (1.0 - grip_norm).clamp(min=0.0)
 
         w_occ = F.softplus(self.raw_w_occ)
         w_tail = F.softplus(self.raw_w_tail)
@@ -136,6 +147,9 @@ class CorridorSpillbackCPD(nn.Module):
         w_spd = F.softplus(self.raw_w_speed)
         w_lane = F.softplus(self.raw_w_lane)
         w_prev = F.softplus(self.raw_w_prev)
+        w_cw = F.softplus(self.raw_w_crosswalk)
+        w_wet = F.softplus(self.raw_w_wet)
+        w_unreg = F.softplus(self.raw_w_unreg_sat)
 
         logits = (
             self.bias
@@ -146,6 +160,9 @@ class CorridorSpillbackCPD(nn.Module):
             - w_spd * (speed_ratio - 0.50)
             - w_lane * (lane_ratio - 1.0)
             + w_prev * _safe_logit_tensor(prev_q)
+            + w_cw * crosswalk_occ
+            + w_wet * wet_deficit
+            + w_unreg * to_unreg * (occ_ratio - 0.50).clamp(min=0.0)
         )
         if check_invariants:
             require_finite(logits, "CorridorSpillbackCPD.logits")
@@ -154,7 +171,7 @@ class CorridorSpillbackCPD(nn.Module):
 
 def heuristic_corridor_spillback_prob(x_corridor_raw: np.ndarray) -> np.ndarray:
     """Closed-form physical queue-conservation spillback probability ``[N_C]`` for non-neural baselines."""
-    require_shape(x_corridor_raw, (None, 12), "heuristic_corridor_spillback_prob.x_corridor_raw")
+    require_shape(x_corridor_raw, (None, CORRIDOR_FEATURE_DIM), "heuristic_corridor_spillback_prob.x_corridor_raw")
     require_finite(x_corridor_raw, "heuristic_corridor_spillback_prob.x_corridor_raw")
     n_c = x_corridor_raw.shape[0]
     if n_c == 0:
@@ -168,6 +185,10 @@ def heuristic_corridor_spillback_prob(x_corridor_raw: np.ndarray) -> np.ndarray:
     tls_green = x_corridor_raw[:, 9]
     prev_q = np.clip(x_corridor_raw[:, 10], 1e-4, 1.0 - 1e-4)
     prev_logit = np.log(prev_q / (1.0 - prev_q))
+    to_unreg = x_corridor_raw[:, 12]
+    crosswalk_occ = x_corridor_raw[:, 14]
+    grip_norm = x_corridor_raw[:, 15]
+    wet_deficit = np.maximum(0.0, 1.0 - grip_norm)
 
     logits = (
         -1.35
@@ -178,6 +199,9 @@ def heuristic_corridor_spillback_prob(x_corridor_raw: np.ndarray) -> np.ndarray:
         - 1.40 * (speed_ratio - 0.50)
         - 1.20 * (lane_ratio - 1.0)
         + 0.55 * prev_logit
+        + 0.85 * crosswalk_occ
+        + 0.65 * wet_deficit
+        + 0.50 * to_unreg * np.maximum(0.0, occ_ratio - 0.50)
     )
     logits = np.clip(logits, -30.0, 30.0)
     probs = (1.0 / (1.0 + np.exp(-logits))).astype(np.float32)
@@ -213,15 +237,19 @@ def expected_downstream_spillback(
 
 
 def static_edge_cpd_parameters(x_edge_raw: Tensor) -> tuple[Tensor, Tensor]:
-    """Compute fixed physical ``(kappa, gamma)`` parameters for the ``static_cpd`` ablation.
+    """Compute fixed physical ``(kappa, gamma)`` parameters for the ``static_cpd`` ablation & baselines.
 
     Uses raw observable edge columns:
-    - col 8: ``p_conflict``
-    - col 9: ``p_merge``
+    - col 8:  ``p_conflict``
+    - col 9:  ``p_merge``
     - col 10: ``simultaneity = max(0, 1 - |Delta ETA| / 3.5)``
     - col 11: ``same_lane_ind``
+    - col 19: ``conflict_cell_overlap_prob``
+    - col 20: ``conflict_crossing_sin``
+    - col 21: ``src_is_human``
+    - col 23: ``src_is_emergency``
     """
-    require_shape(x_edge_raw, (None, 18), "static_edge_cpd_parameters.x_edge_raw")
+    require_shape(x_edge_raw, (None, EDGE_FEATURE_DIM), "static_edge_cpd_parameters.x_edge_raw")
     if x_edge_raw.shape[0] == 0:
         empty = x_edge_raw.new_empty((0,))
         return empty, empty
@@ -229,10 +257,116 @@ def static_edge_cpd_parameters(x_edge_raw: Tensor) -> tuple[Tensor, Tensor]:
     p_merge = x_edge_raw[:, 9]
     simultaneity = x_edge_raw[:, 10]
     same_lane = x_edge_raw[:, 11]
+    cell_overlap = x_edge_raw[:, 19]
+    crossing_sin = x_edge_raw[:, 20]
+    src_is_human = x_edge_raw[:, 21]
+    src_is_emerg = x_edge_raw[:, 23]
 
-    kappa = (0.12 + 0.42 * p_conflict * (0.35 + 0.65 * simultaneity) + 0.18 * same_lane).clamp(0.04, 0.90)
-    gamma = (0.25 + 0.45 * p_merge + 0.20 * same_lane).clamp(0.08, 0.94)
+    eff_sim = torch.maximum(simultaneity, cell_overlap)
+    kappa = (
+        0.12
+        + 0.42 * p_conflict * (0.35 + 0.65 * eff_sim)
+        + 0.18 * same_lane
+        + 0.10 * cell_overlap * crossing_sin
+        + 0.08 * src_is_human * p_conflict
+        + 0.22 * src_is_emerg
+    ).clamp(0.04, 0.94)
+    gamma = (
+        0.25
+        + 0.45 * p_merge
+        + 0.20 * same_lane
+        + 0.08 * cell_overlap
+        + 0.12 * src_is_emerg
+    ).clamp(0.08, 0.96)
     return kappa, gamma
+
+
+def static_edge_target_headway_s(x_edge_raw: Tensor) -> Tensor:
+    """Compute physical pairwise conflict target headway ``[E_cand]`` (seconds) for ``static_cpd`` & baselines."""
+    require_shape(x_edge_raw, (None, EDGE_FEATURE_DIM), "static_edge_target_headway_s.x_edge_raw")
+    if x_edge_raw.shape[0] == 0:
+        return x_edge_raw.new_empty((0,))
+    p_conflict = x_edge_raw[:, 8]
+    same_lane = x_edge_raw[:, 11]
+    crossing_sin = x_edge_raw[:, 20]
+    src_is_human = x_edge_raw[:, 21]
+    src_is_emerg = x_edge_raw[:, 23]
+    return (
+        1.05
+        + 0.35 * same_lane
+        + 0.40 * p_conflict * crossing_sin
+        + 0.35 * src_is_human
+        + 0.65 * src_is_emerg
+    ).clamp(0.75, 3.80)
+
+
+def compute_node_environmental_hazards(
+    x_veh_raw: Tensor,
+    x_corr_raw: Tensor,
+    veh_corridor_idx: Tensor,
+    *,
+    crosswalk_hazard_weight: float = 1.25,
+    friction_hazard_weight: float = 0.65,
+) -> tuple[Tensor, Tensor]:
+    """Compute physical pedestrian-crosswalk & wet-pavement friction Noisy-OR hazards ``[N_t]``."""
+    require_shape(x_veh_raw, (None, NODE_FEATURE_DIM), "compute_node_environmental_hazards.x_veh_raw")
+    require_shape(x_corr_raw, (None, CORRIDOR_FEATURE_DIM), "compute_node_environmental_hazards.x_corr_raw")
+    n_v = x_veh_raw.shape[0]
+    if n_v == 0:
+        empty = x_veh_raw.new_empty((0,))
+        return empty, empty
+
+    exp_cw = x_veh_raw[:, 26].clamp(min=0.0, max=1.0)
+    h_ped = (1.0 - torch.exp(-float(crosswalk_hazard_weight) * exp_cw)).clamp(min=0.0, max=0.85)
+
+    if x_corr_raw.shape[0] > 0:
+        grip_norm_v = x_corr_raw[:, 15].index_select(0, veh_corridor_idx)
+    else:
+        grip_norm_v = torch.ones_like(exp_cw)
+    wet_deficit = (1.0 - grip_norm_v).clamp(min=0.0, max=0.85)
+    stop_ratio = x_veh_raw[:, 27].clamp(min=0.0, max=1.0)
+    h_grip = (
+        1.0 - torch.exp(-float(friction_hazard_weight) * wet_deficit * (0.35 + 1.65 * stop_ratio))
+    ).clamp(min=0.0, max=0.75)
+    return h_ped, h_grip
+
+
+def static_node_weaving_and_clearance(
+    x_veh_raw: Tensor,
+    delay_post: Tensor,
+    expected_down_spill: Tensor,
+    *,
+    weaving_offset_max_s: float = 6.0,
+) -> tuple[Tensor, Tensor]:
+    """Compute physical fallback ``(weaving_arrival_offset_s, clearance_logits)`` for non-neural/static policies."""
+    require_shape(x_veh_raw, (None, NODE_FEATURE_DIM), "static_node_weaving_and_clearance.x_veh_raw")
+    n_v = x_veh_raw.shape[0]
+    if n_v == 0:
+        empty = x_veh_raw.new_empty((0,))
+        return empty, empty
+
+    is_emerg = x_veh_raw[:, 22]
+    junc_unreg = x_veh_raw[:, 25]
+    exp_cw = x_veh_raw[:, 26]
+    stop_grip = x_veh_raw[:, 27]
+
+    w_max = float(weaving_offset_max_s)
+    raw_offset = (
+        2.40 * delay_post
+        + 1.60 * expected_down_spill
+        + 1.50 * exp_cw
+        + 0.60 * stop_grip
+        - 0.85
+        - 2.20 * is_emerg
+    ) * (0.45 + 0.55 * junc_unreg)
+    weaving_offset_s = w_max * torch.tanh(raw_offset / max(0.65 * w_max, 1.0))
+
+    clear_prob = (
+        (1.0 - delay_post) * (1.0 - 0.65 * expected_down_spill) * (1.0 - 0.70 * exp_cw)
+        + 0.35 * is_emerg
+    ).clamp(min=1e-4, max=1.0 - 1e-4)
+    clearance_logits = torch.log(clear_prob) - torch.log1p(-clear_prob)
+    return weaving_offset_s, clearance_logits
 
 
 def generalized_noisy_or_base_survival(
@@ -242,6 +376,8 @@ def generalized_noisy_or_base_survival(
     spill_weight: Tensor,
     expected_down_spill: Tensor,
     *,
+    crosswalk_hazard: Tensor | None = None,
+    friction_hazard: Tensor | None = None,
     eps: float = 1e-6,
     check_invariants: bool = True,
 ) -> Tensor:
@@ -255,11 +391,20 @@ def generalized_noisy_or_base_survival(
             (expected_down_spill, "expected_down_spill"),
         ):
             require_probability_range(t_val, f"base_survival.{label}")
+        if crosswalk_hazard is not None:
+            require_probability_range(crosswalk_hazard, "base_survival.crosswalk_hazard")
+        if friction_hazard is not None:
+            require_probability_range(friction_hazard, "base_survival.friction_hazard")
 
     s_leak = (1.0 - leak_prob).clamp(min=eps, max=1.0)
     s_persist = (1.0 - self_persist_prob * prev_delay_post).clamp(min=eps, max=1.0)
     s_spill = (1.0 - spill_weight * expected_down_spill).clamp(min=eps, max=1.0)
-    z0 = (s_leak * s_persist * s_spill).clamp(min=eps, max=1.0 - eps)
+    z0_raw = s_leak * s_persist * s_spill
+    if crosswalk_hazard is not None:
+        z0_raw = z0_raw * (1.0 - crosswalk_hazard).clamp(min=eps, max=1.0)
+    if friction_hazard is not None:
+        z0_raw = z0_raw * (1.0 - friction_hazard).clamp(min=eps, max=1.0)
+    z0 = z0_raw.clamp(min=eps, max=1.0 - eps)
     if check_invariants:
         require_probability_range(z0, "base_survival.z0")
     return z0
@@ -423,10 +568,6 @@ def gate_and_prune_edges(
             phi_1_padded=torch.ones((num_vehicles, max_parents_k), dtype=dtype, device=device),
         )
 
-    # Deterministic per-destination top-K_max selection without Python loops over E_cand:
-    # Pack (dst_idx [19b], ieee754_inv_omega [24b], src_idx [19b]) into a single 62-bit int64 key
-    # so ONE radix argsort orders strictly by (dst_idx ASC, -gated_omega ASC, src_idx ASC) with zero
-    # float64 casts and zero precision loss up to 524,287 vehicles (with 3-pass fallback above that).
     dst_el = dst_all.index_select(0, eligible_indices)
     src_el = src_all.index_select(0, eligible_indices)
     w_el = gated_omega.index_select(0, eligible_indices).detach().float()
@@ -445,7 +586,6 @@ def gate_and_prune_edges(
     sorted_el_idx = eligible_indices.index_select(0, perm)
     sorted_dst = dst_el.index_select(0, perm)
 
-    # Compute within-destination rank [0, 1, ..., deg(i)-1] in O(E_el) with zero bincount CUDA sync
     n_el = int(sorted_dst.numel())
     counts = torch.zeros((num_vehicles,), dtype=torch.long, device=device).index_add(
         0, sorted_dst, torch.ones_like(sorted_dst)
@@ -507,11 +647,14 @@ __all__ = [
     "STATIC_CPD_BASE_LEAK",
     "STATIC_CPD_PERSIST_WEIGHT",
     "STATIC_CPD_SPILL_WEIGHT",
+    "compute_node_environmental_hazards",
     "expected_downstream_spillback",
     "gate_and_prune_edges",
     "generalized_noisy_or_base_survival",
     "heuristic_corridor_spillback_prob",
     "parent_survival_factors",
     "static_edge_cpd_parameters",
+    "static_edge_target_headway_s",
+    "static_node_weaving_and_clearance",
     "temporal_edge_prior",
 ]

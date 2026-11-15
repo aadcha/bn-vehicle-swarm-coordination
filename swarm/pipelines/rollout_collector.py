@@ -1,11 +1,16 @@
-"""Zero-leakage SUMO rollout dataset collector for unrolled neural DBN training & evaluation.
+"""Zero-leakage multi-city SUMO rollout dataset collector for unrolled neural DBN training & evaluation.
 
-Anti-Leakage Guarantees (``#9``, ``#13``, ``#14``, ``#16``, ``#26``):
-1. ``split='train'`` ONLY permits ``TRAIN_SEEDS`` (``1000..1039``) on in-distribution ``grid3x3`` scenarios.
-2. ``split='val'`` ONLY permits ``VAL_SEEDS`` (``2000..2009``) on in-distribution ``grid3x3`` scenarios.
-3. ``split='eval_id'`` and ``split='eval_ood'`` ONLY permit ``TEST_SEEDS`` (``3000..3014``) and are
-   blocked by ``trainer.py`` from ever fitting normalizers, model weights, or calibration temperatures.
-4. All episode shards are stored as pure ``torch.Tensor`` + primitive dictionaries loaded strictly
+Anti-Leakage Guarantees:
+1. ``split='train'`` ONLY permits ``TRAIN_SEEDS`` (``1000..1039``) on in-distribution scenarios
+   (``scenario.is_ood_regime == False``).
+2. ``split='val'`` ONLY permits ``VAL_SEEDS`` (``2000..2009``) on in-distribution scenarios
+   (``scenario.is_ood_regime == False``).
+3. ``split='eval_id'``, ``split='eval_ood'``, and ``split='test'`` ONLY permit ``TEST_SEEDS``
+   (``3000..3014``) and are blocked by ``trainer.py`` from ever fitting normalizers, model weights,
+   or calibration temperatures.
+4. Boundary Lock C: Exploratory perturbations NEVER command speeds on human-driven vehicles
+   (``not vb.is_v2x_av``) or emergency priority vehicles (``vb.is_emergency``).
+5. All episode shards are stored as pure ``torch.Tensor`` + primitive dictionaries loaded strictly
    with ``torch.load(..., weights_only=True)``.
 """
 
@@ -35,6 +40,7 @@ from ..config import (
     VAL_SEEDS,
     config_sha256,
     file_sha256,
+    load_scenario_config,
     validate_sumo_backend,
 )
 from ..contracts import (
@@ -43,7 +49,6 @@ from ..contracts import (
     EDGE_FEATURE_DIM,
     NODE_FEATURE_DIM,
     ObservationBatch,
-    RelationType,
     RoadTopology,
     SCHEMA_VERSION,
     SwarmBeliefState,
@@ -68,7 +73,7 @@ def validate_rollout_split(
     seeds: Sequence[int],
     split: RolloutSplit,
 ) -> tuple[int, ...]:
-    """Enforce strict seed-split and ID/OOD topology separation; raise ``ConfigValidationError`` on leak."""
+    """Enforce strict seed-split and ID/OOD separation; raise ``ConfigValidationError`` on leak."""
     if split not in ("train", "val", "eval_id", "eval_ood", "test"):
         raise ConfigValidationError(
             f"Invalid rollout split {split!r}; expected 'train', 'val', 'eval_id', 'eval_ood', or 'test'.",
@@ -92,7 +97,6 @@ def validate_rollout_split(
         )
 
     seed_set = set(clean_seeds)
-    net_tag = f"{scenario.network_id} {scenario.scenario_id}".lower()
 
     if split == "train":
         illegal = sorted(seed_set - set(TRAIN_SEEDS))
@@ -101,11 +105,10 @@ def validate_rollout_split(
                 f"Train split seed-leak guard: seeds {illegal} are outside TRAIN_SEEDS (1000..1039).",
                 context={"split": split, "illegal_seeds": illegal, "scenario_id": scenario.scenario_id},
             )
-        if scenario.is_ood_regime or "grid3x3" not in net_tag:
+        if scenario.is_ood_regime:
             raise ConfigValidationError(
-                f"Train split topology-leak guard: scenario {scenario.scenario_id!r} "
-                f"(network={scenario.network_id!r}, is_ood={scenario.is_ood_regime}) is forbidden in training; "
-                "only in-distribution grid3x3 scenarios are allowed.",
+                f"Train split OOD-leak guard: scenario {scenario.scenario_id!r} "
+                f"(network={scenario.network_id!r}, is_ood=True) is forbidden in training.",
                 context={
                     "split": split,
                     "scenario_id": scenario.scenario_id,
@@ -121,11 +124,10 @@ def validate_rollout_split(
                 f"Validation split seed-leak guard: seeds {illegal} are outside VAL_SEEDS (2000..2009).",
                 context={"split": split, "illegal_seeds": illegal, "scenario_id": scenario.scenario_id},
             )
-        if scenario.is_ood_regime or "grid3x3" not in net_tag:
+        if scenario.is_ood_regime:
             raise ConfigValidationError(
-                f"Validation split topology-leak guard: scenario {scenario.scenario_id!r} "
-                f"(network={scenario.network_id!r}, is_ood={scenario.is_ood_regime}) is forbidden in validation; "
-                "only in-distribution grid3x3 scenarios are allowed.",
+                f"Validation split OOD-leak guard: scenario {scenario.scenario_id!r} "
+                f"(network={scenario.network_id!r}, is_ood=True) is forbidden in validation.",
                 context={
                     "split": split,
                     "scenario_id": scenario.scenario_id,
@@ -160,7 +162,7 @@ def validate_rollout_split(
                 context={"split": split, "scenario_id": scenario.scenario_id},
             )
 
-    else:  # split == "test" (held-out predictive evaluation on TEST_SEEDS across ID or OOD; blocked from train/val)
+    else:  # split == "test"
         illegal = sorted(seed_set - set(TEST_SEEDS))
         if illegal:
             raise ConfigValidationError(
@@ -171,12 +173,49 @@ def validate_rollout_split(
     return tuple(clean_seeds)
 
 
-def select_behavior_policy(seed: int) -> tuple[str, bool]:
-    """Deterministic mixed behavior schedule: 30% actuated, 30% FCFS, 20% heuristic, 20% exploratory."""
+def build_multicity_training_scenarios(
+    scenarios_dir: Path | str | None = None,
+    *,
+    must_exist_network_files: bool = False,
+) -> tuple[ScenarioConfig, ...]:
+    """Load all in-distribution (``is_ood_regime == False``) scenarios from ``configs/scenarios``."""
+    repo_root = Path(__file__).resolve().parents[2]
+    scen_root = Path(scenarios_dir) if scenarios_dir is not None else (repo_root / "configs" / "scenarios")
+    if not scen_root.is_dir():
+        raise ConfigValidationError(f"Scenarios directory not found: {scen_root}")
+
+    id_scenarios: list[ScenarioConfig] = []
+    for p in sorted(scen_root.glob("*.json")):
+        cfg = load_scenario_config(
+            p,
+            must_exist_network_files=must_exist_network_files,
+            repo_root=repo_root,
+        )
+        if not cfg.is_ood_regime:
+            id_scenarios.append(cfg)
+
+    if not id_scenarios:
+        raise ConfigValidationError(f"Zero in-distribution scenarios found in {scen_root}.")
+    return tuple(id_scenarios)
+
+
+def select_behavior_policy(seed: int, junction_control_mode: str = "regulated") -> tuple[str, bool]:
+    """Deterministic mixed behavior schedule tailored to regulated vs signal-free weaving junctions."""
     bucket = int(seed) % 10
-    if bucket in (0, 1, 2):
+    if junction_control_mode == "unregulated":
+        if bucket in (0, 1):
+            return "unregulated_unsignalized", False
+        if bucket in (2, 3, 4):
+            return "fcfs_reservation", False
+        if bucket in (5, 6, 7):
+            return "heuristic_radius_dbn", False
+        return "heuristic_radius_dbn", True
+
+    if bucket in (0, 1):
         return "actuated_signal", False
-    if bucket in (3, 4, 5):
+    if bucket in (2, 3):
+        return "max_pressure_signal", False
+    if bucket in (4, 5):
         return "fcfs_reservation", False
     if bucket in (6, 7):
         return "heuristic_radius_dbn", False
@@ -192,22 +231,27 @@ def _apply_exploratory_perturbation(
 ) -> SwarmControlAction:
     """Inject safe bounded-slowdown & edge-cost perturbations on exploratory rollouts.
 
-    Strictly respects ``ObservableSafetyFilter`` speed ceilings (``perturbed <= base_v``) and
-    stopped-vehicle deadzone (``base_v > 0.15``), while keeping ``post_safety_accels`` synchronized
-    with ``tracker.predict(...)``.
+    Strictly respects:
+    - Boundary Lock C: NEVER perturbs human-driven vehicles (``not vb.is_v2x_av``) or emergency
+      vehicles (``vb.is_emergency``).
+    - ``ObservableSafetyFilter`` ceilings (``perturbed <= base_v``) & stopped deadzone (``base_v > 0.15``).
+    - Synchronized ``post_safety_accels`` for ``tracker.predict(...)``.
     """
     new_speeds = dict(action.target_speeds)
     new_accels = dict(action.post_safety_accels)
     dt_safe = max(float(obs.dt), 1e-3)
     for vid in obs.active_veh_ids:
         if rng.random() < 0.15 and vid in new_speeds and vid in belief.vehicles:
+            vb = belief.vehicles[vid]
+            if not vb.is_v2x_av or vb.is_emergency:
+                continue
             base_v = float(new_speeds[vid])
             if base_v > 0.15:
                 perturbed = float(base_v * rng.uniform(0.60, 1.0))
                 if perturbed <= 0.15:
                     perturbed = 0.0
                 new_speeds[vid] = perturbed
-                v_est = float(belief.vehicles[vid].mean_v_mps)
+                v_est = float(vb.mean_v_mps)
                 new_accels[vid] = float(np.clip((perturbed - v_est) / dt_safe, -4.5, 2.6))
 
     new_costs = dict(action.broadcast_edge_costs) if action.broadcast_edge_costs is not None else None
@@ -269,7 +313,7 @@ def _build_corridor_turn_tables(
         veh_corr_idx[i] = corr_to_idx[vb.corridor_id]
         spec = topology.corridors[vb.corridor_id]
         if spec.is_exit_fringe:
-            # Boundary Lock A (#19 §1): exit-fringe corridor has zero downstream context by contract.
+            # Boundary Lock A: exit-fringe corridor has zero downstream context by contract.
             is_exit_veh[i] = True
             continue
         if len(vb.turn_probs) != len(spec.turn_options):
@@ -339,6 +383,26 @@ def _unpack_extracted_features(
         if cand_graph is not None
         else _get(raw_feats, "signed_path_gap_m")
     )
+    cc_dt_raw = (
+        _get(cand_graph, "conflict_cell_d_t_in_s")
+        if cand_graph is not None
+        else _get(raw_feats, "conflict_cell_d_t_in_s")
+    )
+    cc_ov_raw = (
+        _get(cand_graph, "conflict_cell_overlap_prob")
+        if cand_graph is not None
+        else _get(raw_feats, "conflict_cell_overlap_prob")
+    )
+    cc_sin_raw = (
+        _get(cand_graph, "conflict_crossing_sin")
+        if cand_graph is not None
+        else _get(raw_feats, "conflict_crossing_sin")
+    )
+    kin_hw_raw = (
+        _get(cand_graph, "kinematic_target_headway_s")
+        if cand_graph is not None
+        else _get(raw_feats, "kinematic_target_headway_s")
+    )
 
     cand_tuples_raw = _get(raw_feats, "candidate_edges", "candidates")
     corr_edge_index_raw = _get(raw_feats, "corridor_edge_index")
@@ -396,6 +460,26 @@ def _unpack_extracted_features(
         torch.as_tensor(signed_gap_raw, dtype=torch.float32).cpu()
         if signed_gap_raw is not None
         else (x_e[:, 6] * 50.0).clone()
+    )
+    conflict_cell_d_t_in_s = (
+        torch.as_tensor(cc_dt_raw, dtype=torch.float32).cpu()
+        if cc_dt_raw is not None
+        else (x_e[:, 18] * 10.0).clone()
+    )
+    conflict_cell_overlap_prob = (
+        torch.as_tensor(cc_ov_raw, dtype=torch.float32).cpu()
+        if cc_ov_raw is not None
+        else x_e[:, 19].clamp(0.0, 1.0).clone()
+    )
+    conflict_crossing_sin = (
+        torch.as_tensor(cc_sin_raw, dtype=torch.float32).cpu()
+        if cc_sin_raw is not None
+        else x_e[:, 20].clamp(0.0, 1.0).clone()
+    )
+    kinematic_target_headway_s = (
+        torch.as_tensor(kin_hw_raw, dtype=torch.float32).cpu()
+        if kin_hw_raw is not None
+        else torch.full((e_cand,), 1.30, dtype=torch.float32)
     )
 
     cand_triples: list[tuple[str, str, int]] = []
@@ -471,6 +555,10 @@ def _unpack_extracted_features(
         "p_conflict": p_conflict,
         "p_merge": p_merge,
         "signed_path_gap_m": signed_gap_m,
+        "conflict_cell_d_t_in_s": conflict_cell_d_t_in_s,
+        "conflict_cell_overlap_prob": conflict_cell_overlap_prob,
+        "conflict_crossing_sin": conflict_crossing_sin,
+        "kinematic_target_headway_s": kinematic_target_headway_s,
         "corridor_edge_index": corridor_edge_index,
         "topo_precedence": topo_precedence,
         "speed_evidence_pos": speed_evidence_pos,
@@ -496,8 +584,6 @@ def _select_contiguous_window_indices(
             f"got ({max_windows_per_episode}, {window_len_steps})."
         )
 
-    # Prefer placing windows inside [0, n_active - horizon_steps) when long enough so every supervised
-    # frame has a full un-truncated future horizon [t, t + H_p].
     usable_end = (
         n_active - horizon_steps
         if n_active >= max_windows_per_episode * window_len_steps + horizon_steps
@@ -562,7 +648,7 @@ def collect_single_rollout_episode(
     if behavior_policy_override is not None:
         policy_name, exploratory = behavior_policy_override, False
     else:
-        policy_name, exploratory = select_behavior_policy(seed)
+        policy_name, exploratory = select_behavior_policy(seed, scenario.junction_control_mode)
 
     update_crash_context(policy_name=policy_name)
 
@@ -743,6 +829,7 @@ def collect_single_rollout_episode(
             veh_order=veh_ids,
             horizon_s=exp_cfg.dbn.prediction_horizon_s,
             delay_threshold_s=exp_cfg.dbn.delay_threshold_s,
+            weaving_offset_max_s=exp_cfg.dbn.weaving_offset_max_s,
         )
 
         x_v: torch.Tensor = unpacked["x_v"]
@@ -770,12 +857,22 @@ def collect_single_rollout_episode(
                 "x_edge": x_e,
                 "x_corridor_edge": x_cc,
                 "edge_index": edge_index,
+                "edge_relations": unpacked["edge_relations"].to(dtype=torch.int32),
+                "p_conflict": unpacked["p_conflict"],
+                "p_merge": unpacked["p_merge"],
                 "signed_path_gap_m": unpacked["signed_path_gap_m"],
+                "conflict_cell_d_t_in_s": unpacked["conflict_cell_d_t_in_s"],
+                "conflict_cell_overlap_prob": unpacked["conflict_cell_overlap_prob"],
+                "conflict_crossing_sin": unpacked["conflict_crossing_sin"],
+                "kinematic_target_headway_s": unpacked["kinematic_target_headway_s"],
                 "y_delay": torch.from_numpy(lbl.y_delay),
                 "tau_delay_s": torch.from_numpy(lbl.tau_delay_s),
                 "y_spillback": torch.from_numpy(lbl.y_spillback),
                 "y_edge": torch.from_numpy(lbl.y_edge),
                 "rank_pairs": torch.from_numpy(lbl.rank_pairs).to(dtype=torch.int32),
+                "y_weaving_offset_s": torch.from_numpy(lbl.y_weaving_offset_s),
+                "y_clearance": torch.from_numpy(lbl.y_clearance),
+                "y_target_headway_s": torch.from_numpy(lbl.y_target_headway_s),
             }
         )
 
@@ -789,6 +886,9 @@ def collect_single_rollout_episode(
         "split": split,
         "scenario_id": scenario.scenario_id,
         "network_id": scenario.network_id,
+        "city_name": scenario.city_name,
+        "traffic_regime": scenario.traffic_regime,
+        "junction_control_mode": scenario.junction_control_mode,
         "seed": int(seed),
         "behavior_policy": f"{policy_name}{'_exploratory' if exploratory else ''}",
         "dt": float(scenario.step_length_s),
@@ -800,6 +900,7 @@ def collect_single_rollout_episode(
     os.replace(tmp_path, shard_path)
 
     pos_delay = sum(int((s["y_delay"] > 0.5).sum().item()) for s in serialized_steps)
+    pos_clear = sum(int((s["y_clearance"] > 0.5).sum().item()) for s in serialized_steps)
     tot_nodes = sum(int(s["y_delay"].numel()) for s in serialized_steps)
     pos_edges = sum(int((s["y_edge"] > 0.5).sum().item()) for s in serialized_steps)
     tot_edges = sum(int(s["y_edge"].numel()) for s in serialized_steps)
@@ -809,12 +910,16 @@ def collect_single_rollout_episode(
         "shard_sha256": file_sha256(shard_path),
         "scenario_id": scenario.scenario_id,
         "network_id": scenario.network_id,
+        "city_name": scenario.city_name,
+        "traffic_regime": scenario.traffic_regime,
+        "junction_control_mode": scenario.junction_control_mode,
         "seed": int(seed),
         "split": split,
         "behavior_policy": shard_payload["behavior_policy"],
         "num_steps": len(serialized_steps),
         "total_vehicle_nodes": tot_nodes,
         "positive_delay_nodes": pos_delay,
+        "positive_clearance_nodes": pos_clear,
         "total_candidate_edges": tot_edges,
         "positive_causal_edges": pos_edges,
     }
@@ -878,7 +983,7 @@ def collect_rollout_dataset(
     topology_loader: Callable[..., RoadTopology] | None = None,
     feature_extractor_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Collect a zero-leakage multi-episode rollout dataset and write ``manifest.json``."""
+    """Collect a zero-leakage multi-city / multi-regime rollout dataset and write ``manifest.json``."""
     if not scenarios:
         raise ConfigValidationError("collect_rollout_dataset requires at least one ScenarioConfig.")
     if max_workers < 1:
@@ -896,8 +1001,6 @@ def collect_rollout_dataset(
         if idx == 0:
             clean_seeds_union = list(validated_seeds)
 
-    # Distribute seeds across scenarios (if multiple ID scenarios e.g. nominal/rush/noisy are given,
-    # round-robin seeds across scenarios so each seed runs cleanly, or if 1 scenario run all seeds).
     ordered_seeds = list(validate_rollout_split(scenarios[0], seeds, split))
     for s_idx, seed in enumerate(ordered_seeds):
         scen = scenarios[s_idx % len(scenarios)]
@@ -971,6 +1074,9 @@ def collect_rollout_dataset(
         "schema_version": SCHEMA_VERSION,
         "split": split,
         "scenarios": [s.scenario_id for s in scenarios],
+        "cities": sorted({s.city_name for s in scenarios}),
+        "traffic_regimes": sorted({s.traffic_regime for s in scenarios}),
+        "junction_control_modes": sorted({s.junction_control_mode for s in scenarios}),
         "scenario_config_sha256s": {s.scenario_id: config_sha256(s) for s in scenarios},
         "dbn_config_sha256": config_sha256(dbn_cfg),
         "seeds": clean_seeds_union,
@@ -1046,6 +1152,11 @@ def load_rollout_shards(
         shard = torch.load(shard_path, map_location="cpu", weights_only=True)
         if not isinstance(shard, dict) or "steps" not in shard:
             raise ConfigValidationError(f"Malformed shard structure in {shard_path}.")
+        if shard.get("schema_version") != SCHEMA_VERSION:
+            raise ConfigValidationError(
+                f"Rollout shard schema_version={shard.get('schema_version')} != {SCHEMA_VERSION}.",
+                context={"shard_path": str(shard_path)},
+            )
         episodes.append(shard)
 
     if not episodes:
@@ -1055,6 +1166,7 @@ def load_rollout_shards(
 
 __all__ = [
     "RolloutSplit",
+    "build_multicity_training_scenarios",
     "collect_rollout_dataset",
     "collect_single_rollout_episode",
     "load_rollout_shards",

@@ -1,10 +1,11 @@
 """Warmed CPU DBN structure-update & inference latency scaling benchmark across N = 16 ... 256.
 
-Benchmarks online per-step latency (structure scoring + DAG pruning + Sum-Product LBP inference)
-on CPU across swarm sizes ``N in {16, 32, 64, 128, 256}`` for:
-1. ``neural_dbn`` (``STGraphTransformerDBN`` + division-free prefix-suffix LBP in ``inference_mode``)
+Benchmarks online per-step latency (2D conflict-cell candidate pruning + v0.3 multi-regime feature
+extraction + structure scoring + DAG pruning + Sum-Product LBP inference) on CPU across swarm sizes
+``N in {16, 32, 64, 128, 256}`` for:
+1. ``neural_dbn`` (``STGraphTransformerDBN`` + continuous weaving/clearance heads + division-free LBP)
 2. ``online_bic_dbn`` (candidate-pruned sliding-window empirical BIC + LBP)
-3. ``heuristic_radius_dbn`` (kinematic radius/conflict heuristic DBN + LBP)
+3. ``heuristic_radius_dbn`` (kinematic radius/2D conflict heuristic DBN + LBP)
 4. ``unconstrained_bic`` (dense ``O(N^2)`` all-pairs sliding-window BIC reference + LBP)
 
 Outputs ``scaling.json`` directly compatible with :func:`swarm.viz.plots_2d.plot_latency_scaling`.
@@ -28,9 +29,13 @@ import torch
 
 from ..config import DBNConfig, ModelPresetName, get_model_preset
 from ..contracts import (
+    ConflictCellSpec,
     CorridorBeliefStats,
     CorridorSpec,
+    CrosswalkBelief,
+    CrosswalkSpec,
     DBNStateSnapshot,
+    JunctionControlMode,
     JunctionSpec,
     RoadTopology,
     SCHEMA_VERSION,
@@ -65,8 +70,8 @@ def _bind_and_call(fn: Callable[..., Any], candidate_kwargs: Mapping[str, Any]) 
 
 
 def build_benchmark_grid_topology(grid_dim: int = 4, block_length_m: float = 150.0) -> RoadTopology:
-    """Construct a valid Boundary-Lock-A-compliant synthetic urban grid :class:`RoadTopology`
-    for standalone CPU scaling benchmarks when no SUMO ``.net.xml`` is supplied."""
+    """Construct a Boundary-Lock-A-compliant synthetic urban grid :class:`RoadTopology` with both
+    regulated TLS and unregulated 2D ``ConflictCellSpec`` weaving junctions + ``CrosswalkSpec``s."""
     if grid_dim < 2:
         raise ConfigValidationError(f"grid_dim must be >= 2, got {grid_dim}.")
 
@@ -121,7 +126,7 @@ def build_benchmark_grid_topology(grid_dim: int = 4, block_length_m: float = 150
         inc_by_junc[v].append((cid, dvec, is_in))
         out_by_junc[u].append((cid, dvec, is_out, v))
 
-    # Assign per-junction turn options & realistic crossing/merging foe matrices
+    # Assign per-junction turn options, 2D swept-polygon conflict cells, crosswalks, & foe matrices
     junc_specs: dict[str, JunctionSpec] = {}
     turn_map_by_cid: dict[str, tuple[TurnOption, ...]] = {}
 
@@ -143,52 +148,79 @@ def build_benchmark_grid_topology(grid_dim: int = 4, block_length_m: float = 150
             )
             continue
 
-        # Interior 4-way signalized junction
-        tls_id = f"TLS_{jid}"
-        all_turns: list[tuple[str, str, tuple[float, float], tuple[float, float], float]] = []
+        # Alternate interior junctions between signalized ("regulated") and signal-free ("unregulated")
+        parts_rc = jid.split("_")
+        r_idx, c_idx = int(parts_rc[1]), int(parts_rc[2])
+        is_unreg = (r_idx + c_idx) % 2 == 1
+        ctrl_mode: JunctionControlMode = "unregulated" if is_unreg else "regulated"
+        tls_id = None if is_unreg else f"TLS_{jid}"
+
+        all_turns: list[tuple[str, int, str, tuple[float, float], tuple[float, float], float]] = []
         inc_list = sorted(inc_by_junc[jid], key=lambda t: t[0])
         out_list = sorted(out_by_junc[jid], key=lambda t: t[0])
 
         per_inc_turns: dict[str, list[tuple[str, float, int]]] = {}
         for icid, ivec, _ in inc_list:
             sub: list[tuple[str, float, tuple[float, float]]] = []
-            for ocid, ovec, _, ov in out_list:
-                # Skip U-turns back to reverse of same pair
+            for ocid, ovec, _, _ov in out_list:
                 dot = ivec[0] * ovec[0] + ivec[1] * ovec[1]
                 cross = ivec[0] * ovec[1] - ivec[1] * ovec[0]
                 if dot < -0.95:
                     continue
                 ang = math.atan2(cross, dot)
                 sub.append((ocid, ang, ovec))
-            # Sort by signed CCW turn angle descending (left > thru > right)
             sub.sort(key=lambda x: x[1], reverse=True)
             per_inc_turns[icid] = []
-            for ocid, ang, ovec in sub:
+            for local_t_idx, (ocid, ang, ovec) in enumerate(sub):
                 g_idx = len(all_turns)
-                all_turns.append((icid, ocid, ivec, ovec, ang))
+                all_turns.append((icid, local_t_idx, ocid, ivec, ovec, ang))
                 per_inc_turns[icid].append((ocid, ang, g_idx))
 
         n_links = len(all_turns)
         foe = np.zeros((n_links, n_links), dtype=bool)
+        conflict_cells: list[ConflictCellSpec] = []
+
         for a_i in range(n_links):
-            ic_a, oc_a, iv_a, _, ang_a = all_turns[a_i]
+            ic_a, t_a, oc_a, iv_a, _, ang_a = all_turns[a_i]
             for b_i in range(a_i + 1, n_links):
-                ic_b, oc_b, iv_b, _, ang_b = all_turns[b_i]
+                ic_b, t_b, oc_b, iv_b, _, ang_b = all_turns[b_i]
                 if ic_a == ic_b:
                     continue
+                conflicts = False
+                is_merge = False
                 if oc_a == oc_b:
-                    # Merging into same outgoing corridor conflicts
+                    conflicts = True
+                    is_merge = True
+                else:
+                    dot_in = iv_a[0] * iv_b[0] + iv_a[1] * iv_b[1]
+                    if abs(dot_in) < 0.5:
+                        if not (ang_a < -0.5 and ang_b < -0.5):
+                            conflicts = True
+                    elif dot_in < -0.5:
+                        if ang_a > 0.35 or ang_b > 0.35:
+                            conflicts = True
+                if conflicts:
                     foe[a_i, b_i] = foe[b_i, a_i] = True
-                    continue
-                dot_in = iv_a[0] * iv_b[0] + iv_a[1] * iv_b[1]
-                if abs(dot_in) < 0.5:
-                    # Perpendicular approaches conflict unless both are right turns into distinct corridors
-                    if not (ang_a < -0.5 and ang_b < -0.5):
-                        foe[a_i, b_i] = foe[b_i, a_i] = True
-                elif dot_in < -0.5:
-                    # Opposing approaches conflict if either turns left across oncoming thru/right
-                    if ang_a > 0.35 or ang_b > 0.35:
-                        foe[a_i, b_i] = foe[b_i, a_i] = True
+                    cross_in = iv_a[0] * iv_b[1] - iv_a[1] * iv_b[0]
+                    dot_in = iv_a[0] * iv_b[0] + iv_a[1] * iv_b[1]
+                    cross_ang = math.atan2(cross_in, dot_in)
+                    s_a_in = 10.5 if is_merge else (4.0 + 1.5 * float(t_a))
+                    s_b_in = 10.5 if is_merge else (4.0 + 1.5 * float(t_b))
+                    conflict_cells.append(
+                        ConflictCellSpec(
+                            turn_a=(ic_a, t_a),
+                            turn_b=(ic_b, t_b),
+                            s_a_in_m=s_a_in,
+                            s_a_out_m=s_a_in + 4.2,
+                            s_b_in_m=s_b_in,
+                            s_b_out_m=s_b_in + 4.2,
+                            conflict_xy=xy,
+                            crossing_angle_rad=cross_ang,
+                            via_a_length_m=15.0,
+                            via_b_length_m=15.0,
+                            is_merge=is_merge,
+                        )
+                    )
 
         for icid, entries in per_inc_turns.items():
             opts: list[TurnOption] = []
@@ -201,11 +233,30 @@ def build_benchmark_grid_topology(grid_dim: int = 4, block_length_m: float = 150
                         to_edge=f"{ocid}_e0",
                         angle_rad=ang,
                         tls_id=tls_id,
-                        tls_link_indices=(g_idx,),
-                        junction_req_indices=(g_idx,),
+                        tls_link_indices=() if is_unreg else (g_idx,),
+                        junction_req_indices=() if is_unreg else (g_idx,),
+                        via_length_m=15.0,
+                        turn_radius_m=12.0 if abs(ang) > 0.4 else 40.0,
                     )
                 )
             turn_map_by_cid[icid] = tuple(opts)
+
+        crosswalks: list[CrosswalkSpec] = []
+        for cw_idx, (icid, ivec, _) in enumerate(inc_list[:2]):
+            conf_turns = tuple((icid, t_i) for t_i in range(len(per_inc_turns[icid])))
+            crosswalks.append(
+                CrosswalkSpec(
+                    crosswalk_id=f"CW_{jid}_{cw_idx}",
+                    junction_id=jid,
+                    edge_id=f"{icid}_e0",
+                    length_m=7.2,
+                    width_m=3.0,
+                    center_xy=(xy[0] - 8.0 * ivec[0], xy[1] - 8.0 * ivec[1]),
+                    conflicting_turns=conf_turns,
+                    s_conflict_in_m=tuple(1.0 for _ in conf_turns),
+                    s_conflict_out_m=tuple(4.0 for _ in conf_turns),
+                )
+            )
 
         junc_specs[jid] = JunctionSpec(
             junction_id=jid,
@@ -213,9 +264,12 @@ def build_benchmark_grid_topology(grid_dim: int = 4, block_length_m: float = 150
             coord_xy=xy,
             incoming_corridors=tuple(x[0] for x in inc_list),
             outgoing_corridors=tuple(x[0] for x in out_list),
-            num_tls_links=n_links,
-            tls_link_foe_matrix=foe,
-            req_foe_matrix=foe.copy(),
+            num_tls_links=0 if is_unreg else n_links,
+            tls_link_foe_matrix=np.zeros((0, 0), dtype=bool) if is_unreg else foe,
+            req_foe_matrix=np.zeros((0, 0), dtype=bool) if is_unreg else foe.copy(),
+            control_mode=ctrl_mode,
+            conflict_cells=tuple(conflict_cells),
+            crosswalks=tuple(crosswalks),
         )
 
     succ: dict[str, tuple[str, ...]] = {}
@@ -236,6 +290,7 @@ def build_benchmark_grid_topology(grid_dim: int = 4, block_length_m: float = 150
             turn_options=t_opts,
             is_entry_fringe=is_in,
             is_exit_fringe=is_out,
+            has_sidewalk=True,
         )
         edge_to_corridor[eid] = cid
         edge_offset[eid] = 0.0
@@ -267,7 +322,7 @@ def _generate_belief_sequence(
     seed: int,
     dt: float = 0.5,
 ) -> list[SwarmBeliefState]:
-    """Generate a realistic kinematics-consistent sequence of ``SwarmBeliefState`` ticks for size ``N``."""
+    """Generate a realistic multi-regime sequence of ``SwarmBeliefState`` ticks for size ``N``."""
     rng = np.random.default_rng(seed)
     non_exit_cids = sorted(cid for cid, spec in topology.corridors.items() if not spec.is_exit_fringe)
     if not non_exit_cids:
@@ -293,12 +348,16 @@ def _generate_belief_sequence(
             turn_prefs.append(tuple(float(x) for x in raw_p))
 
     tls_states: dict[str, str] = {}
-    for jspec in topology.junctions.values():
+    junc_modes: dict[str, JunctionControlMode] = {}
+    for jid, jspec in topology.junctions.items():
+        if not jid.startswith("F_"):
+            junc_modes[jid] = jspec.control_mode
         if jspec.tls_id is not None and jspec.num_tls_links > 0:
             half = max(1, jspec.num_tls_links // 2)
             tls_states[jspec.tls_id] = "G" * half + "r" * (jspec.num_tls_links - half)
 
-    open_lanes = {eid: spec.base_lanes for cid, spec in topology.corridors.items() for eid in spec.edges}
+    open_lanes = {eid: spec.base_lanes for spec in topology.corridors.values() for eid in spec.edges}
+    sorted_cws = sorted(topology.crosswalks.values(), key=lambda cw: cw.crosswalk_id)
 
     sequence: list[SwarmBeliefState] = []
     for step_idx in range(num_steps):
@@ -315,7 +374,6 @@ def _generate_belief_sequence(
             cid = assigned_cid[i]
             spec = topology.corridors[cid]
             if s_pos[i] >= spec.length_m - 2.0 and spec.turn_options:
-                # Transition to highest-probability non-exit successor if possible
                 next_cid = spec.turn_options[int(np.argmax(turn_prefs[i]))].to_corridor
                 if topology.corridors[next_cid].is_exit_fringe:
                     next_cid = non_exit_cids[(i + step_idx) % len(non_exit_cids)]
@@ -338,6 +396,8 @@ def _generate_belief_sequence(
                 * (1.0 / (1.0 + math.exp(-((2.5 - float(speeds[i])) / 0.8))))
             )
             obs_age = float((step_idx + i) % 3) * dt if rng.random() < 0.15 else 0.0
+            is_emerg = bool(i == 0 and n_vehicles >= 8)
+            is_av = True if is_emerg else bool(i % 4 != 3)
 
             vb = VehicleBelief(
                 veh_id=vid,
@@ -346,8 +406,8 @@ def _generate_belief_sequence(
                 edge_id=spec.edges[0],
                 in_junction_id=None,
                 lane_index=i % spec.base_lanes,
-                length_m=4.5,
-                width_m=1.85,
+                length_m=6.2 if is_emerg else (4.8 if not is_av else 4.5),
+                width_m=2.15 if is_emerg else 1.85,
                 mean_s_m=float(np.clip(s_pos[i], 0.0, spec.length_m)),
                 mean_v_mps=float(speeds[i]),
                 cov_2x2=cov,
@@ -362,9 +422,28 @@ def _generate_belief_sequence(
                 noisy_leader_gap_m=None,
                 noisy_leader_speed_mps=None,
                 last_v2x_poll_time=-10.0,
+                vtype_id="av_emergency" if is_emerg else ("passenger_urban" if is_av else "human_urban"),
+                is_v2x_av=is_av,
+                is_emergency=is_emerg,
             )
             vehs[vid] = vb
             by_corr[cid].append(vb)
+
+        cw_beliefs: dict[str, CrosswalkBelief] = {}
+        cw_prob_by_edge: dict[str, float] = {}
+        for cw_i, cw in enumerate(sorted_cws):
+            occ_p = 0.65 if ((step_idx + cw_i) % 5 == 0) else 0.08
+            cw_beliefs[cw.crosswalk_id] = CrosswalkBelief(
+                crosswalk_id=cw.crosswalk_id,
+                junction_id=cw.junction_id,
+                expected_ped_count=1.8 if occ_p > 0.5 else 0.1,
+                occupancy_prob=occ_p,
+                jaywalk_prob=0.05 if occ_p > 0.5 else 0.0,
+                estimated_clear_eta_s=2.5 if occ_p > 0.5 else 0.0,
+                obs_age_s=0.0,
+                edge_id=cw.edge_id,
+            )
+            cw_prob_by_edge[cw.edge_id] = max(cw_prob_by_edge.get(cw.edge_id, 0.0), occ_p)
 
         inflow_acc: dict[str, float] = {cid: 0.0 for cid in topology.corridors}
         for vb in vehs.values():
@@ -384,6 +463,8 @@ def _generate_belief_sequence(
                 surv *= 1.0 - v_item.tail_blockage_score
             t_prob = 0.0 if spec.is_entry_fringe else float(1.0 - surv)
             m_spd = float(sum(v_item.mean_v_mps for v_item in cvs) / cnt) if cnt > 0 else spec.speed_limit_mps
+            av_frac = float(sum(1.0 for v_item in cvs if v_item.is_v2x_av) / cnt) if cnt > 0 else 1.0
+            ped_p = max((cw_prob_by_edge.get(eid, 0.0) for eid in spec.edges), default=0.0)
             corr_stats[cid] = CorridorBeliefStats(
                 corridor_id=cid,
                 active_count=cnt,
@@ -393,6 +474,8 @@ def _generate_belief_sequence(
                 tail_blockage_prob=t_prob,
                 expected_inflow=inflow_acc[cid],
                 mean_speed_mps=m_spd,
+                av_fraction=av_frac,
+                ped_conflict_prob=ped_p,
             )
 
         sequence.append(
@@ -403,6 +486,9 @@ def _generate_belief_sequence(
                 corridors=corr_stats,
                 open_lanes_by_edge=dict(open_lanes),
                 tls_states=dict(tls_states),
+                crosswalks=cw_beliefs,
+                grip_mu=0.72,
+                junction_control_modes=dict(junc_modes),
             )
         )
 
@@ -432,7 +518,6 @@ class _UnconstrainedAllPairsBICBenchmarkUpdater:
         veh_ids = tuple(sorted(belief.vehicles))
         n_v = len(veh_ids)
 
-        # Record current kinematic delay proxy observation into sliding window
         curr_slow: dict[str, float] = {}
         prec_list: list[float] = []
         ev_list: list[float] = []
@@ -443,14 +528,13 @@ class _UnconstrainedAllPairsBICBenchmarkUpdater:
                 0.0 if vb.obs_age_s <= 1.0 else -1.0
             )
             curr_slow[vid] = is_delayed
-            prec_list.append(-vb.free_eta_s + 15.0 * vb.tail_blockage_score)
+            prec_list.append(-vb.free_eta_s + 15.0 * vb.tail_blockage_score + (6.0 if vb.is_emergency else 0.0))
             sig = 1.0 / (1.0 + math.exp(-((0.45 * vmax - vb.mean_v_mps) / 1.2)))
             ev_list.append(0.5 + 0.42 * math.exp(-vb.obs_age_s / 3.0) * (2.0 * sig - 1.0))
 
         prev_hist = list(self._history)
         self._history.append(curr_slow)
 
-        # Dense all-pairs precedence ordering & sliding-window sufficiency scan O(W * N^2)
         prec_np = np.asarray(prec_list, dtype=np.float64)
         w_len = len(prev_hist)
         src_edges: list[int] = []
@@ -458,7 +542,6 @@ class _UnconstrainedAllPairsBICBenchmarkUpdater:
         omegas: list[float] = []
 
         if w_len >= 2 and n_v >= 2:
-            # Build observation matrix [W, N] (-1 denotes missing due to dropout/unborn)
             obs_mat = np.full((w_len, n_v), -1.0, dtype=np.float32)
             for t_i, h_dict in enumerate(prev_hist):
                 for v_i, vid in enumerate(veh_ids):
@@ -466,12 +549,11 @@ class _UnconstrainedAllPairsBICBenchmarkUpdater:
                     if val >= 0.0:
                         obs_mat[t_i, v_i] = val
 
-            prev_valid = obs_mat[:-1] >= 0.0  # [W-1, N]
+            prev_valid = obs_mat[:-1] >= 0.0
             prev_one = obs_mat[:-1] > 0.5
-            next_valid = obs_mat[1:] >= 0.0   # [W-1, N]
+            next_valid = obs_mat[1:] >= 0.0
             next_one = obs_mat[1:] > 0.5
 
-            # Evaluate all N*(N-1) ordered pairs respecting precedence order
             for j in range(n_v):
                 vj_val = prev_valid[:, j]
                 vj_one = prev_one[:, j]
@@ -647,11 +729,21 @@ def run_scaling_benchmark(
     synthetic_neural_updater: NeuralDBNUpdater | None = None
     if "neural_dbn" in methods and ckpt_resolved is None:
         torch.manual_seed(seed)
-        net = STGraphTransformerDBN(preset=preset_spec, prediction_horizon_s=cfg.prediction_horizon_s)
+        net = STGraphTransformerDBN(
+            preset=preset_spec,
+            prediction_horizon_s=cfg.prediction_horizon_s,
+            weaving_offset_max_s=cfg.weaving_offset_max_s,
+        )
         synthetic_neural_updater = NeuralDBNUpdater(
             model=net,
             normalizer=FeatureNormalizer.identity(),
-            temperatures=TemperatureScales(t_edge=1.0, t_delay=1.0, t_link=1.0, calibrated=True),
+            temperatures=TemperatureScales(
+                t_edge=1.0,
+                t_delay=1.0,
+                t_link=1.0,
+                t_clearance=1.0,
+                calibrated=True,
+            ),
             dbn_cfg=cfg,
             policy_name="neural_dbn",
         )
@@ -660,7 +752,6 @@ def run_scaling_benchmark(
     flat_records: list[dict[str, Any]] = []
 
     for n_veh in swarm_sizes:
-        # Pre-generate history window (for BIC sufficiency) + warmup + timed steps
         hist_steps = cfg.bic_window_steps if ("online_bic_dbn" in methods or "unconstrained_bic" in methods) else 2
         total_seq_len = hist_steps + warmup_repeats + repeats
         belief_seq = _generate_belief_sequence(topo, n_veh, total_seq_len, seed=seed + n_veh)

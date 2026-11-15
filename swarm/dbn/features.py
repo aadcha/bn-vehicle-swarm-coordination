@@ -1,14 +1,14 @@
 """Pure-observable heterogeneous feature extraction & strict training-split standardization.
 
-Produces exact schema-locked tensors:
-- ``X_V``  : ``float32 [N_t, 21]``  (:data:`swarm.contracts.NODE_FEATURE_NAMES`)
-- ``X_C``  : ``float32 [N_C, 12]``  (:data:`swarm.contracts.CORRIDOR_FEATURE_NAMES`)
-- ``X_E``  : ``float32 [E_cand, 18]`` (:data:`swarm.contracts.EDGE_FEATURE_NAMES`)
-- ``X_CC`` : ``float32 [E_C, 6]``   (:data:`swarm.contracts.CORRIDOR_EDGE_FEATURE_NAMES`)
+Produces exact v0.3 schema-locked tensors (``SCHEMA_VERSION = 3``):
+- ``X_V``  : ``float32 [N_t, 28]``  (:data:`swarm.contracts.NODE_FEATURE_NAMES`)
+- ``X_C``  : ``float32 [N_C, 16]``  (:data:`swarm.contracts.CORRIDOR_FEATURE_NAMES`)
+- ``X_E``  : ``float32 [E_cand, 24]`` (:data:`swarm.contracts.EDGE_FEATURE_NAMES`)
+- ``X_CC`` : ``float32 [E_C, 8]``   (:data:`swarm.contracts.CORRIDOR_EDGE_FEATURE_NAMES`)
 
 Boundary Lock A (``#19`` §1) is enforced strictly: exit-fringe corridors with zero turn options
 produce zero expected downstream vectors; non-exit corridors with zero turn options raise
-:class:`TopologyIntegrityError`. Zero simulator ground-truth imports exist in this module.
+:class:`TopologyIntegrityError`. Zero simulator ground-truth or hidden route imports exist here.
 """
 
 from __future__ import annotations
@@ -50,6 +50,34 @@ def _safe_logit(p: np.ndarray | float, eps: float = 1e-4) -> np.ndarray | float:
     return math.log(pc_s / (1.0 - pc_s))
 
 
+def _active_junction_is_unregulated(
+    junction_id: str,
+    belief: SwarmBeliefState,
+    topology: RoadTopology,
+) -> bool:
+    mode = belief.junction_control_modes.get(junction_id)
+    if mode is not None:
+        return mode == "unregulated"
+    junc = topology.junctions.get(junction_id)
+    if junc is None:
+        raise TopologyIntegrityError(
+            f"Unknown junction_id={junction_id!r} in _active_junction_is_unregulated.",
+            context={"junction_id": junction_id},
+        )
+    return junc.control_mode == "unregulated"
+
+
+def _crosswalk_conflict_prob(cw_id: str, belief: SwarmBeliefState) -> float:
+    cw_bel = belief.crosswalks.get(cw_id)
+    if cw_bel is None:
+        return 0.0
+    occ = float(cw_bel.occupancy_prob)
+    jw = float(cw_bel.jaywalk_prob)
+    require_finite(occ, f"CrosswalkBelief[{cw_id}].occupancy_prob")
+    require_finite(jw, f"CrosswalkBelief[{cw_id}].jaywalk_prob")
+    return float(min(1.0, max(0.0, occ + 0.5 * jw)))
+
+
 @dataclass(frozen=True)
 class GraphFeatureBatch:
     """Heterogeneous observable graph feature tensors and topological routing indices for step ``t``."""
@@ -59,16 +87,16 @@ class GraphFeatureBatch:
     candidate_graph: CandidateGraph
     corridor_ids: tuple[str, ...]
     corridor_to_idx: dict[str, int]
-    x_veh: np.ndarray                        # float32 [N_t, 21]
-    x_corridor: np.ndarray                   # float32 [N_C, 12]
-    x_edge: np.ndarray                       # float32 [E_cand, 18]
-    x_corridor_edge: np.ndarray              # float32 [E_C, 6]
+    x_veh: np.ndarray                        # float32 [N_t, 28]
+    x_corridor: np.ndarray                   # float32 [N_C, 16]
+    x_edge: np.ndarray                       # float32 [E_cand, 24]
+    x_corridor_edge: np.ndarray              # float32 [E_C, 8]
     corridor_edge_index: np.ndarray          # int64 [2, E_C]
     veh_corridor_idx: np.ndarray             # int64 [N_t]
     veh_turn_src_idx: np.ndarray             # int64 [M_turns]
     veh_turn_out_corridor_idx: np.ndarray    # int64 [M_turns]
     veh_turn_prob: np.ndarray                # float32 [M_turns]
-    topo_precedence: np.ndarray              # float32 [N_t]: r_topo(i, b_t) = -ETA_i + 15.0 * b_tail(i)
+    topo_precedence: np.ndarray              # float32 [N_t]: causal precedence anchor r_topo(i, b_t)
     speed_evidence_pos: np.ndarray           # float32 [N_t]: soft local delay likelihood L_i^t(D_i^t = 1)
     prev_delay_post: np.ndarray              # float32 [N_t]
     prev_edge_omega: np.ndarray              # float32 [E_cand]
@@ -80,8 +108,10 @@ def _tls_green_fraction_for_links(
     links: Sequence[tuple[str, int]],
     tls_states: Mapping[str, str],
     context_label: str,
+    *,
+    is_unregulated: bool = False,
 ) -> float:
-    if not links:
+    if is_unregulated or not links:
         return 1.0
     green_count = 0
     evaluated = 0
@@ -109,12 +139,18 @@ def _extract_corridor_features(
     topo_cache: TopologyLookupCache,
     dbn_cfg: DBNConfig,
     prev_snapshot: DBNStateSnapshot | None,
+    cw_probs: Mapping[str, float],
     *,
     reset_temporal_prior: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build ``X_C [N_C, 12]`` and ``X_CC [E_C, 6]`` strictly from observable corridor beliefs."""
+    """Build ``X_C [N_C, 16]`` and ``X_CC [E_C, 8]`` strictly from observable corridor & crosswalk beliefs."""
     n_c = len(topo_cache.corridor_ids)
     x_c = np.zeros((n_c, CORRIDOR_FEATURE_DIM), dtype=np.float32)
+    grip_norm = float(min(1.25, max(0.15, float(belief.grip_mu) / 0.85)))
+    junc_unreg_map = {
+        jid: _active_junction_is_unregulated(jid, belief, topology)
+        for jid in topology.junctions
+    }
 
     caps_now = np.zeros(n_c, dtype=np.float32)
     for idx, cid in enumerate(topo_cache.corridor_ids):
@@ -130,19 +166,44 @@ def _extract_corridor_features(
         else:
             prev_q = dbn_cfg.prior_base_prob
 
+        if spec.is_exit_fringe:
+            to_unreg = False
+        else:
+            if spec.to_junction not in junc_unreg_map:
+                raise TopologyIntegrityError(
+                    f"Unknown junction_id={spec.to_junction!r} in _extract_corridor_features.",
+                    context={"junction_id": spec.to_junction},
+                )
+            to_unreg = junc_unreg_map[spec.to_junction]
+
         tls_green = _tls_green_fraction_for_links(
             topo_cache.corridor_tls_links[idx],
             belief.tls_states,
             f"corridor:{cid}",
+            is_unregulated=to_unreg,
         )
         base_lanes = float(max(spec.base_lanes, 1))
         cap_eff = float(max(cstats.storage_capacity, 1))
         caps_now[idx] = cap_eff
 
+        curb_block = 0.0
+        if belief.curb_blockages_by_edge:
+            for eid in spec.edges:
+                cb_val = float(belief.curb_blockages_by_edge.get(eid, 0.0))
+                require_finite(cb_val, f"curb_blockages_by_edge[{eid}]")
+                curb_block = max(curb_block, min(1.0, max(0.0, cb_val)))
+
+        junc_cw_max = 0.0
+        if cw_probs:
+            for cw_id in topo_cache.corridor_to_junc_crosswalk_ids[idx]:
+                junc_cw_max = max(junc_cw_max, cw_probs.get(cw_id, 0.0))
+        corr_ped_p = min(1.0, max(0.0, float(cstats.ped_conflict_prob)))
+        cw_occ_max = max(corr_ped_p, junc_cw_max)
+
         x_c[idx, 0] = topo_cache.corridor_static_base[idx, 0]
         x_c[idx, 1] = topo_cache.corridor_static_base[idx, 1]
         x_c[idx, 2] = float(cstats.effective_lanes) / 4.0
-        x_c[idx, 3] = float(cstats.effective_lanes) / base_lanes
+        x_c[idx, 3] = max(0.0, (float(cstats.effective_lanes) - 0.85 * curb_block) / base_lanes)
         x_c[idx, 4] = min(cap_eff, 40.0) / 20.0
         x_c[idx, 5] = float(cstats.occupancy_ratio)
         x_c[idx, 6] = float(cstats.tail_blockage_prob)
@@ -151,6 +212,10 @@ def _extract_corridor_features(
         x_c[idx, 9] = tls_green
         x_c[idx, 10] = prev_q
         x_c[idx, 11] = topo_cache.corridor_static_base[idx, 3]
+        x_c[idx, 12] = 1.0 if to_unreg else 0.0
+        x_c[idx, 13] = min(1.0, max(0.0, float(cstats.av_fraction)))
+        x_c[idx, 14] = cw_occ_max
+        x_c[idx, 15] = grip_norm
 
     require_finite(x_c, "X_C")
     require_probability_range(x_c[:, 6], "CorridorBeliefStats.tail_blockage_prob")
@@ -163,15 +228,28 @@ def _extract_corridor_features(
         src_c = topo_cache.corridor_edge_index[0]
         dst_c = topo_cache.corridor_edge_index[1]
         x_cc[:, 5] = np.minimum(3.0, caps_now[dst_c] / np.maximum(caps_now[src_c], 1.0))
-        for e_idx, (tls_id, link_indices) in enumerate(topo_cache.corridor_edge_tls_info):
-            if tls_id is None or not link_indices:
+        for e_idx, ((tls_id, link_indices), (junc_id, src_cid, t_positions, is_rev)) in enumerate(
+            zip(topo_cache.corridor_edge_tls_info, topo_cache.corridor_edge_turn_info, strict=True)
+        ):
+            j_unreg = junc_unreg_map[junc_id]
+            x_cc[e_idx, 6] = 1.0 if j_unreg else 0.0
+            if j_unreg or tls_id is None or not link_indices:
                 x_cc[e_idx, 4] = 1.0
             else:
                 x_cc[e_idx, 4] = _tls_green_fraction_for_links(
                     [(tls_id, li) for li in link_indices],
                     belief.tls_states,
                     f"corridor_edge:{e_idx}",
+                    is_unregulated=j_unreg,
                 )
+            if cw_probs and not is_rev and t_positions:
+                c_src_idx = topo_cache.corridor_to_idx[src_cid]
+                turn_cws = topo_cache.corridor_turn_crosswalk_ids[c_src_idx]
+                max_tcw = 0.0
+                for t_pos in t_positions:
+                    for cw_id in turn_cws[t_pos]:
+                        max_tcw = max(max_tcw, cw_probs.get(cw_id, 0.0))
+                x_cc[e_idx, 7] = max_tcw
 
     require_shape(x_c, (n_c, CORRIDOR_FEATURE_DIM), "X_C")
     require_finite(x_c, "X_C")
@@ -196,6 +274,11 @@ def extract_graph_features(
         if candidate_graph is not None
         else build_candidate_graph(belief, topology, dbn_cfg)
     )
+    cw_probs: dict[str, float] = (
+        {cw_id: _crosswalk_conflict_prob(cw_id, belief) for cw_id in belief.crosswalks}
+        if belief.crosswalks
+        else {}
+    )
 
     x_c, x_cc = _extract_corridor_features(
         belief=belief,
@@ -203,6 +286,7 @@ def extract_graph_features(
         topo_cache=topo_cache,
         dbn_cfg=dbn_cfg,
         prev_snapshot=prev_snapshot,
+        cw_probs=cw_probs,
         reset_temporal_prior=reset_temporal_prior,
     )
 
@@ -219,6 +303,8 @@ def extract_graph_features(
     ages = np.zeros(n_v, dtype=np.float32)
     norm_ents = np.zeros(n_v, dtype=np.float32)
     lanes = np.zeros(n_v, dtype=np.int64)
+    is_av_arr = np.ones(n_v, dtype=np.float32)
+    is_emerg_arr = np.zeros(n_v, dtype=np.float32)
 
     turn_src_list: list[int] = []
     turn_out_c_list: list[int] = []
@@ -226,11 +312,15 @@ def extract_graph_features(
 
     occ_by_c = x_c[:, 5]
     tail_by_c = x_c[:, 6]
+    unreg_by_c = x_c[:, 12]
+    rho_grip = float(min(1.20, max(0.20, float(belief.grip_mu) / 0.85)))
+    grip_decel_scale = min(1.05, 0.35 + 0.65 * rho_grip)
 
     for i, vid in enumerate(cand.veh_ids):
         v = belief.vehicles[vid]
         spec = topology.corridors[v.corridor_id]
         c_idx = topo_cache.corridor_to_idx[v.corridor_id]
+        cstats = belief.corridors[v.corridor_id]
         veh_corridor_idx[i] = c_idx
 
         l_corr = max(spec.length_m, 20.0)
@@ -251,6 +341,7 @@ def extract_graph_features(
                 )
             pi_left, pi_thru, pi_right, norm_ent = 0.0, 1.0, 0.0, 0.0
             exp_down_occ, exp_down_tail = 0.0, 0.0
+            exp_cw_conflict = 0.0
         else:
             probs = np.asarray(v.turn_probs, dtype=np.float32)
             left_m, thru_m, right_m = topo_cache.turn_angle_bins[v.corridor_id]
@@ -264,11 +355,20 @@ def extract_graph_features(
             target_c_indices = topo_cache.turn_target_corridor_indices[v.corridor_id]
             exp_down_occ = float(np.dot(probs, occ_by_c[target_c_indices]))
             exp_down_tail = float(np.dot(probs, tail_by_c[target_c_indices]))
-            for out_c_idx, p_val in zip(target_c_indices.tolist(), probs.tolist(), strict=True):
+            turn_cws = topo_cache.corridor_turn_crosswalk_ids[c_idx]
+            turn_cw_exp = 0.0
+            for t_pos, p_val in enumerate(v.turn_probs):
                 if p_val > 0.0:
                     turn_src_list.append(i)
-                    turn_out_c_list.append(out_c_idx)
+                    turn_out_c_list.append(int(target_c_indices[t_pos]))
                     turn_prob_list.append(float(p_val))
+                    if cw_probs:
+                        cw_ids = turn_cws[t_pos]
+                        if cw_ids:
+                            max_p = max(cw_probs.get(cw_id, 0.0) for cw_id in cw_ids)
+                            turn_cw_exp += float(p_val) * max_p
+            corr_ped_p = min(1.0, max(0.0, float(cstats.ped_conflict_prob)))
+            exp_cw_conflict = min(1.0, 1.0 - (1.0 - min(1.0, turn_cw_exp)) * (1.0 - corr_ped_p))
 
         if prev_snapshot is not None and not reset_temporal_prior and vid in prev_snapshot.delay_post:
             prev_d = float(prev_snapshot.delay_post[vid])
@@ -278,6 +378,9 @@ def extract_graph_features(
         vmax = max(spec.speed_limit_mps, 1.0)
         free_eta = max(0.0, float(v.free_eta_s))
         wait_s = max(0.0, float(v.wait_time_s))
+        v_pos = max(0.0, float(v.mean_v_mps))
+        is_av_f = 1.0 if v.is_v2x_av else 0.0
+        is_em_f = 1.0 if v.is_emergency else 0.0
 
         # Soft current-tick kinematic delay evidence L_i^t(D_i^t = 1) (closes prototype 1-tick lag D3)
         slow_z = max(-25.0, min(25.0, (0.45 * vmax - v.mean_v_mps) / 1.2))
@@ -285,8 +388,18 @@ def extract_graph_features(
         conf = 0.42 * math.exp(-obs_age / 3.0)
         ev_pos = 0.5 + conf * (2.0 * slow_sig - 1.0)
 
-        # Global causal precedence anchor (#13 §1.2): r_topo(i, b_t) = -ETA_i^t + 15.0 * b_tail(i)
-        r_topo = -free_eta + 15.0 * float(v.tail_blockage_score)
+        # Global causal precedence anchor: emergency sirens, committed in-junction vehicles,
+        # tail-spillback clearance, and imminent uncoordinated human approaches precede followers.
+        human_commit_bonus = 0.45 * math.exp(-free_eta / 3.5) if not v.is_v2x_av else 0.0
+        in_junc_bonus = 2.5 if v.in_junction_id is not None else 0.0
+        emerg_bonus = 8.0 if v.is_emergency else 0.0
+        r_topo = -free_eta + 15.0 * float(v.tail_blockage_score) + emerg_bonus + in_junc_bonus + human_commit_bonus
+
+        # Defense-in-depth POMDP firewall guard: non-V2X human vehicles use nominal passenger decel prior (2.80 m/s^2)
+        nominal_comf_decel = float(v.comfort_decel_mps2) if v.is_v2x_av else 2.80
+        eff_comf_decel = max(0.5, nominal_comf_decel * grip_decel_scale)
+        stop_dist_m = (v_pos * v_pos) / (2.0 * eff_comf_decel)
+        stop_grip_ratio = min(3.0, stop_dist_m / max(rem_dist, 3.0)) / 3.0
 
         x_v[i, 0] = rem_dist / l_corr
         x_v[i, 1] = topo_cache.corridor_static_base[c_idx, 0]
@@ -309,6 +422,13 @@ def extract_graph_features(
         x_v[i, 18] = float(v.lane_index) / float(max(spec.base_lanes, 1))
         x_v[i, 19] = exp_down_occ
         x_v[i, 20] = exp_down_tail
+        x_v[i, 21] = is_av_f
+        x_v[i, 22] = is_em_f
+        x_v[i, 23] = float(v.length_m) / 12.5
+        x_v[i, 24] = float(v.width_m) / 2.6
+        x_v[i, 25] = unreg_by_c[c_idx]
+        x_v[i, 26] = exp_cw_conflict
+        x_v[i, 27] = stop_grip_ratio
 
         topo_precedence[i] = r_topo
         speed_evidence_pos[i] = ev_pos
@@ -319,6 +439,8 @@ def extract_graph_features(
         ages[i] = obs_age
         norm_ents[i] = norm_ent
         lanes[i] = v.lane_index
+        is_av_arr[i] = is_av_f
+        is_emerg_arr[i] = is_em_f
 
     e_cand = cand.num_edges
     x_e = np.zeros((e_cand, EDGE_FEATURE_DIM), dtype=np.float32)
@@ -365,6 +487,28 @@ def extract_graph_features(
         x_e[:, 15] = prev_omega_arr
         x_e[:, 16] = np.asarray(prior_logits, dtype=np.float32) / 5.0
         x_e[:, 17] = persisted_arr
+
+        d_t_cell = (
+            cand.conflict_cell_d_t_in_s
+            if cand.conflict_cell_d_t_in_s.shape[0] == e_cand
+            else d_eta
+        )
+        ov_cell = (
+            cand.conflict_cell_overlap_prob
+            if cand.conflict_cell_overlap_prob.shape[0] == e_cand
+            else cand.p_conflict * np.maximum(0.0, 1.0 - abs_d_eta / 3.5)
+        )
+        csin_cell = (
+            cand.conflict_crossing_sin
+            if cand.conflict_crossing_sin.shape[0] == e_cand
+            else np.zeros(e_cand, dtype=np.float32)
+        )
+        x_e[:, 18] = np.clip(d_t_cell / 10.0, -2.0, 2.0)
+        x_e[:, 19] = np.clip(ov_cell, 0.0, 1.0)
+        x_e[:, 20] = np.clip(csin_cell, 0.0, 1.0)
+        x_e[:, 21] = 1.0 - is_av_arr[src]
+        x_e[:, 22] = is_av_arr[dst]
+        x_e[:, 23] = is_emerg_arr[src]
 
     require_probability_range(prev_delay_arr, "prev_snapshot.delay_post")
     require_shape(x_v, (n_v, NODE_FEATURE_DIM), "X_V")

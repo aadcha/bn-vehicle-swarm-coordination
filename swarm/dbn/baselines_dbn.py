@@ -1,12 +1,12 @@
 """Non-Neural DBN Structure & Inference Baselines.
 
 Implements three strict :class:`DBNUpdaterProtocol` baselines sharing the exact same observable
-feature pipeline, precedence DAG verification, and Division-Free Sum-Product LBP inference as
-``NeuralDBNUpdater``:
+feature pipeline, 2D conflict-cell timing, pedestrian/friction hazards, precedence DAG
+verification, and Division-Free Sum-Product LBP inference as ``NeuralDBNUpdater``:
 1. :class:`IndependentDBNUpdater` (``independent_belief``): empty edge set ``E_t = empty``;
    isolates pure single-vehicle filtering without relational coordination.
-2. :class:`HeuristicRadiusDBNUpdater` (``heuristic_radius_dbn``): static spatial/ETA proximity
-   and kinematic conflict heuristics without learned message passing or learned CPDs.
+2. :class:`HeuristicRadiusDBNUpdater` (``heuristic_radius_dbn``): static spatial/ETA/2D
+   conflict-cell proximity and kinematic conflict heuristics without learned message passing.
 3. :class:`OnlineBICDBNUpdater` (``online_bic_dbn``): sliding-window greedy forward BIC search
    with **per-subset complete-case sufficiency** (``n >= bic_min_pair_samples``, fixing prototype
    flaw D7 so sensor dropouts and newly spawned bystander vehicles never invalidate or bias
@@ -37,11 +37,14 @@ from .cpd import (
     STATIC_CPD_BASE_LEAK,
     STATIC_CPD_PERSIST_WEIGHT,
     STATIC_CPD_SPILL_WEIGHT,
+    compute_node_environmental_hazards,
     expected_downstream_spillback,
     gate_and_prune_edges,
     generalized_noisy_or_base_survival,
     heuristic_corridor_spillback_prob,
     static_edge_cpd_parameters,
+    static_edge_target_headway_s,
+    static_node_weaving_and_clearance,
 )
 from .features import GraphFeatureBatch, extract_graph_features
 from .inference import multiplicative_sum_product_lbp
@@ -52,6 +55,7 @@ def _assemble_snapshot(
     feat_batch: GraphFeatureBatch,
     precedence_np: np.ndarray,
     raw_omega_np: np.ndarray,
+    cand_headway_np: np.ndarray,
     pruned_src_np: np.ndarray,
     pruned_dst_np: np.ndarray,
     pruned_cand_idx_np: np.ndarray,
@@ -63,6 +67,8 @@ def _assemble_snapshot(
     expected_delay_s_np: np.ndarray,
     cascade_np: np.ndarray,
     corridor_spill_np: np.ndarray,
+    weaving_offset_np: np.ndarray,
+    clearance_prob_np: np.ndarray,
     update_latency_ms: float,
     inference_latency_ms: float,
 ) -> DBNStateSnapshot:
@@ -77,6 +83,9 @@ def _assemble_snapshot(
     edges_by_dst_lists: dict[str, list[DBNEdge]] = {vid: [] for vid in veh_ids}
     edges_by_src_lists: dict[str, list[DBNEdge]] = {vid: [] for vid in veh_ids}
 
+    has_cell_dt = cand.conflict_cell_d_t_in_s.shape[0] == cand.num_edges
+    has_cand_hw = cand_headway_np.shape[0] == cand.num_edges
+
     for k in range(int(pruned_cand_idx_np.size)):
         c_idx = int(pruned_cand_idx_np[k])
         s_i = int(pruned_src_np[k])
@@ -84,6 +93,12 @@ def _assemble_snapshot(
         src_id = veh_ids[s_i]
         dst_id = veh_ids[d_i]
         rel = RelationType(int(cand.relation_types[c_idx]))
+        hw_val = float(cand_headway_np[c_idx]) if has_cand_hw else 1.15
+        dt_gap = (
+            float(cand.conflict_cell_d_t_in_s[c_idx])
+            if has_cell_dt
+            else float(feat_batch.x_edge[c_idx, 4] * 10.0)
+        )
         edge_obj = DBNEdge(
             src_id=src_id,
             dst_id=dst_id,
@@ -93,6 +108,8 @@ def _assemble_snapshot(
             gamma=float(pruned_gamma_np[k]),
             p_conflict=float(cand.p_conflict[c_idx]),
             p_merge=float(cand.p_merge[c_idx]),
+            target_headway_s=hw_val,
+            conflict_eta_gap_s=dt_gap,
         )
         edges_list.append(edge_obj)
         edges_by_dst_lists[dst_id].append(edge_obj)
@@ -129,6 +146,8 @@ def _assemble_snapshot(
         update_latency_ms=float(update_latency_ms),
         inference_latency_ms=float(inference_latency_ms),
         temporal_memory=None,
+        weaving_arrival_offsets_s={vid: float(weaving_offset_np[i]) for i, vid in enumerate(veh_ids)},
+        conflict_clearance_probs={vid: float(clearance_prob_np[i]) for i, vid in enumerate(veh_ids)},
     )
 
 
@@ -139,8 +158,22 @@ def _run_static_node_lbp(
     omega_raw_t: torch.Tensor,
     kappa_t: torch.Tensor,
     gamma_t: torch.Tensor,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Run physical node survival + DAG pruning + Division-Free LBP on CPU tensors."""
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Run physical node survival + DAG pruning + Division-Free LBP + static weaving/clearance on CPU."""
     n_v = feat_batch.candidate_graph.num_vehicles
     corridor_spill_np = heuristic_corridor_spillback_prob(feat_batch.x_corridor)
     corridor_spill_t = torch.as_tensor(corridor_spill_np, dtype=torch.float32)
@@ -156,6 +189,17 @@ def _run_static_node_lbp(
         n_v,
     )
 
+    x_veh_t = torch.as_tensor(feat_batch.x_veh, dtype=torch.float32)
+    x_corr_t = torch.as_tensor(feat_batch.x_corridor, dtype=torch.float32)
+    veh_corr_idx_t = torch.as_tensor(feat_batch.veh_corridor_idx, dtype=torch.long)
+    h_ped, h_grip = compute_node_environmental_hazards(
+        x_veh_t,
+        x_corr_t,
+        veh_corr_idx_t,
+        crosswalk_hazard_weight=dbn_cfg.crosswalk_hazard_weight,
+        friction_hazard_weight=dbn_cfg.friction_hazard_weight,
+    )
+
     leak_t = torch.full((n_v,), STATIC_CPD_BASE_LEAK, dtype=torch.float32)
     persist_t = torch.full((n_v,), STATIC_CPD_PERSIST_WEIGHT, dtype=torch.float32)
     spill_w_t = torch.full((n_v,), STATIC_CPD_SPILL_WEIGHT, dtype=torch.float32)
@@ -167,6 +211,8 @@ def _run_static_node_lbp(
         prev_delay_post=prev_d_t,
         spill_weight=spill_w_t,
         expected_down_spill=exp_down_spill_t,
+        crosswalk_hazard=h_ped,
+        friction_hazard=h_grip,
     )
 
     edge_index_t = torch.as_tensor(feat_batch.candidate_graph.edge_index, dtype=torch.long)
@@ -191,6 +237,14 @@ def _run_static_node_lbp(
         lbp_damping=dbn_cfg.lbp_damping,
     )
 
+    weaving_t, clearance_logits_t = static_node_weaving_and_clearance(
+        x_veh_t,
+        lbp_out.delay_post,
+        exp_down_spill_t,
+        weaving_offset_max_s=dbn_cfg.weaving_offset_max_s,
+    )
+    clearance_prob_np = torch.sigmoid(clearance_logits_t).numpy()
+
     delay_post_np = lbp_out.delay_post.numpy()
     expected_delay_np = (delay_post_np * float(dbn_cfg.prediction_horizon_s) * 0.65).astype(np.float32)
     return (
@@ -205,6 +259,8 @@ def _run_static_node_lbp(
         delay_post_np,
         expected_delay_np,
         lbp_out.cascade_score.numpy(),
+        weaving_t.numpy(),
+        clearance_prob_np,
     )
 
 
@@ -234,7 +290,6 @@ class IndependentDBNUpdater:
             p_merge=np.zeros(0, dtype=np.float32),
             signed_path_gap_m=np.zeros(0, dtype=np.float32),
         )
-        # Validate beliefs via build_candidate_graph if vehicles present, then zero edges
         _ = build_candidate_graph(belief, topology, self.dbn_cfg)
         feat_batch = extract_graph_features(
             belief=belief,
@@ -260,6 +315,8 @@ class IndependentDBNUpdater:
             delay_post_np,
             expected_delay_np,
             cascade_np,
+            weaving_np,
+            clearance_np,
         ) = _run_static_node_lbp(feat_batch, self.dbn_cfg, precedence_t, empty_f, empty_f, empty_f)
         t_inf = (time.perf_counter() - t1) * 1000.0
 
@@ -267,6 +324,7 @@ class IndependentDBNUpdater:
             feat_batch=feat_batch,
             precedence_np=feat_batch.topo_precedence,
             raw_omega_np=np.zeros(0, dtype=np.float32),
+            cand_headway_np=np.zeros(0, dtype=np.float32),
             pruned_cand_idx_np=act_idx_np,
             pruned_src_np=src_np,
             pruned_dst_np=dst_np,
@@ -278,13 +336,15 @@ class IndependentDBNUpdater:
             expected_delay_s_np=expected_delay_np,
             cascade_np=cascade_np,
             corridor_spill_np=corridor_spill_np,
+            weaving_offset_np=weaving_np,
+            clearance_prob_np=clearance_np,
             update_latency_ms=t_upd,
             inference_latency_ms=t_inf,
         )
 
 
 class HeuristicRadiusDBNUpdater:
-    """Hand-crafted proximity + conflict-probability DBN baseline without neural learning."""
+    """Hand-crafted proximity + 2D conflict-cell probability DBN baseline without neural learning."""
 
     def __init__(self, dbn_cfg: DBNConfig = DBNConfig()) -> None:
         self.dbn_cfg = dbn_cfg
@@ -315,6 +375,8 @@ class HeuristicRadiusDBNUpdater:
             p_conf = x_e[:, 8]
             p_merge = x_e[:, 9]
             same_lane = x_e[:, 11]
+            cell_ov = x_e[:, 19]
+            src_emerg = x_e[:, 23]
 
             rel = cand.relation_types
             w_heur = np.zeros(e_cand, dtype=np.float32)
@@ -325,7 +387,8 @@ class HeuristicRadiusDBNUpdater:
             )
 
             m_junc = rel == int(RelationType.SAME_JUNCTION_CONFLICT)
-            w_heur[m_junc] = np.maximum(0.0, 1.0 - abs_d_eta[m_junc] / 7.0) * p_conf[m_junc]
+            junc_prox = np.maximum(np.maximum(0.0, 1.0 - abs_d_eta[m_junc] / 7.0), cell_ov[m_junc])
+            w_heur[m_junc] = np.clip(junc_prox * p_conf[m_junc] + 0.25 * src_emerg[m_junc], 0.0, 1.0)
 
             m_spill = rel == int(RelationType.DOWNSTREAM_SPILLBACK)
             if np.any(m_spill):
@@ -339,10 +402,16 @@ class HeuristicRadiusDBNUpdater:
             raw_omega = np.clip(0.75 * w_heur + 0.25 * feat_batch.prior_edge_prob, 0.0, 1.0).astype(np.float32)
             x_e_t = torch.as_tensor(x_e, dtype=torch.float32)
             kappa_t, gamma_t = static_edge_cpd_parameters(x_e_t)
+            stat_hw = static_edge_target_headway_s(x_e_t).numpy()
+            if cand.kinematic_target_headway_s.shape[0] == e_cand:
+                cand_hw = np.maximum(stat_hw, cand.kinematic_target_headway_s).astype(np.float32)
+            else:
+                cand_hw = stat_hw.astype(np.float32)
         else:
             raw_omega = np.zeros(0, dtype=np.float32)
             kappa_t = torch.zeros((0,), dtype=torch.float32)
             gamma_t = torch.zeros((0,), dtype=torch.float32)
+            cand_hw = np.zeros(0, dtype=np.float32)
 
         require_probability_range(raw_omega, "HeuristicRadiusDBNUpdater.raw_omega")
         t_upd = (time.perf_counter() - t0) * 1000.0
@@ -362,6 +431,8 @@ class HeuristicRadiusDBNUpdater:
             delay_post_np,
             expected_delay_np,
             cascade_np,
+            weaving_np,
+            clearance_np,
         ) = _run_static_node_lbp(feat_batch, self.dbn_cfg, precedence_t, omega_t, kappa_t, gamma_t)
         t_inf = (time.perf_counter() - t1) * 1000.0
 
@@ -369,6 +440,7 @@ class HeuristicRadiusDBNUpdater:
             feat_batch=feat_batch,
             precedence_np=feat_batch.topo_precedence,
             raw_omega_np=raw_omega,
+            cand_headway_np=cand_hw,
             pruned_cand_idx_np=act_idx_np,
             pruned_src_np=src_np,
             pruned_dst_np=dst_np,
@@ -380,6 +452,8 @@ class HeuristicRadiusDBNUpdater:
             expected_delay_s_np=expected_delay_np,
             cascade_np=cascade_np,
             corridor_spill_np=corridor_spill_np,
+            weaving_offset_np=weaving_np,
+            clearance_prob_np=clearance_np,
             update_latency_ms=t_upd,
             inference_latency_ms=t_inf,
         )
@@ -586,10 +660,14 @@ class OnlineBICDBNUpdater:
         if e_cand > 0:
             x_e_t = torch.as_tensor(feat_batch.x_edge, dtype=torch.float32)
             base_kappa_t, base_gamma_t = static_edge_cpd_parameters(x_e_t)
+            stat_hw = static_edge_target_headway_s(x_e_t).numpy()
+            if cand.kinematic_target_headway_s.shape[0] == e_cand:
+                cand_hw = np.maximum(stat_hw, cand.kinematic_target_headway_s).astype(np.float32)
+            else:
+                cand_hw = stat_hw.astype(np.float32)
             kappa_np = base_kappa_t.numpy().copy()
             gamma_np = base_gamma_t.numpy().copy()
 
-            # Group DAG-valid incoming candidate edge indices per destination vehicle i
             cands_by_dst: list[list[tuple[int, int]]] = [[] for _ in range(n_v)]
             src_all = cand.edge_index[0]
             dst_all = cand.edge_index[1]
@@ -657,6 +735,7 @@ class OnlineBICDBNUpdater:
         else:
             kappa_t = torch.zeros((0,), dtype=torch.float32)
             gamma_t = torch.zeros((0,), dtype=torch.float32)
+            cand_hw = np.zeros(0, dtype=np.float32)
 
         require_finite(raw_omega, "OnlineBICDBNUpdater.raw_omega")
         t_upd = (time.perf_counter() - t0) * 1000.0
@@ -676,6 +755,8 @@ class OnlineBICDBNUpdater:
             delay_post_np,
             expected_delay_np,
             cascade_np,
+            weaving_np,
+            clearance_np,
         ) = _run_static_node_lbp(feat_batch, self.dbn_cfg, precedence_t, omega_t, kappa_t, gamma_t)
         t_inf = (time.perf_counter() - t1) * 1000.0
 
@@ -683,6 +764,7 @@ class OnlineBICDBNUpdater:
             feat_batch=feat_batch,
             precedence_np=precedence_np,
             raw_omega_np=raw_omega,
+            cand_headway_np=cand_hw,
             pruned_cand_idx_np=act_idx_np,
             pruned_src_np=src_np,
             pruned_dst_np=dst_np,
@@ -694,6 +776,8 @@ class OnlineBICDBNUpdater:
             expected_delay_s_np=expected_delay_np,
             cascade_np=cascade_np,
             corridor_spill_np=corridor_spill_np,
+            weaving_offset_np=weaving_np,
+            clearance_prob_np=clearance_np,
             update_latency_ms=t_upd,
             inference_latency_ms=t_inf,
         )
