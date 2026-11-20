@@ -21,6 +21,7 @@ from nextgen.env.demand import DemandCohort, VehicleSpec
 from nextgen.env.geometry import (
     check_all_pairs_obb,
     continuous_substep_obb_min_distance,
+    wrap_angle,
 )
 from nextgen.env.network import (
     GRAVITY_MPS2,
@@ -128,6 +129,7 @@ class _ActiveVehicle:
         "prev_x",
         "prev_y",
         "prev_yaw",
+        "prev_t",
         "prev_active",
     )
 
@@ -160,6 +162,7 @@ class _ActiveVehicle:
         self.prev_x = x0
         self.prev_y = y0
         self.prev_yaw = yaw0
+        self.prev_t = float(t_spawn)
         self.prev_active = False
 
     def eval_v_cap(self, s_query: float) -> float:
@@ -273,7 +276,9 @@ class TrafficSimulator:
         # Kinematic feasibility audit telemetry (I-P3)
         self.max_v_violation_mps: float = 0.0
         self.max_a_violation_mps2: float = 0.0
+        self.max_jerk_violation_mps3: float = 0.0
         self.max_friction_violation_mps2: float = 0.0
+        self.curve_auto_brake_steps: int = 0
         self.nan_detected: bool = False
 
         self.reset()
@@ -295,7 +300,9 @@ class TrafficSimulator:
         self._trace_frames = []
         self.max_v_violation_mps = 0.0
         self.max_a_violation_mps2 = 0.0
+        self.max_jerk_violation_mps3 = 0.0
         self.max_friction_violation_mps2 = 0.0
+        self.curve_auto_brake_steps = 0
         self.nan_detected = False
 
         # Process any t == 0.0 arrivals immediately so initial state at t=0 is populated
@@ -420,8 +427,8 @@ class TrafficSimulator:
         """Pure single-vehicle 2D curvilinear-bicycle physics update over `dt_step`.
 
         ZERO interactions with other vehicles or signals. Clamps ONLY to hard physical
-        limits `[a_min, a_max]`, jerk, `[0, v_max]`, road speed/curvature friction envelope,
-        and combined tire friction circle `sqrt(a_lon^2 + a_lat^2) <= mu_lat * g`.
+        limits `[a_min, a_max]`, jerk (`j_max`), `[0, v_max]`, road speed/curvature
+        friction envelope, and combined tire friction circle `sqrt(a_lon^2 + a_lat^2) <= mu_lat * g`.
         """
         if dt_step <= 1e-12:
             return
@@ -431,17 +438,25 @@ class TrafficSimulator:
 
         spec = av.spec
         v_prev = av.v
+        a_prev = av.a
         a_target = max(spec.a_min_mps2, min(spec.a_max_mps2, float(a_cmd)))
 
         # Apply optional jerk limit to controller command
         if self.enforce_jerk:
             max_da = spec.j_max_mps3 * dt_step
-            a_cmd_eff = max(av.a - max_da, min(av.a + max_da, a_target))
+            a_jerk_lo = max(spec.a_min_mps2, a_prev - max_da)
+            a_jerk_hi = min(spec.a_max_mps2, a_prev + max_da)
+            a_cmd_eff = max(a_jerk_lo, min(a_jerk_hi, a_target))
         else:
+            a_jerk_lo = spec.a_min_mps2
+            a_jerk_hi = spec.a_max_mps2
             a_cmd_eff = a_target
 
         # Evaluate local + lookahead curvature for strict combined friction circle bound
-        s_est_hi = min(av.route.total_length, av.s + max(0.0, v_prev) * dt_step + 0.5 * max(0.0, a_cmd_eff) * dt_step * dt_step)
+        s_est_hi = min(
+            av.route.total_length,
+            av.s + max(0.0, v_prev) * dt_step + 0.5 * max(0.0, a_cmd_eff) * dt_step * dt_step,
+        )
         _, _, _, kappa_ahead = av.route.path.eval_scalar(s_est_hi)
         kappa_eff = max(abs(av.kappa), abs(kappa_ahead))
 
@@ -453,14 +468,70 @@ class TrafficSimulator:
         a_hi = min(spec.a_max_mps2, a_fric_budget)
         a = max(a_lo, min(a_hi, a_cmd_eff))
 
-        # Check single-vehicle physical speed & curve-friction ceiling v_cap(s_next)
-        v_cand = max(0.0, v_prev + a * dt_step)
-        s_cand = av.s + 0.5 * (v_prev + v_cand) * dt_step
-        v_cap_next = min(spec.v_max_mps, av.eval_v_cap(s_cand))
-        if v_cand > v_cap_next + 1e-12:
-            a_req = (v_cap_next - v_prev) / dt_step
-            # Respect hard physical braking limit [a_lo, a_hi] (never jump speed unphysically!)
-            a = max(a_lo, min(a_hi, a_req))
+        # Check single-vehicle physical speed & curve-friction ceiling v_cap(s)
+        if self.enforce_jerk:
+            j_max = spec.j_max_mps3
+            a_brake_env = max(0.5, 0.55 * abs(spec.a_min_mps2))
+
+            def _is_jerk_recoverable(a_try: float) -> tuple[bool, bool]:
+                """Return `(ok, hit_curve_cap)` verifying `v_cap(s)` is reachable at `-j_max`."""
+                v1 = max(0.0, v_prev + a_try * dt_step)
+                s1 = av.s + 0.5 * (v_prev + v1) * dt_step
+                v_cap1 = min(spec.v_max_mps, av.eval_v_cap(s1))
+                if v1 > v_cap1 + 1e-9:
+                    return False, v_cap1 < spec.v_max_mps - 1e-6
+                # Smooth ramp into v_max ceiling when accelerating
+                if a_try > 1e-9:
+                    t_z = a_try / j_max
+                    if v1 + 0.5 * a_try * t_z > spec.v_max_mps + 1e-9:
+                        return False, False
+                # Smooth ramp down to -a_brake_env for upcoming curve/speed-limit drops
+                if a_try > -a_brake_env + 1e-9:
+                    t_r = (a_try + a_brake_env) / j_max
+                    for frac in (0.25, 0.5, 0.75, 1.0):
+                        tu = frac * t_r
+                        vu = v1 + a_try * tu - 0.5 * j_max * tu * tu
+                        if vu <= 0.0:
+                            break
+                        du = v1 * tu + 0.5 * a_try * tu * tu - (1.0 / 6.0) * j_max * (tu ** 3)
+                        su = min(av.route.total_length, s1 + max(0.0, du))
+                        v_cap_u = min(spec.v_max_mps, av.eval_v_cap(su))
+                        if vu > v_cap_u + 1e-9:
+                            return False, v_cap_u < spec.v_max_mps - 1e-6
+                return True, False
+
+            ok_now, hit_curve = _is_jerk_recoverable(a)
+            if not ok_now:
+                if hit_curve:
+                    self.curve_auto_brake_steps += 1
+                a_search_lo = max(a_lo, a_jerk_lo)
+                ok_lo, _ = _is_jerk_recoverable(a_search_lo)
+                if not ok_lo:
+                    a = a_search_lo
+                else:
+                    lo_b, hi_b = a_search_lo, a
+                    for _ in range(12):
+                        mid_b = 0.5 * (lo_b + hi_b)
+                        ok_m, _ = _is_jerk_recoverable(mid_b)
+                        if ok_m:
+                            lo_b = mid_b
+                        else:
+                            hi_b = mid_b
+                    a = lo_b
+        else:
+            v_cand = max(0.0, v_prev + a * dt_step)
+            s_cand = av.s + 0.5 * (v_prev + v_cand) * dt_step
+            v_cap_next = min(spec.v_max_mps, av.eval_v_cap(av.s), av.eval_v_cap(s_cand))
+            if v_cand > v_cap_next + 1e-12:
+                if v_cap_next < spec.v_max_mps - 1e-6:
+                    self.curve_auto_brake_steps += 1
+                a_req = (v_cap_next - v_prev) / dt_step
+                a = max(a_lo, min(a_hi, a_req))
+                v_chk = max(0.0, min(spec.v_max_mps, v_prev + a * dt_step))
+                s_chk = av.s + 0.5 * (v_prev + v_chk) * dt_step
+                v_cap_chk = min(spec.v_max_mps, av.eval_v_cap(av.s), av.eval_v_cap(s_chk))
+                if v_chk > v_cap_chk + 1e-12:
+                    a = max(a_lo, min(a_hi, (v_cap_chk - v_prev) / dt_step))
 
         v_next = max(0.0, min(spec.v_max_mps, v_prev + a * dt_step))
         a_real = (v_next - v_prev) / dt_step
@@ -493,6 +564,9 @@ class TrafficSimulator:
         self.max_a_violation_mps2 = max(
             self.max_a_violation_mps2, a_real - spec.a_max_mps2, spec.a_min_mps2 - a_real
         )
+        if self.enforce_jerk and v_prev > 1e-6 and v_next > 1e-6:
+            jerk_abs = abs(a_real - a_prev) / dt_step
+            self.max_jerk_violation_mps3 = max(self.max_jerk_violation_mps3, jerk_abs - spec.j_max_mps3)
         self.max_friction_violation_mps2 = max(
             self.max_friction_violation_mps2, math.hypot(a_real, a_lat_next) - mu_g
         )
@@ -503,7 +577,7 @@ class TrafficSimulator:
         av.yaw = yaw_next
         av.kappa = kappa_next
         av.v = v_next
-        av.a = a_real
+        av.a = 0.0 if v_next <= 1e-9 and a_real <= 0.0 else a_real
         av.steer_rad = math.atan(spec.wheelbase_m * kappa_next)
         if v_next < 0.5:
             av.was_stopped = True
@@ -570,13 +644,21 @@ class TrafficSimulator:
             cy = 0.5 * (float(centers[i, 1]) + float(centers[j, 1]))
             _record_collision(i, j, sd, t_sub_end, cx, cy)
 
-        # Continuous substep refinement for any near-miss pair that could have grazed in (t_start, t_end)
+        # Continuous substep refinement for any near-miss pair that could have grazed in [t_lo, t_end]
         if self.continuous_obb_refinement:
+            a_bounds = np.array(
+                [max(abs(av.spec.a_max_mps2), abs(av.spec.a_min_mps2)) for av in vehs], dtype=np.float64
+            )
             half_diag = 0.5 * np.hypot(lengths, widths)
             ii, jj = np.triu_indices(n, k=1)
             dist = np.hypot(centers[jj, 0] - centers[ii, 0], centers[jj, 1] - centers[ii, 1])
             lb = dist - (half_diag[ii] + half_diag[jj])
-            sweep_margin = 0.6 * (speeds[ii] + speeds[jj]) * self.dt_phys + 0.35
+            # Conservative worst-case opposing/oblique separation bound over dt_phys
+            sweep_margin = (
+                1.05 * (speeds[ii] + speeds[jj]) * self.dt_phys
+                + 0.5 * (a_bounds[ii] + a_bounds[jj]) * (self.dt_phys * self.dt_phys)
+                + 0.50
+            )
             near_mask = lb < sweep_margin
             if np.any(near_mask):
                 for k in np.nonzero(near_mask)[0]:
@@ -586,15 +668,33 @@ class TrafficSimulator:
                     avi, avj = vehs[i], vehs[j]
                     if not (avi.prev_active and avj.prev_active):
                         continue
+                    # Synchronize time window to overlap [max(prev_t_i, prev_t_j), t_sub_end]
+                    t_lo = max(avi.prev_t, avj.prev_t)
+                    dt_ov = t_sub_end - t_lo
+                    if dt_ov <= 1e-12:
+                        continue
+
+                    dt_i = t_sub_end - avi.prev_t
+                    u_i = (t_lo - avi.prev_t) / dt_i if dt_i > 1e-12 else 0.0
+                    x0_i = avi.prev_x + u_i * (avi.x - avi.prev_x)
+                    y0_i = avi.prev_y + u_i * (avi.y - avi.prev_y)
+                    yaw0_i = avi.prev_yaw + u_i * float(wrap_angle(avi.yaw - avi.prev_yaw))
+
+                    dt_j = t_sub_end - avj.prev_t
+                    u_j = (t_lo - avj.prev_t) / dt_j if dt_j > 1e-12 else 0.0
+                    x0_j = avj.prev_x + u_j * (avj.x - avj.prev_x)
+                    y0_j = avj.prev_y + u_j * (avj.y - avj.prev_y)
+                    yaw0_j = avj.prev_yaw + u_j * float(wrap_angle(avj.yaw - avj.prev_yaw))
+
                     is_c, min_d, tau = continuous_substep_obb_min_distance(
-                        (avi.prev_x, avi.prev_y),
-                        avi.prev_yaw,
+                        (x0_i, y0_i),
+                        yaw0_i,
                         (avi.x, avi.y),
                         avi.yaw,
                         avi.spec.length_m,
                         avi.spec.width_m,
-                        (avj.prev_x, avj.prev_y),
-                        avj.prev_yaw,
+                        (x0_j, y0_j),
+                        yaw0_j,
                         (avj.x, avj.y),
                         avj.yaw,
                         avj.spec.length_m,
@@ -603,11 +703,11 @@ class TrafficSimulator:
                     if min_d < min_clear:
                         min_clear = min_d
                     if is_c:
-                        t_evt = t_sub_start + tau * (t_sub_end - t_sub_start)
-                        ax = avi.prev_x + tau * (avi.x - avi.prev_x)
-                        ay = avi.prev_y + tau * (avi.y - avi.prev_y)
-                        bx = avj.prev_x + tau * (avj.x - avj.prev_x)
-                        by = avj.prev_y + tau * (avj.y - avj.prev_y)
+                        t_evt = t_lo + tau * dt_ov
+                        ax = x0_i + tau * (avi.x - x0_i)
+                        ay = y0_i + tau * (avi.y - y0_i)
+                        bx = x0_j + tau * (avj.x - x0_j)
+                        by = y0_j + tau * (avj.y - y0_j)
                         _record_collision(i, j, min_d, t_evt, 0.5 * (ax + bx), 0.5 * (ay + by))
 
         if min_clear < self.min_obb_clearance_m:
@@ -620,11 +720,12 @@ class TrafficSimulator:
         t_start = self.t
         t_end = round(self.t + self.dt_phys, 10)
 
-        # Snapshot pre-step poses for continuous substep collision refinement
+        # Snapshot pre-step poses & timestamps for synchronized continuous substep collision refinement
         for av in self._active.values():
             av.prev_x = av.x
             av.prev_y = av.y
             av.prev_yaw = av.yaw
+            av.prev_t = t_start
             av.prev_active = True
 
         # Enqueue arrivals up to t_end and attempt FIFO spawns
@@ -641,6 +742,7 @@ class TrafficSimulator:
                 av.prev_x = av.x
                 av.prev_y = av.y
                 av.prev_yaw = av.yaw
+                av.prev_t = t_sp
                 av.prev_active = dt_rem > 1e-9
                 s_before = av.s
                 v_before = av.v
@@ -980,14 +1082,17 @@ class TrafficSimulator:
             "p95_delay_all_s": float(np.percentile(all_delays, 95)) if all_delays else 0.0,
             "mean_depart_delay_s": float(np.mean(all_depart_delays)) if all_depart_delays else 0.0,
             "max_depart_delay_s": float(np.max(all_depart_delays)) if all_depart_delays else 0.0,
-            "nonstop_rate": nonstop_count / max(1, n_completed),
+            "nonstop_rate": nonstop_count / max(1, n_total),
+            "nonstop_rate_completed": nonstop_count / max(1, n_completed),
             "collision_pairs": len(self.colliding_pairs),
             "collision_events": len(self.collision_events),
             "min_obb_clearance_m": self.min_obb_clearance_m,
             "teleport_count": self.teleport_count,
             "max_v_violation_mps": self.max_v_violation_mps,
             "max_a_violation_mps2": self.max_a_violation_mps2,
+            "max_jerk_violation_mps3": self.max_jerk_violation_mps3,
             "max_friction_violation_mps2": self.max_friction_violation_mps2,
+            "curve_auto_brake_steps": self.curve_auto_brake_steps,
             "nan_detected": self.nan_detected,
         }
 
@@ -1030,20 +1135,31 @@ class TrafficSimulator:
         self._trace_frames.append(frame)
 
     def export_trace(self) -> dict[str, Any]:
-        """Export lossless recorded trace with deterministic SHA-256 hash (I-V1, I-V2)."""
-        canonical = json.dumps(self._trace_frames, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        trace_sha256 = hashlib.sha256(canonical).hexdigest()
-        return {
+        """Export lossless recorded trace with full-bundle SHA-256 commitment (I-V1, I-V2)."""
+        metrics = self.episode_metrics()
+        collisions = [asdict(e) for e in self.collision_events]
+        frames = list(self._trace_frames)
+
+        frames_bytes = json.dumps(frames, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        frames_sha256 = hashlib.sha256(frames_bytes).hexdigest()
+
+        bundle = {
             "network_name": self.network.name,
             "seed": self.demand.seed,
             "cohort_sha256": self.demand.cohort_sha256,
             "signal_mode": self.signal_mode,
             "dt_ctrl": self.dt_ctrl,
             "dt_phys": self.dt_phys,
+            "metrics": metrics,
+            "collisions": collisions,
+            "frames": frames,
+        }
+        bundle_bytes = json.dumps(bundle, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("utf-8")
+        trace_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
+        return {
+            **bundle,
+            "frames_sha256": frames_sha256,
             "trace_sha256": trace_sha256,
-            "metrics": self.episode_metrics(),
-            "collisions": [asdict(e) for e in self.collision_events],
-            "frames": list(self._trace_frames),
         }
 
 

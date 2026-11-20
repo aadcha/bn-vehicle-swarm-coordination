@@ -136,14 +136,20 @@ def validate_signal_plan(
     min_yellow_s: float = 2.5,
     require_all_red: bool = False,
     min_all_red_s: float = 0.5,
+    allow_permissive_g: bool = False,
 ) -> tuple[bool, list[str]]:
     """Strictly validate a `SignalPlan` per audit invariant I-B2.
 
     Rejects:
     - Empty/non-positive phase durations or mismatched state string lengths.
-    - Direct green (`G`/`g`) -> red (`r`/`s`) transitions without an intervening yellow
+    - Starved movements that never receive green (`G`/`g`) in the entire cycle.
+    - Direct green (`G`/`g`) -> red (`r`/`R`/`s`) transitions without an intervening yellow
       (`y`/`Y`) clearance phase of duration `>= min_yellow_s`.
-    - Simultaneous protected greens (`G` + `G`) on crossing-conflicting movements.
+    - Yellow (`y`/`Y`) terminating directly back into green (`G`/`g`) without red clearance.
+    - Simultaneous crossing conflicts:
+      - Conflicting green/yellow overlap (`y` simultaneous with `G`/`g`/`y` on a crossing pair).
+      - Simultaneous protected greens (`G`+`G`), and by default (`allow_permissive_g=False`)
+        any simultaneous `'G'`/`'g'` on a crossing pair (since `nextgen` has no hidden yield logic).
     - Missing all-red clearance after yellow when `require_all_red=True`.
     """
     errors: list[str] = []
@@ -173,32 +179,59 @@ def validate_signal_plan(
 
     mov_to_idx = {mid: i for i, mid in enumerate(plan.movement_ids)}
 
-    # 1. Check no simultaneous protected green on crossing conflicts
-    crossing_pairs: list[tuple[int, int, str, str]] = []
+    # 1. Check no controlled movement is starved (every movement must receive green at least once)
+    for m_idx, mid in enumerate(plan.movement_ids):
+        if not any(is_green(state[m_idx]) for _, state in plan.phases):
+            errors.append(f"Movement {mid} is starved (never receives green 'G'/'g' in cycle).")
+
+    # 2. Check crossing conflict exclusivity (both green-green AND yellow-green / yellow-yellow)
     for cz in conflicts:
         if cz.conflict_type != "crossing":
             continue
         ia = mov_to_idx.get(cz.movement_a)
         ib = mov_to_idx.get(cz.movement_b)
         if ia is not None and ib is not None and ia != ib:
-            crossing_pairs.append((ia, ib, cz.movement_a, cz.movement_b))
             for p_idx, (_, state) in enumerate(plan.phases):
-                if state[ia] == "G" and state[ib] == "G":
+                sa, sb = state[ia], state[ib]
+                a_g, b_g = is_green(sa), is_green(sb)
+                a_y, b_y = is_yellow(sa), is_yellow(sb)
+                if a_y and b_y:
                     errors.append(
-                        f"Phase {p_idx}: simultaneous protected green 'G' on crossing pair "
+                        f"Phase {p_idx}: simultaneous crossing yellow '{sa}'/'{sb}' on "
                         f"({cz.movement_a}, {cz.movement_b})."
                     )
+                elif (a_y and b_g) or (b_y and a_g):
+                    other_g = sb if a_y else sa
+                    if not allow_permissive_g or other_g == "G":
+                        errors.append(
+                            f"Phase {p_idx}: conflicting crossing clearance overlap '{sa}'/'{sb}' on "
+                            f"({cz.movement_a}, {cz.movement_b})."
+                        )
+                elif a_g and b_g:
+                    if not allow_permissive_g or (sa == "G" and sb == "G"):
+                        errors.append(
+                            f"Phase {p_idx}: simultaneous green '{sa}'/'{sb}' on crossing pair "
+                            f"({cz.movement_a}, {cz.movement_b})."
+                        )
 
-    # 2. Check yellow (and optional all-red) clearance on every green termination
+    # 3. Check yellow (and optional all-red) clearance on every green termination,
+    #    and verify yellow ALWAYS terminates in red (never G -> y -> G)
     any_green_transition = False
     any_yellow_seen = False
     for m_idx, mid in enumerate(plan.movement_ids):
         for p_idx in range(n_ph):
             st_cur = plan.phases[p_idx][1][m_idx]
-            if is_yellow(st_cur):
-                any_yellow_seen = True
             p_nxt = (p_idx + 1) % n_ph
             st_nxt = plan.phases[p_nxt][1][m_idx]
+
+            if is_yellow(st_cur):
+                any_yellow_seen = True
+                if not is_yellow(st_nxt) and not is_red(st_nxt):
+                    errors.append(
+                        f"Movement {mid} transitions from yellow '{st_cur}' directly to '{st_nxt}' "
+                        f"at phase {p_idx}->{p_nxt} without red clearance."
+                    )
+
             if is_green(st_cur) and not is_green(st_nxt):
                 any_green_transition = True
                 if not is_yellow(st_nxt):
@@ -220,8 +253,12 @@ def validate_signal_plan(
                         f"Movement {mid} yellow clearance {y_dur:.2f}s < min_yellow_s={min_yellow_s:.2f}s "
                         f"after phase {p_idx}."
                     )
+                if not is_red(plan.phases[q][1][m_idx]):
+                    errors.append(
+                        f"Movement {mid} yellow after phase {p_idx} does not terminate in red "
+                        f"(lands on '{plan.phases[q][1][m_idx]}')."
+                    )
                 if require_all_red:
-                    # Check all-red phase immediately following yellow
                     ar_dur = 0.0
                     r_steps = 0
                     while r_steps < n_ph and all(is_red(ch) for ch in plan.phases[q][1]):
@@ -356,7 +393,7 @@ class RouteGeometry:
         s_grid = self.path.s
         n = int(s_grid.shape[0])
         v_ff = v_cap.copy()
-        a_acc = max(0.5, 0.90 * float(a_max_mps2))
+        a_acc = max(0.5, float(a_max_mps2))
         for k in range(1, n):
             ds = float(s_grid[k] - s_grid[k - 1])
             v_reach = math.sqrt(v_ff[k - 1] * v_ff[k - 1] + 2.0 * a_acc * ds)
@@ -1069,6 +1106,7 @@ def load_sumo_network(
     compute_conflict_zones: bool = True,
     strict_signals: bool = False,
     min_yellow_s: float = 2.5,
+    allow_permissive_g: bool = False,
     vehicle_length_m: float = 4.5,
     vehicle_width_m: float = 1.85,
 ) -> RoadNetwork:
@@ -1306,6 +1344,7 @@ def load_sumo_network(
                     conflicts,
                     min_yellow_s=min_yellow_s,
                     require_all_red=False,
+                    allow_permissive_g=allow_permissive_g,
                 )
                 sig_plan = SignalPlan(
                     junction_id=raw_plan.junction_id,

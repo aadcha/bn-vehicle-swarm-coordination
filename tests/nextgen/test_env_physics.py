@@ -489,7 +489,7 @@ def test_procedural_grid_topologies_and_signal_validation() -> None:
         phases=((20.0, "G" * n), (3.0, "y" * n), (1.0, "r" * n)),
     )
     ok, errs = validate_signal_plan(bad_all_green, j0.conflicts, min_yellow_s=2.5)
-    assert ok is False and any("simultaneous protected green" in e for e in errs)
+    assert ok is False and any("simultaneous green" in e for e in errs)
 
 
 def test_v2v_neighborhoods_and_lossless_trace_sha256() -> None:
@@ -538,13 +538,19 @@ def test_load_sumo_network_grid3x3_and_berlin_and_saltlake_rejection() -> None:
     m_u = sim_u.run(lambda s: {vid: 0.0 for vid in s.active_vehicle_ids}, max_time_s=40.0)
     assert m_u["nan_detected"] is False and m_u["teleport_count"] == 0
 
-    # 2. grid3x3.net.xml (regulated valid signals)
+    # 2. grid3x3.net.xml (uses SUMO lowercase permissive 'g' on turns alongside opposing 'G'/'y')
     reg_path = REPO_ROOT / "configs" / "networks" / "grid3x3.net.xml"
     assert reg_path.exists()
-    net_r = load_sumo_network(reg_path, strict_signals=True)
-    sig_juncs = [j for j in net_r.intersections if j.signal_plan is not None]
-    assert len(sig_juncs) == 9
-    assert all(j.signal_plan.is_valid for j in sig_juncs if j.signal_plan is not None)
+    # Default allow_permissive_g=False strictly rejects crossing permissive 'g' phases
+    net_r_strict = load_sumo_network(reg_path, strict_signals=False, allow_permissive_g=False)
+    sig_juncs_strict = [j for j in net_r_strict.intersections if j.signal_plan is not None]
+    assert len(sig_juncs_strict) == 9
+    assert all(not j.signal_plan.is_valid for j in sig_juncs_strict if j.signal_plan is not None)
+    # Explicit opt-in allow_permissive_g=True accepts valid permissive 'g' plans
+    net_r_perm = load_sumo_network(reg_path, strict_signals=True, allow_permissive_g=True)
+    sig_juncs_perm = [j for j in net_r_perm.intersections if j.signal_plan is not None]
+    assert len(sig_juncs_perm) == 9
+    assert all(j.signal_plan.is_valid for j in sig_juncs_perm if j.signal_plan is not None)
 
     # 3. berlin_doerpfeldstr real-world SUMO network (if present on disk)
     berlin_path = REPO_ROOT / "data" / "realworld" / "berlin_doerpfeldstr" / "raw" / "net.net.xml.gz"
@@ -571,3 +577,246 @@ def test_load_sumo_network_grid3x3_and_berlin_and_saltlake_rejection() -> None:
         dem_sl = generate_random_demand(net_sl, seed=1, duration_s=10.0, arrival_rate_veh_per_s=0.3)
         with pytest.raises(ValueError, match="invalid SignalPlan"):
             TrafficSimulator(net_sl, dem_sl, signal_mode="fixed")
+
+
+# =============================================================================
+# 8. Regression Tests for Milestone 1 Audit Findings (M1-1 .. M1-5)
+# =============================================================================
+
+
+def test_m1_1_validate_signal_plan_closes_all_loopholes() -> None:
+    """M1-1: Reject starved all-red, y+G crossing overlap, G->y->G missing red, and crossing g+g."""
+    g1 = build_grid_network(1, 1)
+    j0 = g1.junctions["J_0_0"]
+    mids = j0.movement_ids
+    n = len(mids)
+    idx_eb_s = mids.index("W_0_to_J_0_0_0->J_0_0_to_E_0_0")
+    idx_nb_s = mids.index("S_0_to_J_0_0_0->J_0_0_to_N_0_0")
+
+    # 1. All-red starved signal must be rejected
+    starved = SignalPlan("J_0_0", "starved", mids, ((60.0, "r" * n),))
+    ok, errs = validate_signal_plan(starved, j0.conflicts)
+    assert ok is False and any("starved" in e for e in errs)
+
+    # 2. Crossing 'G' opened during opposing movement's 'y' clearance must be rejected
+    def _mk(ch_map: dict[int, str], default: str = "r") -> str:
+        arr = [default] * n
+        for k, v in ch_map.items():
+            arr[k] = v
+        return "".join(arr)
+
+    # Build a full-coverage plan where NS opens 'G' while EW is still 'y'
+    ew_idxs = [i for i, m in enumerate(mids) if m.startswith(("W_0", "E_0"))]
+    ns_idxs = [i for i, m in enumerate(mids) if m.startswith(("S_0", "N_0"))]
+    y_overlap = SignalPlan(
+        "J_0_0",
+        "y_overlap",
+        mids,
+        (
+            (12.0, _mk({i: "G" for i in ew_idxs})),
+            (3.0, _mk({**{i: "y" for i in ew_idxs}, **{i: "G" for i in ns_idxs}})),
+            (12.0, _mk({i: "G" for i in ns_idxs})),
+            (3.0, _mk({i: "y" for i in ns_idxs})),
+            (1.0, "r" * n),
+        ),
+    )
+    ok, errs = validate_signal_plan(y_overlap, j0.conflicts)
+    assert ok is False and any("clearance overlap" in e for e in errs)
+
+    # 3. Direct G -> y -> G (missing red after yellow) must be rejected
+    gyg = SignalPlan(
+        "J_0_0",
+        "gyg",
+        mids,
+        (
+            (10.0, _mk({idx_eb_s: "G"})),
+            (3.0, _mk({idx_eb_s: "y"})),
+        ),
+    )
+    ok, errs = validate_signal_plan(gyg, j0.conflicts)
+    assert ok is False and any("without red clearance" in e or "does not terminate in red" in e for e in errs)
+
+    # 4. Simultaneous lowercase 'g'+'g' on crossing conflict rejected by default (allow_permissive_g=False)
+    gg_cross = SignalPlan(
+        "J_0_0",
+        "gg_cross",
+        (mids[idx_eb_s], mids[idx_nb_s]),
+        ((15.0, "gg"), (3.0, "yy"), (1.0, "rr")),
+    )
+    ok_def, errs_def = validate_signal_plan(gg_cross, j0.conflicts, allow_permissive_g=False)
+    assert ok_def is False and len(errs_def) > 0
+    # Even with allow_permissive_g=True, simultaneous crossing 'yy' is still rejected
+    ok_yy, _ = validate_signal_plan(gg_cross, j0.conflicts, allow_permissive_g=True)
+    assert ok_yy is False
+
+    # Pure 'g' + 'g' with staggered yellow (never overlapping 'y'+'y') passes ONLY when allow_permissive_g=True
+    gg_stagger = SignalPlan(
+        "J_0_0",
+        "gg_stagger",
+        (mids[idx_eb_s], mids[idx_nb_s]),
+        ((15.0, "Gg"), (3.0, "yg"), (10.0, "rg"), (3.0, "ry"), (1.0, "rr")),
+    )
+    ok_strict, _ = validate_signal_plan(gg_stagger, j0.conflicts, allow_permissive_g=False)
+    ok_optin, errs_optin = validate_signal_plan(gg_stagger, j0.conflicts, allow_permissive_g=True)
+    assert ok_strict is False
+    assert ok_optin is True and errs_optin == []
+
+
+def test_m1_2_cohort_sha256_covers_lanes_and_all_kinematic_params() -> None:
+    """M1-2: Different physical lanes or j_max/mu_lat/wheelbase/vtype must change cohort_sha256."""
+    net = load_sumo_network(REPO_ROOT / "configs" / "networks" / "grid3x3.net.xml", allow_permissive_g=True)
+    base = VehicleSpec(
+        "v0",
+        0.0,
+        "A0A1_1",
+        "A0A1.105.00_1",
+        ("A0A1_1", "A0A1.105.00_1"),
+        ("A0A1", "A0A1.105.00"),
+        j_max_mps3=4.0,
+        mu_lat=0.65,
+        wheelbase_m=2.75,
+        vtype="passenger",
+    )
+    diff_lane = VehicleSpec(
+        "v0",
+        0.0,
+        "A0A1_2",
+        "A0A1.105.00_3",
+        ("A0A1_2", "A0A1.105.00_3"),
+        ("A0A1", "A0A1.105.00"),
+        j_max_mps3=4.0,
+        mu_lat=0.65,
+        wheelbase_m=2.75,
+        vtype="passenger",
+    )
+    diff_jerk_mu = VehicleSpec(
+        "v0",
+        0.0,
+        "A0A1_1",
+        "A0A1.105.00_1",
+        ("A0A1_1", "A0A1.105.00_1"),
+        ("A0A1", "A0A1.105.00"),
+        j_max_mps3=99.0,
+        mu_lat=1.50,
+        wheelbase_m=2.75,
+        vtype="passenger",
+    )
+    diff_wb = VehicleSpec(
+        "v0",
+        0.0,
+        "A0A1_1",
+        "A0A1.105.00_1",
+        ("A0A1_1", "A0A1.105.00_1"),
+        ("A0A1", "A0A1.105.00"),
+        wheelbase_m=3.20,
+    )
+    diff_vtype = VehicleSpec(
+        "v0",
+        0.0,
+        "A0A1_1",
+        "A0A1.105.00_1",
+        ("A0A1_1", "A0A1.105.00_1"),
+        ("A0A1", "A0A1.105.00"),
+        vtype="delivery",
+    )
+
+    c_base = make_custom_demand(net, [base])
+    for variant in (diff_lane, diff_jerk_mu, diff_wb, diff_vtype):
+        c_var = make_custom_demand(net, [variant])
+        assert verify_cohort_parity(c_base, c_var) is False
+        assert c_base.cohort_sha256 != c_var.cohort_sha256
+
+
+def test_m1_3_nonstop_rate_ungamable_and_trace_sha256_commits_full_bundle() -> None:
+    """M1-3: Freezing 9/10 cars yields nonstop_rate=0.10 (not 1.0); trace_sha256 commits metrics & collisions."""
+    net = build_grid_network(1, 1, speed_limit=13.89, name="m1_3_test")
+    route_eb = ("W_0_to_J_0_0_0", "J_0_0_to_E_0_0")
+    route_wb = ("E_0_to_J_0_0_0", "J_0_0_to_W_0_0")
+    edges_eb = tuple(net.lanes[l].edge_id for l in route_eb)
+    edges_wb = tuple(net.lanes[l].edge_id for l in route_wb)
+
+    specs = [VehicleSpec("free_0", 0.0, route_eb[0], route_eb[1], route_eb, edges_eb)] + [
+        VehicleSpec(f"frozen_{i}", round(0.5 * i, 4), route_wb[0], route_wb[1], route_wb, edges_wb)
+        for i in range(9)
+    ]
+    sim = TrafficSimulator(net, make_custom_demand(net, specs), signal_mode="none", record_trace=True)
+
+    def freeze_ctrl(s: TrafficSimulator) -> dict[str, float]:
+        return {vid: (0.0 if vid == "free_0" else -5.5) for vid in s.active_vehicle_ids}
+
+    m = sim.run(freeze_ctrl, max_time_s=25.0)
+    assert m["n_total"] == 10
+    assert m["n_completed"] == 1
+    assert abs(m["completion_rate"] - 0.10) < 1e-9
+    assert abs(m["nonstop_rate"] - 0.10) < 1e-9
+    assert abs(m["nonstop_rate_completed"] - 1.0) < 1e-9
+
+    # Verify trace_sha256 commits collisions and metrics (not just 10 Hz frames!)
+    tr1 = sim.export_trace()
+    assert "frames_sha256" in tr1 and "trace_sha256" in tr1
+    assert tr1["trace_sha256"] != tr1["frames_sha256"]
+    # Inject a synthetic sub-step collision without touching _trace_frames -> trace_sha256 MUST change!
+    from nextgen.env.simulator import CollisionEvent
+    sim.collision_events.append(CollisionEvent(1.01, "free_0", "frozen_0", -0.05, 90.0, 90.0, True, "J_0_0"))
+    sim.colliding_pairs.add(("free_0", "frozen_0"))
+    tr2 = sim.export_trace()
+    assert tr2["frames_sha256"] == tr1["frames_sha256"]
+    assert tr2["trace_sha256"] != tr1["trace_sha256"]
+
+
+def test_m1_4_high_speed_oblique_grazing_and_spawn_substep_time_sync() -> None:
+    """M1-4: High-speed 30 m/s grazing at dt_phys=0.05 s caught 100%, and mid-substep spawn stays synchronized."""
+    net = build_grid_network(1, 1, speed_limit=30.0, fringe_length=90.0, name="m1_4_30mps")
+    v_fast = 30.0
+    L, W = 4.5, 1.85
+    eb_route = ("W_0_to_J_0_0_0", "J_0_0_to_E_0_0")
+    nb_route = ("S_0_to_J_0_0_0", "J_0_0_to_N_0_0")
+    dt_dead = (91.75 - 88.25) / v_fast
+    extra_1cm = ((L + W) - 0.01) / v_fast
+
+    for k in range(10):
+        phase = round(k * 0.01, 6)
+        specs = [
+            VehicleSpec("eb", phase, eb_route[0], eb_route[1], eb_route, tuple(net.lanes[l].edge_id for l in eb_route), v_max_mps=v_fast),
+            VehicleSpec("nb", round(phase + dt_dead + extra_1cm, 6), nb_route[0], nb_route[1], nb_route, tuple(net.lanes[l].edge_id for l in nb_route), v_max_mps=v_fast),
+        ]
+        sim = TrafficSimulator(net, make_custom_demand(net, specs, seed=k), dt_ctrl=0.10, dt_phys=0.05, signal_mode="none")
+        m = sim.run(lambda s: {vid: 0.0 for vid in s.active_vehicle_ids}, max_time_s=8.0)
+        assert m["collision_pairs"] == 1 and m["min_obb_clearance_m"] <= 0.0
+
+    # Mid-substep spawn timing synchronization check (prev_t matches exact t_spawn)
+    specs_sync = [
+        VehicleSpec("a", 0.0, eb_route[0], eb_route[1], eb_route, tuple(net.lanes[l].edge_id for l in eb_route), v_max_mps=13.89),
+        VehicleSpec("b", 0.007, nb_route[0], nb_route[1], nb_route, tuple(net.lanes[l].edge_id for l in nb_route), v_max_mps=13.89),
+    ]
+    sim_sync = TrafficSimulator(net, make_custom_demand(net, specs_sync), dt_ctrl=0.10, dt_phys=0.02, signal_mode="none")
+    sim_sync.step({"a": 0.0, "b": 0.0})
+    assert abs(sim_sync._active["b"].t_spawn - 0.007) < 1e-9
+    assert abs(sim_sync._active["b"].s - 13.89 * (0.10 - 0.007)) < 1e-6
+
+
+def test_m1_5_jerk_feasible_curve_braking_and_non_negative_raw_delay() -> None:
+    """M1-5: Curve-cap auto-braking obeys j_max strictly (0 jerk violation), and raw delay >= 0 even at a_max."""
+    net = build_grid_network(1, 1, speed_limit=13.89, name="m1_5_turn")
+    for route, a_cmd in [
+        (("W_0_to_J_0_0_0", "J_0_0_to_N_0_0"), 0.0),
+        (("W_0_to_J_0_0_0", "J_0_0_to_N_0_0"), 2.8),
+        (("W_0_to_J_0_0_0", "J_0_0_to_S_0_0"), 0.0),
+        (("W_0_to_J_0_0_0", "J_0_0_to_S_0_0"), 2.8),
+        (("W_0_to_J_0_0_0", "J_0_0_to_E_0_0"), 2.8),
+    ]:
+        spec = VehicleSpec("v0", 0.0, route[0], route[1], route, tuple(net.lanes[l].edge_id for l in route))
+        for enforce_jerk in (True, False):
+            sim = TrafficSimulator(net, make_custom_demand(net, [spec]), signal_mode="none", enforce_jerk=enforce_jerk)
+            m = sim.run(lambda s, ac=a_cmd: {vid: ac for vid in s.active_vehicle_ids}, max_time_s=30.0)
+            rec = sim._completed[0]
+            raw_delay = (rec.t_finish - rec.t_arrive) - rec.free_flow_time_s
+            assert raw_delay >= -1e-6, f"Negative raw delay {raw_delay} for {route}, a={a_cmd}, ej={enforce_jerk}"
+            assert m["max_jerk_violation_mps3"] <= 1e-5
+            assert m["max_friction_violation_mps2"] <= 1e-5
+            assert m["max_a_violation_mps2"] <= 1e-6
+            assert m["max_v_violation_mps"] <= 1e-6
+        # On straight route, zero curve auto-braking should ever fire
+        if route[1].endswith("E_0_0"):
+            assert m["curve_auto_brake_steps"] == 0
+

@@ -49,17 +49,22 @@ class VehicleSpec:
 
 
 def compute_cohort_sha256(vehicles: Sequence[VehicleSpec]) -> str:
-    """Compute canonical deterministic SHA-256 hash over `(veh_id, t_arrive, route_edges, L, W, v_max, a_max, a_min)`."""
+    """Compute canonical deterministic SHA-256 hash over all exogenous route & kinematic fields."""
     canonical = [
         [
             v.veh_id,
             round(float(v.t_arrive), 6),
+            list(v.route_lane_ids),
             list(v.route_edges),
             round(float(v.length_m), 4),
             round(float(v.width_m), 4),
             round(float(v.v_max_mps), 4),
             round(float(v.a_max_mps2), 4),
             round(float(v.a_min_mps2), 4),
+            round(float(v.j_max_mps3), 4),
+            round(float(v.mu_lat), 4),
+            round(float(v.wheelbase_m), 4),
+            str(v.vtype),
         ]
         for v in vehicles
     ]
