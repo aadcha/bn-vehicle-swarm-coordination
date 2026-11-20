@@ -541,6 +541,53 @@ def test_trained_checkpoint_and_val_calibration_gate(tmp_path: Path) -> None:
     assert m_full["yield_ece"] < m_unlearned["yield_ece"]
     assert m_full["yield_ece"] < m_empty["yield_ece"]
 
-    # High precedence accuracy and sub-2ms inference speed
-    assert m_full["precedence_acc"] >= 0.85, f"Low precedence_acc: {m_full['precedence_acc']}"
+    # High precedence accuracy (>= unlearned -free_eta anchor, M3-1) and sub-2ms inference speed
+    assert m_full["precedence_acc"] >= m_unlearned["precedence_acc"], (
+        f"M3-1: neural_dbn_full prec_acc {m_full['precedence_acc']} < unlearned {m_unlearned['precedence_acc']}"
+    )
+    assert m_full["precedence_acc"] >= 0.970, f"Low precedence_acc: {m_full['precedence_acc']}"
     assert m_full["mean_step_ms"] < 2.0, f"Slow inference: {m_full['mean_step_ms']} ms/step"
+
+
+@pytest.mark.parametrize("model_kind", ["neural", "unlearned"])
+def test_cross_junction_cache_resets_time_belief(model_kind: str) -> None:
+    """M3-3: Consecutive-step junction switch without prune() must reset prev_b_T to uniform."""
+    torch.set_num_threads(4)
+    torch.manual_seed(55)
+
+    net = build_grid_network(1, 2, block_lengths_x=(70.0,), fringe_length=90.0, name="short_block_1x2")
+    dem = generate_random_demand(net, seed=1015, duration_s=15.0, arrival_rate_veh_per_s=0.45)
+    sim = TrafficSimulator(net, dem, dt_ctrl=0.10, dt_phys=0.02, signal_mode="none")
+
+    cand_j1: CandidateGraph | None = None
+    for _ in range(150):
+        hoods = sim.get_intersection_neighborhoods()
+        if hoods["J_0_1"]:
+            cand_j1 = extract_candidate_graph("J_0_1", hoods["J_0_1"], net)
+            break
+        sim.step({})
+    assert cand_j1 is not None and cand_j1.num_nodes >= 1
+
+    vid0 = cand_j1.node_ids[0]
+    model: NeuralDBNUpdater | UnlearnedPriorDBN = NeuralDBNUpdater() if model_kind == "neural" else UnlearnedPriorDBN()
+    if isinstance(model, torch.nn.Module):
+        model.eval()
+
+    # Cache A: vehicle previously at J_0_0 with extreme peaked prev_b_T (no prune called!)
+    cache_switch = DBNBeliefCache()
+    cache_switch.prev_junction[vid0] = "J_0_0"
+    cache_switch.prev_b_T[vid0] = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=torch.float32)
+    cache_switch.prev_b_A[vid0] = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=torch.float32)
+
+    # Cache B: identical prev_b_A, but NO prev_b_T (fresh uniform time belief for J_0_1)
+    cache_fresh_T = DBNBeliefCache()
+    cache_fresh_T.prev_b_A[vid0] = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=torch.float32)
+
+    with torch.no_grad():
+        _, po_switch = model.forward_junction(cand_j1, cache_switch, timestamp=float(sim.t))
+        _, po_fresh = model.forward_junction(cand_j1, cache_fresh_T, timestamp=float(sim.t))
+
+    # Switching from J_0_0 -> J_0_1 must produce bit-for-bit identical b_T_prior as fresh uniform T
+    assert float((po_switch.b_T_prior[0] - po_fresh.b_T_prior[0]).abs().max().item()) == 0.0
+    assert float((po_switch.b_A_prior[0] - po_fresh.b_A_prior[0]).abs().max().item()) == 0.0
+    assert cache_switch.prev_junction[vid0] == "J_0_1"

@@ -83,9 +83,11 @@ def compute_ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 15) -> floa
 @dataclass(frozen=True)
 class LossWeights:
     action_nll: float = 1.0
-    time_bin_nll: float = 1.0
+    time_bin_nll: float = 1.35
     yield_bce: float = 1.6
-    precedence_bce: float = 0.65
+    precedence_bce: float = 0.85
+    prec_logit_scale: float = 5.0
+    priority_res_l2: float = 0.08
     edge_active_bce: float = 0.15
     edge_smooth_l2: float = 0.05
 
@@ -128,16 +130,21 @@ def compute_junction_step_loss(
         terms.append(weights.yield_bce * loss_y)
         scalars["yield_bce"] = float(loss_y.detach().item())
 
-    # 4. Pairwise conflict precedence BCE on (pi_u - pi_v)
+    # 4. Pairwise conflict precedence BCE on temperature-scaled (pi_u - pi_v) + residual L2 (M3-1)
     if cand.num_pairs > 0 and sample.y_prec_mask.any():
         m_p = torch.as_tensor(sample.y_prec_mask, dtype=torch.bool, device=device)
         u_idx = torch.as_tensor(cand.pair_u, dtype=torch.long, device=device)
         v_idx = torch.as_tensor(cand.pair_v, dtype=torch.long, device=device)
         y_p = torch.as_tensor(sample.y_prec_u_before_v, dtype=state.priority_finite.dtype, device=device)
-        delta_pi = state.priority_finite[u_idx] - state.priority_finite[v_idx]
+        delta_pi = weights.prec_logit_scale * (state.priority_finite[u_idx] - state.priority_finite[v_idx])
         loss_p = F.binary_cross_entropy_with_logits(delta_pi[m_p], y_p[m_p])
         terms.append(weights.precedence_bce * loss_p)
         scalars["precedence_bce"] = float(loss_p.detach().item())
+
+    if state.priority_residual.numel() > 0 and weights.priority_res_l2 > 0.0:
+        loss_res = (state.priority_residual ** 2).mean()
+        terms.append(weights.priority_res_l2 * loss_res)
+        scalars["priority_res_l2"] = float(loss_res.detach().item())
 
     # 5. Active causal conflict/follow edge BCE
     if cand.num_pairs > 0 and sample.y_edge_interact_mask.any():
@@ -328,15 +335,16 @@ def train_dbn(
     *,
     checkpoint_path: str | Path = "outputs/nextgen/models/dbn_updater_stage3.pt",
     meta_path: str | Path = "outputs/nextgen/models/dbn_updater_stage3_meta.json",
-    epochs: int = 12,
-    tbptt_steps: int = 16,
-    lr: float = 2.5e-3,
-    weight_decay: float = 1e-4,
+    epochs: int = 11,
+    tbptt_steps: int = 24,
+    lr: float = 2.2e-3,
+    weight_decay: float = 3e-4,
     grad_clip: float = 2.0,
     seed: int = 42,
     d_model: int = 64,
     n_heads: int = 4,
     pair_hidden: int = 48,
+    priority_residual_bound: float = 0.85,
     dataset_manifest_sha256: str = "",
     verbose: bool = True,
 ) -> dict[str, Any]:
@@ -354,7 +362,12 @@ def train_dbn(
         if ep.split != "val":
             raise ValueError(f"I-R2 violation: non-val episode ({ep.split}, {ep.topology_name}) passed to val eval!")
 
-    model = NeuralDBNUpdater(d_model=d_model, n_heads=n_heads, pair_hidden=pair_hidden)
+    model = NeuralDBNUpdater(
+        d_model=d_model,
+        n_heads=n_heads,
+        pair_hidden=pair_hidden,
+        priority_residual_bound=priority_residual_bound,
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=float(weight_decay))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, int(epochs)), eta_min=1e-4)
     loss_weights = LossWeights()
@@ -538,7 +551,7 @@ def load_trained_dbn(
         d_model=int(cfg.get("d_model", 64)),
         n_heads=int(cfg.get("n_heads", 4)),
         pair_hidden=int(cfg.get("pair_hidden", 48)),
-        priority_residual_bound=float(cfg.get("priority_residual_bound", 2.5)),
+        priority_residual_bound=float(cfg.get("priority_residual_bound", 0.85)),
     )
     state_dict = torch.load(ckpt_p, map_location=device, weights_only=True)
     model.load_state_dict(state_dict)
@@ -557,9 +570,10 @@ def main() -> None:
     parser.add_argument("--val-eps-per-topo", type=int, default=4)
     parser.add_argument("--duration-s", type=float, default=35.0)
     parser.add_argument("--max-time-s", type=float, default=55.0)
-    parser.add_argument("--epochs", type=int, default=12)
-    parser.add_argument("--tbptt-steps", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=2.5e-3)
+    parser.add_argument("--epochs", type=int, default=11)
+    parser.add_argument("--tbptt-steps", type=int, default=24)
+    parser.add_argument("--lr", type=float, default=2.2e-3)
+    parser.add_argument("--weight-decay", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -598,6 +612,7 @@ def main() -> None:
         epochs=args.epochs,
         tbptt_steps=args.tbptt_steps,
         lr=args.lr,
+        weight_decay=args.weight_decay,
         seed=args.seed,
         dataset_manifest_sha256=manifest_sha,
         verbose=True,

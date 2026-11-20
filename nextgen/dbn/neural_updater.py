@@ -11,7 +11,7 @@ Architecture (`NeuralDBNUpdater`, ~145K parameters):
 3. Symmetric pairwise edge encoder (`EDGE_FEAT_DIM + prev_edge_prob -> d_model`) +
    2 lightweight edge-aware multi-head Graph Attention layers over the local intersection graph.
 4. Graph-coupled structure & pairwise CPD heads:
-   - Priority `pi_i^t = -clip(free_conflict_eta, -2, 20) + 2.5 * tanh(res_i)` projected onto
+   - Priority `pi_i^t = -clip(free_conflict_eta, -2, 20) + 0.85 * tanh(res_i)` projected onto
      the lane-monotone DAG cone (`+inf` for pedestrians).
    - Temporal Markov edge persistence `(p01, p11)` -> `omega_{j->i}^t = (1 - omega^{t-1}) p01 + omega^{t-1} p11`.
    - Pairwise parent-child CPDs `pair_A_cpd` `[E, 4, 4]` and `pair_T_shift_cpd` `[E, 7, 7]`.
@@ -140,7 +140,7 @@ class NeuralDBNUpdater(nn.Module):
         d_model: int = 64,
         n_heads: int = 4,
         pair_hidden: int = 48,
-        priority_residual_bound: float = 2.5,
+        priority_residual_bound: float = 0.85,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -171,14 +171,14 @@ class NeuralDBNUpdater(nn.Module):
             nn.Linear(self.pair_hidden, N_TIME_BINS * N_TIME_BINS),
         )
         self.obs_A_head = nn.Sequential(
-            nn.Linear(self.d_model, 32),
+            nn.Linear(self.d_model, self.pair_hidden),
             nn.SiLU(),
-            nn.Linear(32, N_ACTION),
+            nn.Linear(self.pair_hidden, N_ACTION),
         )
         self.obs_T_head = nn.Sequential(
-            nn.Linear(self.d_model, 32),
+            nn.Linear(self.d_model, self.pair_hidden),
             nn.SiLU(),
-            nn.Linear(32, N_TIME_BINS),
+            nn.Linear(self.pair_hidden, N_TIME_BINS),
         )
         self.leak_yield_head = nn.Sequential(
             nn.Linear(self.d_model, 32),
@@ -278,6 +278,7 @@ class NeuralDBNUpdater(nn.Module):
                 graph=graph,
                 priority=eff_inf,
                 priority_finite=eff_fin,
+                priority_residual=empty_pi,
                 edge_probs=torch.zeros((0,), dtype=dtype, device=device),
                 prev_edge_probs=torch.zeros((0,), dtype=dtype, device=device),
                 temporal_A_cpd=torch.zeros((0, N_ACTION, N_ACTION), dtype=dtype, device=device),
@@ -291,7 +292,7 @@ class NeuralDBNUpdater(nn.Module):
             post = infer_dbn_posteriors(state, ablation=ablation, ablation_seed=ablation_seed)
             return state, post
 
-        # 1. Ego temporal state update (strictly causal per veh_id)
+        # 1. Ego temporal state update (strictly causal per veh_id; reset prev_b_T on junction switch)
         x_node = torch.as_tensor(cand.node_feats, dtype=dtype, device=device)
         x_enc = self.node_encoder(x_node)
 
@@ -307,8 +308,12 @@ class NeuralDBNUpdater(nn.Module):
             prev_h_list.append(ph.to(device=device, dtype=dtype) if ph is not None else zero_h)
             pa = cache.prev_b_A.get(vid)
             prev_bA_list.append(pa.to(device=device, dtype=dtype) if pa is not None else unif_A)
-            pt = cache.prev_b_T.get(vid)
-            prev_bT_list.append(pt.to(device=device, dtype=dtype) if pt is not None else unif_T)
+            # Cross-junction guard (M3-3): arrival-time shift is junction-local, so reset when switching junctions
+            if cache.prev_junction.get(vid) == cand.junction_id:
+                pt = cache.prev_b_T.get(vid)
+                prev_bT_list.append(pt.to(device=device, dtype=dtype) if pt is not None else unif_T)
+            else:
+                prev_bT_list.append(unif_T)
 
         prev_h = torch.stack(prev_h_list, dim=0)     # [N, D]
         prev_b_A = torch.stack(prev_bA_list, dim=0)  # [N, 4]
@@ -317,8 +322,8 @@ class NeuralDBNUpdater(nn.Module):
         h_t = self.node_gru(x_enc, prev_h)  # [N, D]
 
         # 2. Ego-only local CPDs (zero neighbor information!)
-        temp_A_logits = self.temporal_A_head(h_t).view(n, N_ACTION, N_ACTION) + 1.5 * self._eye_A
-        temp_T_logits = self.temporal_T_head(h_t).view(n, N_TIME_BINS, N_TIME_BINS) + 1.5 * self._eye_T
+        temp_A_logits = self.temporal_A_head(h_t).view(n, N_ACTION, N_ACTION) + 0.8 * self._eye_A
+        temp_T_logits = self.temporal_T_head(h_t).view(n, N_TIME_BINS, N_TIME_BINS) + 0.8 * self._eye_T
         temporal_A_cpd = F.softmax(temp_A_logits, dim=-1)
         temporal_T_cpd = F.softmax(temp_T_logits, dim=-1)
         obs_A_lik = F.softmax(self.obs_A_head(h_t), dim=-1)
@@ -415,6 +420,7 @@ class NeuralDBNUpdater(nn.Module):
             graph=graph,
             priority=eff_pi_with_inf,
             priority_finite=eff_pi_finite,
+            priority_residual=pi_res,
             edge_probs=edge_probs,
             prev_edge_probs=prev_omega,
             temporal_A_cpd=temporal_A_cpd,
@@ -440,6 +446,7 @@ class NeuralDBNUpdater(nn.Module):
                 cache.prev_hidden[vid] = h_t[idx]
                 cache.prev_b_A[vid] = post.b_A[idx]
                 cache.prev_b_T[vid] = post.b_T[idx]
+                cache.prev_junction[vid] = cand.junction_id
             for e_idx, key in enumerate(graph.edge_keys):
                 cache.prev_edge_prob[key] = post.edge_probs_used[e_idx]
 
@@ -547,6 +554,7 @@ class UnlearnedPriorDBN:
                 graph=graph,
                 priority=eff_inf,
                 priority_finite=eff_fin,
+                priority_residual=empty_pi,
                 edge_probs=torch.zeros((0,), dtype=dtype, device=device),
                 prev_edge_probs=torch.zeros((0,), dtype=dtype, device=device),
                 temporal_A_cpd=torch.zeros((0, N_ACTION, N_ACTION), dtype=dtype, device=device),
@@ -563,7 +571,15 @@ class UnlearnedPriorDBN:
         unif_A = torch.full((N_ACTION,), 1.0 / N_ACTION, dtype=dtype, device=device)
         unif_T = torch.full((N_TIME_BINS,), 1.0 / N_TIME_BINS, dtype=dtype, device=device)
         prev_b_A = torch.stack([cache.prev_b_A.get(vid, unif_A).to(device) for vid in cand.node_ids], dim=0)
-        prev_b_T = torch.stack([cache.prev_b_T.get(vid, unif_T).to(device) for vid in cand.node_ids], dim=0)
+        prev_b_T = torch.stack(
+            [
+                cache.prev_b_T.get(vid, unif_T).to(device)
+                if cache.prev_junction.get(vid) == cand.junction_id
+                else unif_T
+                for vid in cand.node_ids
+            ],
+            dim=0,
+        )
 
         # Pure kinematic urgency priority (zero learned residual)
         raw_priority = -torch.as_tensor(cand.free_conflict_eta, dtype=dtype, device=device).clamp(-2.0, 20.0)
@@ -603,6 +619,7 @@ class UnlearnedPriorDBN:
             graph=graph,
             priority=eff_pi_with_inf,
             priority_finite=eff_pi_finite,
+            priority_residual=torch.zeros_like(eff_pi_finite),
             edge_probs=edge_probs,
             prev_edge_probs=prev_omega,
             temporal_A_cpd=temporal_A_cpd,
@@ -624,6 +641,7 @@ class UnlearnedPriorDBN:
             for idx, vid in enumerate(cand.node_ids):
                 cache.prev_b_A[vid] = post.b_A[idx]
                 cache.prev_b_T[vid] = post.b_T[idx]
+                cache.prev_junction[vid] = cand.junction_id
             for e_idx, key in enumerate(graph.edge_keys):
                 cache.prev_edge_prob[key] = post.edge_probs_used[e_idx]
         return state, post

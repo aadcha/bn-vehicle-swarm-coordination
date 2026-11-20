@@ -75,6 +75,7 @@ class IntersectionDBNState:
     # Structure parameters
     priority: torch.Tensor              # [N] (+inf for pedestrians)
     priority_finite: torch.Tensor       # [N] finite differentiable lane-monotone priority
+    priority_residual: torch.Tensor     # [N] bounded learned residual over kinematic -free_conflict_eta
     edge_probs: torch.Tensor            # [E] omega_{j->i}^t in [0, 1]
     prev_edge_probs: torch.Tensor       # [E] omega_{j->i}^{t-1} in [0, 1]
 
@@ -158,12 +159,14 @@ class DBNBeliefCache:
     prev_b_T: dict[str, torch.Tensor] = field(default_factory=dict)
     prev_edge_prob: dict[tuple[str, str], torch.Tensor] = field(default_factory=dict)
     prev_hidden: dict[str, torch.Tensor] = field(default_factory=dict)
+    prev_junction: dict[str, str] = field(default_factory=dict)
 
     def reset(self) -> None:
         self.prev_b_A.clear()
         self.prev_b_T.clear()
         self.prev_edge_prob.clear()
         self.prev_hidden.clear()
+        self.prev_junction.clear()
 
     def detach(self) -> None:
         """Detach all cached tensors in-place for clean truncated BPTT boundaries."""
@@ -177,6 +180,7 @@ class DBNBeliefCache:
         self.prev_b_A = {k: v for k, v in self.prev_b_A.items() if k in active_ids}
         self.prev_b_T = {k: v for k, v in self.prev_b_T.items() if k in active_ids}
         self.prev_hidden = {k: v for k, v in self.prev_hidden.items() if k in active_ids}
+        self.prev_junction = {k: v for k, v in self.prev_junction.items() if k in active_ids}
         self.prev_edge_prob = {
             k: v for k, v in self.prev_edge_prob.items() if k[0] in active_ids and k[1] in active_ids
         }
