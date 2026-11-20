@@ -277,6 +277,7 @@ def _conflict_parent_risk(
     v_grid: np.ndarray,
     v0: float,
     a_min_i: float,
+    d_stop_i: float = float("inf"),
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact DBN-expected conflict overlap probability & overlap-depth severity (`[K]`, `[K]`)."""
     k_cnt = int(s_grid.shape[1])
@@ -313,6 +314,32 @@ def _conflict_parent_risk(
     p_expected = np.clip(omega * (p_bin @ b_t), 0.0, 1.0)
     # Expected overlap duration severity (breaks flat 1.0 saturation cleanly when overlap is unavoidable)
     sev_bin = np.where(finite_in[:, None], inter, 0.0)
+    if parent.d_enter_i <= 0.0:
+        if parent.edge_type == EDGE_TYPE_PEDESTRIAN:
+            # Cap stopped-inside severity to actual parent window duration (prevents +inf tail from
+            # outweighing active cross-traffic vehicle collisions) and preserve clean stopping if
+            # vehicle stops inside the polite upstream buffer before physical crosswalk entry.
+            stopped_inside = ~np.isfinite(tau_out_i)
+            if np.any(stopped_inside):
+                win_dur = max(0.35, float(parent.tau_out_j) - float(parent.tau_in_j))
+                sev_bin = np.where(stopped_inside[:, None], np.minimum(sev_bin, win_dur), sev_bin)
+            phys_enter = float(parent.d_enter_i) + 0.55
+            if phys_enter > 0.0:
+                stops_before_phys = (~np.isfinite(tau_out_i)) & (s_grid[-1] <= phys_enter)
+                if np.any(stops_before_phys):
+                    # Stopped safely before the physical crosswalk edge (within polite upstream pad)
+                    p_expected = np.where(stops_before_phys, 0.0, p_expected)
+                    sev_bin = np.where(stops_before_phys[:, None], 0.0, sev_bin)
+        elif parent.edge_type == EDGE_TYPE_CONFLICT:
+            # If barely past the 0.35 m discretization pad (still >= 0.25 m before ConflictZone knot
+            # s_enter_a) and able to stop immediately before physical contact, preserve clean stopping
+            # over accelerating from near-rest into an occupied conflict zone.
+            phys_enter = float(parent.d_enter_i) + 0.12
+            if phys_enter > 0.0:
+                stops_before_phys = (~np.isfinite(tau_out_i)) & (s_grid[-1] <= phys_enter)
+                if np.any(stops_before_phys):
+                    p_expected = np.where(stops_before_phys, 0.0, p_expected)
+                    sev_bin = np.where(stops_before_phys[:, None], 0.0, sev_bin)
     sev_expected = omega * (sev_bin @ b_t)
     # Break flat tie when already at conflict entry margin (d_enter_i <= 0) and stopping inside:
     # penalize creeping deeper into an occupied conflict zone strictly weighted by DBN risk p_expected
@@ -321,6 +348,19 @@ def _conflict_parent_risk(
         if np.any(stopped_inside):
             intrusion = np.maximum(0.0, s_grid[-1]) / max(1.0, float(parent.d_exit_i))
             sev_expected = sev_expected + np.where(stopped_inside, p_expected * intrusion, 0.0)
+    # Exit-crosswalk upstream anticipation: penalize driving into the junction box only to stall
+    # before an occupied exit crosswalk (strictly gated by DBN edge existence omega; zero when omega==0)
+    if (
+        parent.edge_type == EDGE_TYPE_PEDESTRIAN
+        and math.isfinite(d_stop_i)
+        and d_stop_i > 0.5
+        and parent.d_enter_i > d_stop_i + 2.0
+    ):
+        stalled_in_box = (s_grid[-1] > d_stop_i + 0.5) & (~finite_in)
+        if np.any(stalled_in_box):
+            box_span = max(1.0, float(parent.d_enter_i) - d_stop_i)
+            box_frac = np.clip((s_grid[-1] - d_stop_i) / box_span, 0.0, 1.0)
+            sev_expected = sev_expected + np.where(stalled_in_box, omega * 2.0 * box_frac, 0.0)
     return p_expected, sev_expected
 
 
@@ -441,11 +481,12 @@ def select_meu_action(
     # 1. Exact Noisy-OR DBN collision probability & expected impact severity across DBN parents
     log_surv = np.zeros((k_cnt,), dtype=np.float64)
     total_sev = np.zeros((k_cnt,), dtype=np.float64)
+    d_stop_i = float(st.dist_to_junction) if math.isfinite(st.dist_to_junction) else float("inf")
     for parent in ctx.parents:
         if parent.omega <= 1e-9:
             continue
         if parent.edge_type in (EDGE_TYPE_CONFLICT, EDGE_TYPE_PEDESTRIAN):
-            p_edge, sev_edge = _conflict_parent_risk(parent, s_grid, v_grid, st.v, a_min)
+            p_edge, sev_edge = _conflict_parent_risk(parent, s_grid, v_grid, st.v, a_min, d_stop_i=d_stop_i)
         elif parent.edge_type == EDGE_TYPE_FOLLOW:
             p_edge, sev_edge = _follow_parent_risk(parent, s_grid, v_grid, a_grid, a_min, cfg)
         else:

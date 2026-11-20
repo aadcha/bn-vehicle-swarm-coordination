@@ -29,6 +29,13 @@ from nextgen.env.network import (
     RouteGeometry,
     TurnClass,
 )
+from nextgen.env.pedestrians import (
+    PedMode,
+    PedestrianCohort,
+    PedestrianCollisionEvent,
+    PedestrianManager,
+    PedestrianV2XState,
+)
 
 SignalMode = Literal["none", "fixed", "external"]
 
@@ -216,6 +223,8 @@ class TrafficSimulator:
         enforce_jerk: bool = True,
         spawn_clear_gap_m: float = 2.0,
         continuous_obb_refinement: bool = True,
+        pedestrian_cohort: PedestrianCohort | None = None,
+        ped_mode: PedMode = "lightless_curb_assertive",
     ) -> None:
         if dt_phys <= 0.0 or dt_phys > 0.05 + 1e-12:
             raise ValueError(f"dt_phys must be in (0, 0.05], got {dt_phys}.")
@@ -248,6 +257,20 @@ class TrafficSimulator:
         self.enforce_jerk = bool(enforce_jerk)
         self.spawn_clear_gap_m = float(spawn_clear_gap_m)
         self.continuous_obb_refinement = bool(continuous_obb_refinement)
+        self.pedestrian_cohort: PedestrianCohort | None = pedestrian_cohort
+        self.ped_mode: PedMode = ped_mode
+        self._ped_manager: PedestrianManager | None = (
+            PedestrianManager(
+                network,
+                pedestrian_cohort,
+                ped_mode=ped_mode,
+                signal_mode=signal_mode,
+                dt_phys=self.dt_phys,
+                continuous_refinement=self.continuous_obb_refinement,
+            )
+            if pedestrian_cohort is not None
+            else None
+        )
 
         # Pre-build route geometries & kinematic speed profiles for all vehicles in demand
         self._precomputed: dict[str, tuple[RouteGeometry, np.ndarray, np.ndarray, float]] = {}
@@ -271,6 +294,9 @@ class TrafficSimulator:
         self.collision_events: list[CollisionEvent] = []
         self.colliding_pairs: set[tuple[str, str]] = set()
         self.min_obb_clearance_m: float = float("inf")
+        self.ped_collision_events: list[PedestrianCollisionEvent] = []
+        self.ped_colliding_pairs: set[tuple[str, str]] = set()
+        self.min_ped_clearance_m: float = float("inf")
         self._trace_frames: list[dict[str, Any]] = []
 
         # Kinematic feasibility audit telemetry (I-P3)
@@ -297,6 +323,9 @@ class TrafficSimulator:
         self.collision_events = []
         self.colliding_pairs = set()
         self.min_obb_clearance_m = float("inf")
+        self.ped_collision_events = []
+        self.ped_colliding_pairs = set()
+        self.min_ped_clearance_m = float("inf")
         self._trace_frames = []
         self.max_v_violation_mps = 0.0
         self.max_a_violation_mps2 = 0.0
@@ -308,6 +337,8 @@ class TrafficSimulator:
         # Process any t == 0.0 arrivals immediately so initial state at t=0 is populated
         self._enqueue_arrivals_up_to(0.0)
         self._try_spawn_from_queues(0.0, 0.0)
+        if self._ped_manager is not None:
+            self._ped_manager.reset()
         if self.record_trace:
             self._append_trace_frame()
 
@@ -327,11 +358,14 @@ class TrafficSimulator:
 
     @property
     def is_done(self) -> bool:
-        return (
+        vehs_done = (
             self._pending_idx >= len(self.demand.vehicles)
             and len(self._active) == 0
             and all(len(q) == 0 for q in self._entry_queues.values())
         )
+        if self._ped_manager is not None:
+            return vehs_done and self._ped_manager.is_done
+        return vehs_done
 
     def _enqueue_arrivals_up_to(self, t_cutoff: float) -> None:
         vehs = self.demand.vehicles
@@ -853,8 +887,30 @@ class TrafficSimulator:
                 t_fin = t_start + dt_used if vid not in newly_spawned else min(t_end, newly_spawned[vid] + dt_used)
                 finished_ids.append((vid, t_fin))
 
+        # Update crosswalk pedestrians at 50 Hz (zero-overhead when pedestrian_cohort is None)
+        finished_peds: list[tuple[str, float]] = []
+        if self._ped_manager is not None:
+            finished_peds = self._ped_manager.step_substep(
+                t_start,
+                t_end,
+                self._active,
+                external_signals=self._external_signals if self.signal_mode == "external" else None,
+            )
+
         # Strict 50 Hz unshrunk OBB collision audit across ALL active vehicles before retiring finished ones
         sub_clear, sub_cols = self._audit_substep_collisions(t_start, t_end)
+
+        # Strict 50 Hz unshrunk OBB-circle collision audit across ALL active (vehicle, pedestrian) pairs (I-P1)
+        if self._ped_manager is not None:
+            ped_clear, ped_evts = self._ped_manager.audit_substep_collisions(t_end, self._active)
+            if ped_clear < self.min_ped_clearance_m:
+                self.min_ped_clearance_m = ped_clear
+            if ped_evts:
+                self.ped_collision_events.extend(ped_evts)
+                for pe in ped_evts:
+                    self.ped_colliding_pairs.add((pe.veh_id, pe.ped_id))
+            if finished_peds:
+                self._ped_manager.retire_finished(finished_peds)
 
         # Retire completed vehicles with exact depart-delay & total-delay accounting
         for vid, t_fin in finished_ids:
@@ -919,7 +975,12 @@ class TrafficSimulator:
         max_time_s: float | None = None,
     ) -> dict[str, Any]:
         """Run closed-loop simulation until all demand completes or `t >= max_time_s`."""
-        horizon = float(max_time_s) if max_time_s is not None else (self.demand.duration_s + 180.0)
+        base_dur = (
+            max(self.demand.duration_s, self.pedestrian_cohort.duration_s)
+            if self.pedestrian_cohort is not None
+            else self.demand.duration_s
+        )
+        horizon = float(max_time_s) if max_time_s is not None else (base_dur + 180.0)
         while not self.is_done and self.t < horizon - 1e-9:
             out = controller_fn(self)
             if isinstance(out, tuple) and len(out) == 2:
@@ -1119,6 +1180,12 @@ class TrafficSimulator:
             lst.sort(key=lambda s: s.id)
         return hoods
 
+    def get_pedestrian_v2x_states(self) -> dict[str, PedestrianV2XState]:
+        """Extract strictly causal V2I/V2X crosswalk states for all currently active pedestrians."""
+        if self._ped_manager is None:
+            return {}
+        return self._ped_manager.get_v2x_states(self.t)
+
     # =========================================================================
     # Episode Metrics & Lossless SHA-256 Trace Export
     # =========================================================================
@@ -1158,7 +1225,7 @@ class TrafficSimulator:
         nonstop_count = sum(1 for r in self._completed if not r.was_stopped)
         throughput_vph = (n_completed / max(self.t, 1e-6)) * 3600.0 if self.t > 0.0 else 0.0
 
-        return {
+        out: dict[str, Any] = {
             "network_name": self.network.name,
             "cohort_sha256": self.demand.cohort_sha256,
             "seed": self.demand.seed,
@@ -1189,6 +1256,13 @@ class TrafficSimulator:
             "curve_auto_brake_steps": self.curve_auto_brake_steps,
             "nan_detected": self.nan_detected,
         }
+        if self._ped_manager is not None:
+            ped_m = self._ped_manager.metrics(self.t)
+            ped_m["ped_collision_events"] = len(self.ped_collision_events)
+            ped_m["ped_collision_pairs"] = len(self.ped_colliding_pairs)
+            ped_m["min_ped_clearance_m"] = self.min_ped_clearance_m
+            out.update(ped_m)
+        return out
 
     def _append_trace_frame(self) -> None:
         v_rows: list[dict[str, Any]] = []
@@ -1215,6 +1289,8 @@ class TrafficSimulator:
             "vehicles": v_rows,
             "signal_free": self.signal_mode == "none",
         }
+        if self._ped_manager is not None:
+            frame["pedestrians"] = self._ped_manager.trace_frame_rows()
         if self.signal_mode == "fixed":
             tls_map: dict[str, str] = {}
             for junc in self.network.intersections:
@@ -1237,7 +1313,7 @@ class TrafficSimulator:
         frames_bytes = json.dumps(frames, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         frames_sha256 = hashlib.sha256(frames_bytes).hexdigest()
 
-        bundle = {
+        bundle: dict[str, Any] = {
             "network_name": self.network.name,
             "seed": self.demand.seed,
             "cohort_sha256": self.demand.cohort_sha256,
@@ -1248,6 +1324,9 @@ class TrafficSimulator:
             "collisions": collisions,
             "frames": frames,
         }
+        if self._ped_manager is not None:
+            bundle["ped_cohort_sha256"] = self._ped_manager.cohort.ped_cohort_sha256
+            bundle["ped_collisions"] = [asdict(e) for e in self.ped_collision_events]
         bundle_bytes = json.dumps(bundle, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("utf-8")
         trace_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
         return {
