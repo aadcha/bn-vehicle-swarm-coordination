@@ -1,0 +1,46 @@
+{
+  "citation": "U.S. Department of Transportation, Federal Highway Administration (FHWA), 'Next Generation Simulation (NGSIM) Lankershim Boulevard Vehicle Trajectory Dataset, Los Angeles, CA (June 16, 2005)', USDOT ITS Public Data Hub (Socrata 8ect-6jqj), 2006.",
+  "city_name": "los_angeles",
+  "coordinate_unit_conversion": {
+    "acceleration": "ft/s^2 * 0.3048 -> m/s^2",
+    "frame_rate_hz": 10.0,
+    "length_and_position": "ft * 0.3048 -> m (front-center bumper)",
+    "speed": "ft/s * 0.3048 -> m/s"
+  },
+  "dataset_id": "ngsim_lankershim",
+  "display_name": "US DOT FHWA NGSIM Lankershim Boulevard (Los Angeles, CA \u2014 4 Urban Intersections)",
+  "doi_or_url": "https://data.transportation.gov/Automobiles/Next-Generation-Simulation-NGSIM-Vehicle-Trajector/8ect-6jqj",
+  "files": [
+    {
+      "description": "Authentic 10 Hz overhead camera vehicle trajectories on Lankershim Blvd Period 1 (08:30-08:36 AM PDT, 247,010 rows, 475 vehicles) \u2014 strict Train/Val split.",
+      "filename": "lankershim_period1_train_0830_0836.csv",
+      "sha256": "6c719fbaad49dd8f7d138a49344f8c87c6f2c34fd62f659bd07fba3a08d47639",
+      "size_bytes": 44562287,
+      "url": "https://data.transportation.gov/resource/8ect-6jqj.csv?%24select=vehicle_id%2Cframe_id%2Ctotal_frames%2Cglobal_time%2Clocal_x%2Clocal_y%2Cglobal_x%2Cglobal_y%2Cv_length%2Cv_width%2Cv_class%2Cv_vel%2Cv_acc%2Clane_id%2Co_zone%2Cd_zone%2Cint_id%2Csection_id%2Cdirection%2Cmovement%2Cpreceding%2Cfollowing%2Cspace_headway%2Ctime_headway%2Clocation&%24where=location%3D%27lankershim%27%20AND%20%28global_time%20-%20100%20%2A%20frame_id%29%20%3D%201118935679900%20AND%20frame_id%20%3E%3D%201200%20AND%20frame_id%20%3C%204800&%24order=frame_id%20ASC%2C%20vehicle_id%20ASC&%24limit=500000",
+      "verified": true
+    },
+    {
+      "description": "Authentic 10 Hz overhead camera vehicle trajectories on Lankershim Blvd Period 2 (08:47-08:52 AM PDT, 309,168 rows, separated by 660.1s / 11.0 min from Period 1) \u2014 strict Held-Out Test split.",
+      "filename": "lankershim_period2_test_0847_0852.csv",
+      "sha256": "c214e7c581ab0d6e81f26575bc2ebc80dd90a3a0690692d7feceeaf4a8c18714",
+      "size_bytes": 56174336,
+      "url": "https://data.transportation.gov/resource/8ect-6jqj.csv?%24select=vehicle_id%2Cframe_id%2Ctotal_frames%2Cglobal_time%2Clocal_x%2Clocal_y%2Cglobal_x%2Cglobal_y%2Cv_length%2Cv_width%2Cv_class%2Cv_vel%2Cv_acc%2Clane_id%2Co_zone%2Cd_zone%2Cint_id%2Csection_id%2Cdirection%2Cmovement%2Cpreceding%2Cfollowing%2Cspace_headway%2Ctime_headway%2Clocation&%24where=location%3D%27lankershim%27%20AND%20%28global_time%20-%20100%20%2A%20frame_id%29%20%3D%201118936699900%20AND%20frame_id%20%3E%3D%201200%20AND%20frame_id%20%3C%204200&%24order=frame_id%20ASC%2C%20vehicle_id%20ASC&%24limit=500000",
+      "verified": true
+    }
+  ],
+  "license_name": "U.S. Government Public Domain (CC0 / Public Access)",
+  "location_key": "lankershim",
+  "num_intersections": 4,
+  "signalized_intersections": [
+    1,
+    2,
+    4
+  ],
+  "split_protocol_notes": "Train/Val uses exclusively Period 1 (t0_base=1118935679900, 08:30-08:36 AM, max global_time 1118936159800 ms); Held-Out Test uses exclusively Period 2 (t0_base=1118936699900, 08:47-08:52 AM, min global_time 1118936819900 ms), separated by 660.1 s (11.0 minutes) and an independent recording session.",
+  "state": "CA",
+  "test_filename": "lankershim_period2_test_0847_0852.csv",
+  "train_filename": "lankershim_period1_train_0830_0836.csv",
+  "unsignalized_intersections": [
+    3
+  ]
+}

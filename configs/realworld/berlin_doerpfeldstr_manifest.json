@@ -1,0 +1,63 @@
+{
+  "benchmark_id": "berlin_doerpfeldstr",
+  "calibration_window_s": [
+    50300.0,
+    54100.0
+  ],
+  "citation": "German Aerospace Center (DLR) Institute of Transportation Systems, 'Doerpfeldstrasse Berlin-Adlershof Real-World SUMO Scenario', Official Eclipse SUMO Scenarios Repository (DLR-TS/sumo-scenarios); P. A. Lopez et al., IEEE ITSC 2018.",
+  "city_name": "berlin",
+  "country": "Germany",
+  "display_name": "Berlin-Adlershof Doerpfeldstrasse 9-Junction Municipal Corridor (DLR)",
+  "doi_or_url": "https://github.com/DLR-TS/sumo-scenarios/tree/main/Doerpfeldstr",
+  "files": [
+    {
+      "description": "Real Berlin-Adlershof Doerpfeldstrasse street network & 9 municipal TLS programs.",
+      "filename": "net.net.xml.gz",
+      "sha256": "493cd39b79dceb620b9c33fa4a4f252957b8b223b4d18adf9698a29692298634",
+      "size_bytes": 227229,
+      "url": "https://raw.githubusercontent.com/DLR-TS/sumo-scenarios/main/Doerpfeldstr/net.net.xml.gz",
+      "verified": true
+    },
+    {
+      "description": "Empirical DLR field traffic counts on Doerpfeldstrasse (50300-54100s).",
+      "filename": "edge_data_cars.xml",
+      "sha256": "95d01735807aa96a9983da44be3807fa15d80d4a5a5596d5b6e18735c14a6ae9",
+      "size_bytes": 433,
+      "url": "https://raw.githubusercontent.com/DLR-TS/sumo-scenarios/main/Doerpfeldstr/edge_data_cars.xml",
+      "verified": true
+    },
+    {
+      "description": "Empirical intersection turning-movement ratios (50 relations across 22 approaches).",
+      "filename": "turn_ratio.xml",
+      "sha256": "384923ec3bee9e0c6706234de625b9e0e1c4e84c364caca813a30f14bf25ddff",
+      "size_bytes": 3706,
+      "url": "https://raw.githubusercontent.com/DLR-TS/sumo-scenarios/main/Doerpfeldstr/turn_ratio.xml",
+      "verified": true
+    },
+    {
+      "description": "DLR routeSampler-calibrated empirical passenger trip departures (2,218 vehicles).",
+      "filename": "samplertrips.rou.xml",
+      "sha256": "f041c7ef941cfc7f1b6e4d9be80fedcb04fc15e7abd1ced2b6d88685aaaeb700",
+      "size_bytes": 511799,
+      "url": "https://raw.githubusercontent.com/DLR-TS/sumo-scenarios/main/Doerpfeldstr/samplertrips.rou.xml",
+      "verified": true
+    },
+    {
+      "description": "Official DLR SUMO scenario configuration (50300-54100s).",
+      "filename": "scenario.sumocfg",
+      "sha256": "fbabf24d71dc032c74d4205aa6627733163d2ca71de5c6647a027e876050be0f",
+      "size_bytes": 587,
+      "url": "https://raw.githubusercontent.com/DLR-TS/sumo-scenarios/main/Doerpfeldstr/scenario.sumocfg",
+      "verified": true
+    }
+  ],
+  "has_bundled_empirical_detector_counts": true,
+  "license_name": "EPL-2.0 (Eclipse SUMO / DLR-TS)",
+  "published_calibration_notes": "Calibrated via SUMO routeSampler.py against 4 real DLR directional counting stations (edge_data_cars.xml, scaled to hourly veh/h over 3800s) and 50 empirical intersection turn-ratio relations across 22 approaches (turn_ratio.xml).",
+  "twin_closed_loop_window": {
+    "cohort_duration_s": 180.0,
+    "drain_duration_s": 120.0,
+    "twin_window_offset_s": 50400.0,
+    "warmup_duration_s": 60.0
+  }
+}

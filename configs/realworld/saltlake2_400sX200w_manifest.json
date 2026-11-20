@@ -1,0 +1,63 @@
+{
+  "benchmark_id": "saltlake2_400sX200w",
+  "calibration_window_s": [
+    0.0,
+    3600.0
+  ],
+  "citation": "J. Ault and G. Sharon, 'Reinforcement Learning Benchmarks for Traffic Signal Control' (RESCO), NeurIPS 2021 Datasets & Benchmarks; Empirical 5-min radar/loop counts from Utah Department of Transportation (UDOT) Automated Traffic Signal Performance Measures (ATSPM) Signals 7241 & 7242 (2023-02-03, 08:00-09:00 morning commute).",
+  "city_name": "salt_lake_city",
+  "country": "USA",
+  "display_name": "Salt Lake City 400 South & 200 West Arterial (UDOT ATSPM Signals 7241 & 7242)",
+  "doi_or_url": "https://github.com/Pi-Star-Lab/RESCO/tree/main/resco_benchmark/environments/saltlake2_400sX200w",
+  "files": [
+    {
+      "description": "Authentic Salt Lake City 400S x 200W/300W SUMO road network & UDOT 9-phase signal plans.",
+      "filename": "saltlake2_400sX200w.net.xml",
+      "sha256": "0dc8cc048cfa7524dd1d40188c048decd97e620c8af74933cb5f736d57c6faf7",
+      "size_bytes": 33090,
+      "url": "https://raw.githubusercontent.com/Pi-Star-Lab/RESCO/main/resco_benchmark/environments/saltlake2_400sX200w/saltlake2_400sX200w.net.xml",
+      "verified": true
+    },
+    {
+      "description": "Canonical corridor OD turn-movement route templates for UDOT Signals 7241 & 7242.",
+      "filename": "saltlake2_400sX200w.flo.xml",
+      "sha256": "cb335729a22775fa6b9825ba5e49a6c3d63ceee029f6194f44fb4aec26c21cca",
+      "size_bytes": 1862,
+      "url": "https://raw.githubusercontent.com/Pi-Star-Lab/RESCO/main/resco_benchmark/environments/saltlake2_400sX200w/saltlake2_400sX200w.flo.xml",
+      "verified": true
+    },
+    {
+      "description": "Upstream SUMO scenario configuration file.",
+      "filename": "saltlake2_400sX200w.sumocfg",
+      "sha256": "2027631c20e4f9a63c1d3ae6a1df84764f6a3e1505771b3f58a58d881d155919",
+      "size_bytes": 310,
+      "url": "https://raw.githubusercontent.com/Pi-Star-Lab/RESCO/main/resco_benchmark/environments/saltlake2_400sX200w/saltlake2_400sX200w.sumocfg",
+      "verified": true
+    },
+    {
+      "description": "Real UDOT ATSPM Signal 7241 5-minute empirical turn-movement detector counts (2023-02-03).",
+      "filename": "udot_7241_2023-02-03.csv",
+      "sha256": "19a7daf93339864af27e943bbf5d815b888310e00675d69a650405c6793e500f",
+      "size_bytes": 13164,
+      "url": "https://raw.githubusercontent.com/Pi-Star-Lab/RESCO/main/resco_benchmark/environments/saltlake2_400sX200w/7241/2023-02-03.csv",
+      "verified": true
+    },
+    {
+      "description": "Real UDOT ATSPM Signal 7242 5-minute empirical turn-movement detector counts (2023-02-03).",
+      "filename": "udot_7242_2023-02-03.csv",
+      "sha256": "fe9fe75da17a4080e2b3b8ec35c841a7f41c6602f7a357fbf5f215d441787a6e",
+      "size_bytes": 13113,
+      "url": "https://raw.githubusercontent.com/Pi-Star-Lab/RESCO/main/resco_benchmark/environments/saltlake2_400sX200w/7242/2023-02-03.csv",
+      "verified": true
+    }
+  ],
+  "has_bundled_empirical_detector_counts": true,
+  "license_name": "GPL-3.0 (RESCO) / Public Domain Municipal Open Data (UDOT ATSPM)",
+  "published_calibration_notes": "Calibrated via SUMO routeSampler.py --optimize full against all 24 real UDOT ATSPM 5-minute turn-movement detectors across Signals 7241 & 7242 during 08:00-09:00 morning rush (2023-02-03), evaluated via physical exitTimes within [0, 3600s].",
+  "twin_closed_loop_window": {
+    "cohort_duration_s": 135.0,
+    "drain_duration_s": 120.0,
+    "twin_window_offset_s": 600.0,
+    "warmup_duration_s": 45.0
+  }
+}

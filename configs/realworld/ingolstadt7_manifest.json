@@ -1,0 +1,47 @@
+{
+  "benchmark_id": "ingolstadt7",
+  "calibration_window_s": [
+    57600.0,
+    61200.0
+  ],
+  "citation": "S. Lobo, S. Neumeier, E. Fernandez, and C. Facchi, 'InTAS -- The Ingolstadt Traffic Scenario for SUMO', SUMO Conference Proceedings, vol. 1, 2020 (DOI: 10.52825/scp.v1i); 7-junction corridor benchmark in J. Ault and G. Sharon, RESCO, NeurIPS 2021.",
+  "city_name": "ingolstadt",
+  "country": "Germany",
+  "display_name": "Ingolstadt 7-Junction Arterial Corridor (InTAS / RESCO)",
+  "doi_or_url": "https://doi.org/10.52825/scp.v1i",
+  "files": [
+    {
+      "description": "Real City of Ingolstadt 7-signal arterial corridor network & municipal TLS programs.",
+      "filename": "ingolstadt7.net.xml",
+      "sha256": "dc3b64f34668ea4f16c36cc734b10235b6876e8bd219735442a5449f0573461b",
+      "size_bytes": 276798,
+      "url": "https://raw.githubusercontent.com/Pi-Star-Lab/RESCO/main/resco_benchmark/environments/ingolstadt7/ingolstadt7.net.xml",
+      "verified": true
+    },
+    {
+      "description": "Empirical afternoon rush trips (57600-61200s, 3,031 vehicles) calibrated to Ingolstadt loops.",
+      "filename": "ingolstadt7.rou.xml",
+      "sha256": "1ff27554bfb87b59bdb8c00b590d2aa4605c4afbd1b3e2a36a669c05ade444f2",
+      "size_bytes": 302657,
+      "url": "https://raw.githubusercontent.com/Pi-Star-Lab/RESCO/main/resco_benchmark/environments/ingolstadt7/ingolstadt7.rou.xml",
+      "verified": true
+    },
+    {
+      "description": "RESCO Ingolstadt7 SUMO configuration (16:00-17:00 peak hour).",
+      "filename": "ingolstadt7.sumocfg",
+      "sha256": "c1167107ed477b91211a553994a4bbeebe1cd7643df4937a39526ac39d6f6e72",
+      "size_bytes": 216,
+      "url": "https://raw.githubusercontent.com/Pi-Star-Lab/RESCO/main/resco_benchmark/environments/ingolstadt7/ingolstadt7.sumocfg",
+      "verified": true
+    }
+  ],
+  "has_bundled_empirical_detector_counts": false,
+  "license_name": "GPL-3.0 (InTAS / RESCO)",
+  "published_calibration_notes": "Demand in ingolstadt7.rou.xml was empirically calibrated and validated by Lobo et al. (2020) against 24 real City of Ingolstadt municipal induction loop stations (published NRMSE = 0.33); raw municipal loop tables are proprietary to the City of Ingolstadt.",
+  "twin_closed_loop_window": {
+    "cohort_duration_s": 180.0,
+    "drain_duration_s": 120.0,
+    "twin_window_offset_s": 57600.0,
+    "warmup_duration_s": 60.0
+  }
+}

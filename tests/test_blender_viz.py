@@ -274,15 +274,85 @@ def test_export_package_validation_and_dbn_pedestrian_tracks(tmp_path: Path) -> 
 def test_blender_modules_ast_firewall_compliance() -> None:
     from tests.test_train_eval import _handler_contains_raise
 
-    for rel in ("swarm/viz/blender_export.py", "swarm/viz/blender_render.py"):
+    for rel in (
+        "swarm/viz/blender_export.py",
+        "swarm/viz/blender_render.py",
+        "scripts/render_blender_showcase.py",
+    ):
         path = REPO_ROOT / rel
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             assert not (isinstance(node, ast.Name) and node.id == "nan_to_num"), f"Forbidden nan_to_num in {rel}"
             assert not (isinstance(node, ast.Attribute) and node.attr == "nan_to_num"), f"Forbidden .nan_to_num in {rel}"
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr == "load":
+                    kw_names = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    if "weights_only" in kw_names:
+                        val = kw_names["weights_only"]
+                        assert isinstance(val, ast.Constant) and val.value is True, f"weights_only!=True in {rel}"
             if isinstance(node, ast.ExceptHandler):
                 assert node.type is not None, f"Bare except in {rel}:{node.lineno}"
                 assert _handler_contains_raise(node.body), f"Silent except without raise in {rel}:{node.lineno}"
+
+
+def test_intersection_aerial_study_and_zero_knot_error_audit(tmp_path: Path) -> None:
+    from swarm.viz.blender_export import verify_package_fidelity
+
+    trace = _make_curved_trace_dict(signal_free=True)
+    pkg = export_blender_package(
+        trace,
+        net_xml_path=GRID3X3_NET,
+        config=BlenderExportConfig(
+            target_fps=30,
+            t_start_s=0.5,
+            t_end_s=2.5,
+            clip_duration_s=2.0,
+            include_dbn_arcs=False,
+        ),
+    )
+    fid = verify_package_fidelity(trace, pkg)
+    assert fid["max_pos_err_m"] == 0.0
+    assert fid["max_dim_err_m"] == 0.0
+    assert fid["evaluated_knot_samples"] >= 12
+    assert "aerial_frustum_clear_fraction" in pkg["hero_focus"]
+
+    manifest = render_blender_scene(
+        pkg,
+        tmp_path / "aerial_half",
+        config=BlenderRenderConfig(
+            camera_preset="intersection_aerial_study",
+            resolution_x=240,
+            resolution_y=270,
+            vertical_fov_lock_16_9=True,
+            samples=8,
+            still_samples=10,
+            render_video=False,
+            render_stills=True,
+            still_frames=(1,),
+            show_dbn_arcs=False,
+        ),
+    )
+    assert len(manifest["still_paths"]) == 1
+    with Image.open(manifest["still_paths"][0]) as im:
+        assert im.size == (240, 270)
+
+
+def test_split_screen_twin_compositor() -> None:
+    from scripts.render_blender_showcase import compose_split_screen_twin_image
+
+    left = Image.new("RGB", (960, 1080), (48, 52, 58))
+    right = Image.new("RGB", (960, 1080), (62, 68, 76))
+    comp = compose_split_screen_twin_image(
+        left,
+        right,
+        left_label="Signals",
+        right_label="Signal-Free DBN Weaving",
+    )
+    assert comp.size == (1920, 1080)
+    arr = np.asarray(comp, dtype=np.float32)
+    # Center 2px hairline divider at x=959..960 must be visibly brighter than background
+    assert float(arr[540, 959].mean()) > 180.0
 
 
 def test_headless_metal_blender_render_end_to_end(tmp_path: Path) -> None:

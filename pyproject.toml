@@ -30,7 +30,7 @@ dev = [
 swarm = "swarm.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["swarm*"]
+include = ["swarm*", "nextgen*"]
 
 [tool.setuptools.package-data]
 swarm = [

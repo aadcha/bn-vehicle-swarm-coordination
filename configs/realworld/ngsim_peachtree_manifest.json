@@ -1,0 +1,39 @@
+{
+  "citation": "U.S. Department of Transportation, Federal Highway Administration (FHWA), 'Next Generation Simulation (NGSIM) Peachtree Street Vehicle Trajectory Dataset, Atlanta, GA (November 8, 2006)', USDOT ITS Public Data Hub (Socrata 8ect-6jqj), 2007.",
+  "city_name": "atlanta",
+  "coordinate_unit_conversion": {
+    "acceleration": "ft/s^2 * 0.3048 -> m/s^2",
+    "frame_rate_hz": 10.0,
+    "length_and_position": "ft * 0.3048 -> m (front-center bumper)",
+    "speed": "ft/s * 0.3048 -> m/s"
+  },
+  "dataset_id": "ngsim_peachtree",
+  "display_name": "US DOT FHWA NGSIM Peachtree Street (Atlanta, GA \u2014 5 Urban Intersections)",
+  "doi_or_url": "https://data.transportation.gov/Automobiles/Next-Generation-Simulation-NGSIM-Vehicle-Trajector/8ect-6jqj",
+  "files": [
+    {
+      "description": "Authentic 10 Hz overhead camera vehicle trajectories on Peachtree St PM Peak (04:02-04:07 PM EST, 173,368 rows, 444 vehicles) \u2014 out-of-city Held-Out Test split.",
+      "filename": "peachtree_pm_test_0402_0407.csv",
+      "sha256": "03568fbe969c98b02e732497a35ae0f33249dbe6a71a5ee1d6c6af0c0a21d3ad",
+      "size_bytes": 30366999,
+      "url": "https://data.transportation.gov/resource/8ect-6jqj.csv?%24select=vehicle_id%2Cframe_id%2Ctotal_frames%2Cglobal_time%2Clocal_x%2Clocal_y%2Cglobal_x%2Cglobal_y%2Cv_length%2Cv_width%2Cv_class%2Cv_vel%2Cv_acc%2Clane_id%2Co_zone%2Cd_zone%2Cint_id%2Csection_id%2Cdirection%2Cmovement%2Cpreceding%2Cfollowing%2Cspace_headway%2Ctime_headway%2Clocation&%24where=location%3D%27peachtree%27%20AND%20%28global_time%20-%20100%20%2A%20frame_id%29%20%3D%201163030300%20AND%20frame_id%20%3E%3D%201200%20AND%20frame_id%20%3C%204200&%24order=frame_id%20ASC%2C%20vehicle_id%20ASC&%24limit=500000",
+      "verified": true
+    }
+  ],
+  "license_name": "U.S. Government Public Domain (CC0 / Public Access)",
+  "location_key": "peachtree",
+  "num_intersections": 5,
+  "signalized_intersections": [
+    1,
+    2,
+    3,
+    5
+  ],
+  "split_protocol_notes": "100% held-out cross-city evaluation recording (Atlanta, GA, 5 urban intersections); filtered strictly to single recording session (global_time - 100 * frame_id == 1163030300).",
+  "state": "GA",
+  "test_filename": "peachtree_pm_test_0402_0407.csv",
+  "train_filename": null,
+  "unsignalized_intersections": [
+    4
+  ]
+}
