@@ -360,15 +360,26 @@ class RouteGeometry:
             seg_limits[mask] = np.minimum(seg_limits[mask], seg.speed_limit_mps)
 
         abs_k = np.abs(self.path.kappa)
+        # Cell-envelope curvature max over immediate adjacent knots guarantees continuous
+        # v_cap(s)^2 * |kappa(s)| <= lat_mu_fraction * mu_lat * g even between grid knots
+        if n >= 3:
+            k_env = np.maximum(abs_k, np.maximum(np.roll(abs_k, 1), np.roll(abs_k, -1)))
+            k_env[0] = max(abs_k[0], abs_k[1])
+            k_env[-1] = max(abs_k[-1], abs_k[-2])
+        else:
+            k_env = abs_k
         v_curve = np.where(
-            abs_k > 1e-5,
-            np.sqrt((lat_mu_fraction * mu_lat * GRAVITY_MPS2) / np.maximum(abs_k, 1e-5)),
+            k_env > 1e-5,
+            np.sqrt((lat_mu_fraction * mu_lat * GRAVITY_MPS2) / np.maximum(k_env, 1e-5)),
             float(v_max_mps),
         )
         v_cap = np.minimum(seg_limits, v_curve)
         v_cap = np.maximum(v_cap, 0.5)
 
-        a_brake = max(0.5, curve_brake_fraction * abs(float(a_min_mps2)))
+        a_brake = max(
+            0.5,
+            min(curve_brake_fraction * abs(float(a_min_mps2)), 0.55 * float(mu_lat) * GRAVITY_MPS2),
+        )
         # Backward braking pass: ensure v_cap[k] <= sqrt(v_cap[k+1]^2 + 2*a_brake*ds)
         for k in range(n - 2, -1, -1):
             ds = float(s_grid[k + 1] - s_grid[k])

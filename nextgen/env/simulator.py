@@ -393,6 +393,9 @@ class TrafficSimulator:
             else:
                 v_init = v_cap_0
 
+            if self.enforce_jerk and v_init > 0.0:
+                v_init = min(v_init, self._jerk_feasible_spawn_speed(spec, geom, v_cap, v_init))
+
             # Exact continuous spawn timestamp within [t_start, t_end]
             t_spawn = max(t_start, min(t_end, spec.t_arrive)) if spec.t_arrive > t_start else t_start
 
@@ -422,6 +425,122 @@ class TrafficSimulator:
         if j_map is None:
             return "G"
         return j_map.get(movement_id, "G")
+
+    def _jerk_ramp_check(
+        self,
+        spec: VehicleSpec,
+        geom: RouteGeometry,
+        v_cap_grid: np.ndarray,
+        s0: float,
+        v0: float,
+        a0: float,
+        dt_step: float,
+    ) -> tuple[bool, bool]:
+        """Exact dense `dt_step`-synchronized rollout checking every `v_cap_grid` knot.
+
+        Verifies that starting from `(s0, v0, a0)` and ramping acceleration at `-j_max`
+        down to `-a_brake_env` keeps speed strictly `<= v_cap(s)` across EVERY polyline
+        knot along the ramp (preventing overshooting narrow sharp SUMO curvature dips).
+        """
+        s_grid = geom.path.s
+        n_grid = int(s_grid.shape[0])
+        ds_u = geom.path._uniform_ds
+        total_len = geom.total_length
+        v_max = spec.v_max_mps
+        j_max = spec.j_max_mps3
+        a_brake_env = max(0.5, min(0.55 * abs(spec.a_min_mps2), 0.55 * spec.mu_lat * GRAVITY_MPS2))
+
+        # Immediate v_cap check at s0
+        def _eval_cap(sq: float) -> float:
+            if sq <= 0.0:
+                return float(v_cap_grid[0])
+            if sq >= total_len:
+                return float(v_cap_grid[-1])
+            if ds_u > 0.0:
+                f = sq / ds_u
+                i0 = int(f)
+                if i0 >= n_grid - 1:
+                    return float(v_cap_grid[-1])
+                al = f - i0
+                return float(v_cap_grid[i0]) + al * (float(v_cap_grid[i0 + 1]) - float(v_cap_grid[i0]))
+            return float(np.interp(sq, s_grid, v_cap_grid))
+
+        vc0 = min(v_max, _eval_cap(s0))
+        if v0 > vc0 + 1e-9:
+            return False, vc0 < v_max - 1e-6
+
+        # Smooth ramp into v_max ceiling when accelerating
+        if a0 > 1e-9:
+            t_z = a0 / j_max
+            if v0 + 0.5 * a0 * t_z > v_max + 1e-9:
+                return False, False
+
+        if a0 <= -a_brake_env + 1e-9:
+            return True, False
+
+        # O(1) fast path: if no curve/speed-limit drop anywhere in ramp horizon, unconditionally safe!
+        t_r = (a0 + a_brake_env) / j_max
+        d_ub = v0 * t_r + 0.5 * max(0.0, a0) * t_r * t_r + 1.0
+        s_hi = min(total_len, s0 + d_ub)
+        if ds_u > 0.0:
+            i_lo = max(0, min(n_grid - 1, int(s0 / ds_u)))
+            i_hi = max(i_lo, min(n_grid - 1, int(math.ceil(s_hi / ds_u))))
+        else:
+            i_lo = max(0, int(np.searchsorted(s_grid, s0, side="left")) - 1)
+            i_hi = min(n_grid - 1, int(np.searchsorted(s_grid, s_hi, side="right")))
+        if float(v_cap_grid[i_lo : i_hi + 1].min()) >= v_max - 1e-6:
+            return True, False
+
+        # Dense synchronized rollout checking EVERY grid knot swept in each dt_step
+        su = s0
+        vu = v0
+        au = a0
+        dt_p = max(0.005, min(self.dt_phys, dt_step))
+        while au > -a_brake_env + 1e-9 and vu > 1e-9 and su < total_len:
+            a_nxt = max(-a_brake_env, au - j_max * dt_p)
+            v_nxt = max(0.0, vu + a_nxt * dt_p)
+            s_nxt = min(total_len, su + 0.5 * (vu + v_nxt) * dt_p)
+            # Check all grid knots strictly inside [su, s_nxt]
+            if ds_u > 0.0:
+                k0 = max(0, int(math.ceil(su / ds_u)))
+                k1 = min(n_grid - 1, int(s_nxt / ds_u))
+            else:
+                k0 = int(np.searchsorted(s_grid, su, side="left"))
+                k1 = int(np.searchsorted(s_grid, s_nxt, side="right")) - 1
+            ds_seg = s_nxt - su
+            for k in range(k0, k1 + 1):
+                sk = float(s_grid[k])
+                frac = (sk - su) / ds_seg if ds_seg > 1e-12 else 1.0
+                v_at_k = vu + frac * (v_nxt - vu)
+                vck = min(v_max, float(v_cap_grid[k]))
+                if v_at_k > vck + 1e-9:
+                    return False, vck < v_max - 1e-6
+            vc_end = min(v_max, _eval_cap(s_nxt))
+            if v_nxt > vc_end + 1e-9:
+                return False, vc_end < v_max - 1e-6
+            su, vu, au = s_nxt, v_nxt, a_nxt
+        return True, False
+
+    def _jerk_feasible_spawn_speed(
+        self,
+        spec: VehicleSpec,
+        geom: RouteGeometry,
+        v_cap_grid: np.ndarray,
+        v_cand: float,
+    ) -> float:
+        """Ensure initial spawn speed with `a_0 = 0` is strictly jerk-recoverable on curved entries."""
+        ok, _ = self._jerk_ramp_check(spec, geom, v_cap_grid, 0.0, v_cand, 0.0, self.dt_phys)
+        if ok:
+            return v_cand
+        lo, hi = 0.0, v_cand
+        for _ in range(14):
+            mid = 0.5 * (lo + hi)
+            ok_m, _ = self._jerk_ramp_check(spec, geom, v_cap_grid, 0.0, mid, 0.0, self.dt_phys)
+            if ok_m:
+                lo = mid
+            else:
+                hi = mid
+        return lo
 
     def _integrate_vehicle(self, av: _ActiveVehicle, a_cmd: float, dt_step: float) -> None:
         """Pure single-vehicle 2D curvilinear-bicycle physics update over `dt_step`.
@@ -470,35 +589,10 @@ class TrafficSimulator:
 
         # Check single-vehicle physical speed & curve-friction ceiling v_cap(s)
         if self.enforce_jerk:
-            j_max = spec.j_max_mps3
-            a_brake_env = max(0.5, 0.55 * abs(spec.a_min_mps2))
-
             def _is_jerk_recoverable(a_try: float) -> tuple[bool, bool]:
-                """Return `(ok, hit_curve_cap)` verifying `v_cap(s)` is reachable at `-j_max`."""
                 v1 = max(0.0, v_prev + a_try * dt_step)
                 s1 = av.s + 0.5 * (v_prev + v1) * dt_step
-                v_cap1 = min(spec.v_max_mps, av.eval_v_cap(s1))
-                if v1 > v_cap1 + 1e-9:
-                    return False, v_cap1 < spec.v_max_mps - 1e-6
-                # Smooth ramp into v_max ceiling when accelerating
-                if a_try > 1e-9:
-                    t_z = a_try / j_max
-                    if v1 + 0.5 * a_try * t_z > spec.v_max_mps + 1e-9:
-                        return False, False
-                # Smooth ramp down to -a_brake_env for upcoming curve/speed-limit drops
-                if a_try > -a_brake_env + 1e-9:
-                    t_r = (a_try + a_brake_env) / j_max
-                    for frac in (0.25, 0.5, 0.75, 1.0):
-                        tu = frac * t_r
-                        vu = v1 + a_try * tu - 0.5 * j_max * tu * tu
-                        if vu <= 0.0:
-                            break
-                        du = v1 * tu + 0.5 * a_try * tu * tu - (1.0 / 6.0) * j_max * (tu ** 3)
-                        su = min(av.route.total_length, s1 + max(0.0, du))
-                        v_cap_u = min(spec.v_max_mps, av.eval_v_cap(su))
-                        if vu > v_cap_u + 1e-9:
-                            return False, v_cap_u < spec.v_max_mps - 1e-6
-                return True, False
+                return self._jerk_ramp_check(spec, av.route, av.v_cap_grid, s1, v1, a_try, dt_step)
 
             ok_now, hit_curve = _is_jerk_recoverable(a)
             if not ok_now:

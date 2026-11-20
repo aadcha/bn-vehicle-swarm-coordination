@@ -820,3 +820,28 @@ def test_m1_5_jerk_feasible_curve_braking_and_non_negative_raw_delay() -> None:
         if route[1].endswith("E_0_0"):
             assert m["curve_auto_brake_steps"] == 0
 
+
+def test_m1_5_sumo_maps_zero_friction_and_jerk_violations() -> None:
+    """M1-5 SUMO regression: dense knot rollout keeps friction & jerk violations == 0 on real SUMO maps."""
+    candidates = [
+        REPO_ROOT / "configs" / "networks" / "grid3x3.net.xml",
+        REPO_ROOT / "data" / "realworld" / "ingolstadt7" / "raw" / "ingolstadt7.net.xml",
+        REPO_ROOT / "data" / "realworld" / "cologne8" / "raw" / "cologne8.net.xml",
+    ]
+    tested = 0
+    for net_path in candidates:
+        if not net_path.exists():
+            continue
+        tested += 1
+        net = load_sumo_network(net_path, allow_permissive_g=True)
+        dem = generate_random_demand(net, seed=99, duration_s=20.0, arrival_rate_veh_per_s=0.5)
+        sim = TrafficSimulator(net, dem, signal_mode="none", enforce_jerk=True)
+        m = sim.run(lambda s: {vid: 2.8 for vid in s.active_vehicle_ids}, max_time_s=60.0)
+        assert m["nan_detected"] is False
+        assert m["max_friction_violation_mps2"] <= 1e-5, f"{net.name}: fric_v={m['max_friction_violation_mps2']}"
+        assert m["max_jerk_violation_mps3"] <= 1e-4, f"{net.name}: jerk_v={m['max_jerk_violation_mps3']}"
+        assert m["max_a_violation_mps2"] <= 1e-6
+        assert m["max_v_violation_mps"] <= 1e-6
+    assert tested >= 1
+
+
