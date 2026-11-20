@@ -693,3 +693,155 @@ def test_zero_shot_real_crosswalk_smoke_grid3x3_and_berlin() -> None:
     for st_p in p2x_b.values():
         assert math.isfinite(st_p.x) and math.isfinite(st_p.y) and math.isfinite(st_p.yaw)
         assert st_p.state in ("approaching_curb", "waiting_curb", "crossing")
+
+
+# =============================================================================
+# 11. Milestone 6 Audit Regressions (`M6-1` Stopped-Car Deadlock & `M6-2` External Signals)
+# =============================================================================
+
+
+def test_m6_1_stopped_car_outside_crosswalk_does_not_deadlock_curb_pedestrian() -> None:
+    """M6-1: A vehicle parked politely at d_in = +0.28 m outside a crosswalk must NOT lock curb pedestrians."""
+    net = build_grid_network(1, 1, lane_width=3.5, speed_limit=12.5, fringe_length=90.0, name="m6_1_unit")
+    eb_route = ("W_0_to_J_0_0_0", "J_0_0_to_E_0_0")
+    eb_edges = tuple(net.lanes[l].edge_id for l in eb_route)
+    cw_tab = build_crosswalk_conflict_table(net)
+    cc_app = cw_tab.conflict_between(f"{eb_route[0]}->{eb_route[1]}", "J_0_0_cw_W")
+    assert cc_app is not None
+
+    # Target stop position: d_in = (90.0 - s_stop) + cc_app.s_enter_veh == +0.28 m
+    s_stop_target = 90.0 + cc_app.s_enter_veh - 0.28
+    dem = make_custom_demand(
+        net,
+        [VehicleSpec("parked_0", 0.0, eb_route[0], eb_route[1], eb_route, eb_edges, v_max_mps=12.5)],
+        duration_s=15.0,
+    )
+    # Pedestrian arrives at curb after vehicle has already parked cleanly at d_in = +0.28 m
+    ped = make_custom_pedestrian_demand(
+        net,
+        [
+            PedestrianSpec(
+                ped_id="ped_curb_0",
+                t_arrive=8.0,
+                junction_id="J_0_0",
+                crosswalk_id="J_0_0_cw_W",
+                direction=1,
+                v_walk_mps=1.40,
+                radius_m=DEFAULT_PED_RADIUS_M,
+                curb_approach_s=1.0,
+                curb_wait_s=0.5,
+            )
+        ],
+        duration_s=15.0,
+    )
+    sim = TrafficSimulator(
+        net, dem, signal_mode="none", pedestrian_cohort=ped, ped_mode="lightless_curb_assertive"
+    )
+
+    # Park car cleanly at s_stop_target (d_in ~ +0.28 m) and hold v=0, a=0 while pedestrian crosses
+    car_parked = False
+    while not sim.is_done and sim.t < 25.0:
+        v2v = sim.get_v2v_states()
+        cmds: dict[str, float] = {}
+        if "parked_0" in v2v:
+            st = v2v["parked_0"]
+            d_rem = s_stop_target - st.s_route
+            if sim.t < 17.0:
+                if d_rem <= 0.02 and st.v <= 0.05:
+                    car_parked = True
+                    cmds["parked_0"] = -5.5
+                elif d_rem > 0.0:
+                    v_des = min(st.v_max, math.sqrt(max(0.0, 2.0 * 3.0 * d_rem)))
+                    cmds["parked_0"] = max(st.a_min, min(st.a_max, (v_des - st.v) / 0.2))
+                else:
+                    cmds["parked_0"] = -5.5
+            else:
+                cmds["parked_0"] = 2.8
+        sim.step(cmds)
+
+    m = sim.episode_metrics()
+    assert car_parked is True
+    assert m["ped_completion_rate"] == 1.0
+    assert m["ped_collision_pairs"] == 0
+    assert m["min_ped_clearance_m"] > 0.20
+    assert m["ped_mean_wait_s"] <= 0.65, f"M6-1 regression: curb ped stalled {m['ped_mean_wait_s']:.2f}s for parked car!"
+
+
+def test_m6_1_high_density_val_stress_zero_deadlocks_and_zero_collisions() -> None:
+    """M6-1: All 3 auditor high-density VAL stress repros achieve 100% completion, 0 cols & low ped wait."""
+    dbn, pol = _load_stage3_4_models()
+    stress_repros = [
+        ("val_grid2x3_115", 2001, 90.0, 0.75, 0.20, 220.0),
+        ("val_grid2x3_115", 2012, 80.0, 1.15, 0.25, 210.0),
+        ("val_grid2x2_125", 2014, 80.0, 1.20, 0.25, 210.0),
+    ]
+    nets = {name: ALL_TOPOLOGIES[name].build_network() for name in ("val_grid2x2_125", "val_grid2x3_115")}
+
+    for topo, seed, dur, v_rate, p_rate, max_t in stress_repros:
+        net = nets[topo]
+        dem = generate_random_demand(net, seed=seed, duration_s=dur, arrival_rate_veh_per_s=v_rate)
+        ped = generate_pedestrian_demand(net, seed=seed, duration_s=dur, arrival_rate_per_junction_s=p_rate)
+        sim = TrafficSimulator(
+            net, dem, signal_mode="none", pedestrian_cohort=ped, ped_mode="lightless_curb_assertive"
+        )
+        coord = EmergentDBNCoordinator(dbn, pol, mode="meu", ablation="none")
+        coord.reset(net)
+        m = sim.run(coord, max_time_s=max_t)
+
+        assert m["completion_rate"] == 1.0, f"M6-1 deadlock on {topo} s={seed}: v_comp={m['completion_rate']}"
+        assert m["ped_completion_rate"] == 1.0, f"M6-1 deadlock on {topo} s={seed}: p_comp={m['ped_completion_rate']}"
+        assert m["collision_pairs"] == 0, f"Veh collision on {topo} s={seed}: {sim.collision_events[:2]}"
+        assert m["ped_collision_pairs"] == 0, f"Ped collision on {topo} s={seed}: {sim.ped_collision_events[:2]}"
+        assert m["ped_mean_wait_s"] < 1.5, f"High ped wait {m['ped_mean_wait_s']:.2f}s on {topo} s={seed}"
+        assert m["ped_p95_wait_s"] < 5.0, f"High ped p95 wait {m['ped_p95_wait_s']:.2f}s on {topo} s={seed}"
+
+
+def test_m6_2_external_signal_blocks_walk_on_straight_through_exit_green() -> None:
+    """M6-2: Under signal_mode='external' + ped_mode='signalized_walk', straight-through exit green blocks WALK."""
+    net = build_grid_network(1, 1, lane_width=3.5, speed_limit=13.89, name="m6_2_ext_sig")
+    dem = generate_random_demand(net, seed=1, duration_s=5.0, arrival_rate_veh_per_s=0.0)
+    # Pedestrian on J_0_0_cw_E: Eastbound straight W->E exits across J_0_0_cw_E!
+    ped = make_custom_pedestrian_demand(
+        net,
+        [
+            PedestrianSpec(
+                ped_id="ped_ext_0",
+                t_arrive=0.0,
+                junction_id="J_0_0",
+                crosswalk_id="J_0_0_cw_E",
+                direction=1,
+                v_walk_mps=1.40,
+                radius_m=DEFAULT_PED_RADIUS_M,
+                curb_approach_s=0.0,
+                curb_wait_s=0.5,
+            )
+        ],
+        duration_s=5.0,
+    )
+    sim = TrafficSimulator(net, dem, signal_mode="external", pedestrian_cohort=ped, ped_mode="signalized_walk")
+    j0 = net.junctions["J_0_0"]
+    eb_straight = "W_0_to_J_0_0_0->J_0_0_to_E_0_0"
+    assert eb_straight in j0.movement_ids
+
+    # Phase A (0..8 s): All E-approach movements RED, ONLY straight-through exit W->E is GREEN -> MUST BLOCK WALK!
+    sig_exit_green = {mid: ("G" if mid == eb_straight else "r") for mid in j0.movement_ids}
+    for _ in range(80):  # 8.0 s
+        sim.step({}, external_signals={"J_0_0": sig_exit_green})
+        p_st = sim.get_pedestrian_v2x_states().get("ped_ext_0")
+        assert p_st is not None, "M6-2 regression: pedestrian crossed into green straight-through exit traffic!"
+        assert p_st.state == "waiting_curb" and p_st.u_along_crosswalk == 0.0
+
+    # Phase B (8..20 s): W->E turns RED, N/S straight movements GREEN -> non-conflicting WALK MUST release pedestrian!
+    sig_ns_green = {
+        mid: ("G" if mid.startswith(("N_0_to_J_0_0", "S_0_to_J_0_0")) else "r")
+        for mid in j0.movement_ids
+    }
+    for _ in range(120):
+        if sim.is_done:
+            break
+        sim.step({}, external_signals={"J_0_0": sig_ns_green})
+
+    m = sim.episode_metrics()
+    assert m["ped_completion_rate"] == 1.0
+    assert m["ped_mean_wait_s"] >= 7.9, f"Expected ped to wait full 8s green exit phase, got {m['ped_mean_wait_s']:.2f}s"
+

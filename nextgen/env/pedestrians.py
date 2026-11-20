@@ -1070,7 +1070,9 @@ class PedestrianManager:
             if j_sig is not None:
                 confs = self.conflict_table.conflicts_for_crosswalk(cw_id)
                 for c in confs:
-                    if not c.is_exit_crosswalk and j_sig.get(c.movement_id, "G") not in ("r", "R", "s"):
+                    mov = self.network.movements.get(c.movement_id)
+                    is_primary = (not c.is_exit_crosswalk) or (mov is not None and mov.turn == "S")
+                    if is_primary and j_sig.get(c.movement_id, "G") not in ("r", "R", "s"):
                         return False
                 return True
 
@@ -1179,16 +1181,28 @@ class PedestrianManager:
                     return False
                 continue
 
-            # Vehicle is upstream of crosswalk: check exact jerk-limited emergency stopping distance,
-            # OR if vehicle is already inside the junction box clearing its exit crosswalk (V_in_box > P_curb)
+            # Vehicle is strictly outside the crosswalk (d_in > 0.2):
+            # A stationary / yielding vehicle parked outside the crosswalk is NOT an unstoppable
+            # oncoming hazard — never invent phantom speed or lock curb pedestrians against it!
+            a_veh = float(av.a)
+            if v_veh <= 0.30 and a_veh <= 0.25:
+                continue
+
+            # Check exact jerk-limited emergency stopping distance, OR an actively moving/accelerating
+            # vehicle inside the junction box clearing its exit crosswalk (V_in_box > P_curb)
             d_emerg = _jerk_stopping_distance_scalar(
-                v_veh, float(av.a), float(av.spec.a_min_mps2), float(av.spec.j_max_mps3)
+                v_veh, a_veh, float(av.spec.a_min_mps2), float(av.spec.j_max_mps3)
             )
-            clearing_box_exit = (seg.kind == "movement") and matched_cc.is_exit_crosswalk
-            if d_in <= d_emerg + 0.6 or clearing_box_exit:
-                # Vehicle cannot physically stop before crosswalk or is clearing the intersection box;
+            speed_pad = min(0.6, 0.25 * v_veh)
+            clearing_box_exit = (
+                (seg.kind == "movement")
+                and matched_cc.is_exit_crosswalk
+                and (v_veh > 0.30 or a_veh > 0.25)
+            )
+            if d_in <= d_emerg + speed_pad or clearing_box_exit:
+                # Vehicle cannot physically stop before crosswalk or is actively clearing the box;
                 # wait at the curb if its pass overlaps our lane crossing window.
-                v_eff = max(0.5, v_veh)
+                v_eff = max(0.30, v_veh + 0.5 * max(0.0, a_veh))
                 t_v_in = d_in / v_eff
                 t_v_out = d_out / v_eff
                 if t_v_out >= t_ped_in - 0.35 and (t_v_in <= t_ped_out + 0.35 or clearing_box_exit):
