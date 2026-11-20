@@ -34,6 +34,7 @@ class UnsignalizedFIFOManager:
         *,
         manage_signalized: bool = True,
         strict_single_vehicle: bool = False,
+        free_flow_when_clear: bool = False,
         stop_dwell_s: float = 0.50,
         clear_headway_s: float = 0.0,
         stop_zone_m: float = 4.5,
@@ -42,6 +43,7 @@ class UnsignalizedFIFOManager:
     ) -> None:
         self.manage_signalized = bool(manage_signalized)
         self.strict_single_vehicle = bool(strict_single_vehicle)
+        self.free_flow_when_clear = bool(free_flow_when_clear)
         self.stop_dwell_s = float(stop_dwell_s)
         self.clear_headway_s = float(clear_headway_s)
         self.stop_zone_m = float(stop_zone_m)
@@ -180,6 +182,10 @@ class UnsignalizedFIFOManager:
         waiting_sets: dict[str, set[str]] = {
             jid: {vid for vid, _, _ in self._waiting[jid]} for jid in self._managed_juncs
         }
+        # Track approaching vehicles within 35 m per (jid, mov_id) for optional free-flow yield on empty minor junctions
+        approaching_movs: dict[str, set[str]] = {jid: set() for jid in self._managed_juncs}
+        ff_candidates: dict[str, list[tuple[float, str, str]]] = {jid: [] for jid in self._managed_juncs}
+
         for vid, st in states.items():
             route = sidx.routes[vid]
             seg_idx = sidx.seg_indices[vid]
@@ -193,11 +199,16 @@ class UnsignalizedFIFOManager:
                     continue
                 jid = seg_k.junction_id
                 if jid is not None and self.is_managed_movement(jid, seg_k.seg_id):
+                    setback = sidx.stop_setbacks.get(seg_k.seg_id, 0.0)
+                    d_line = dist_to_mov - setback - 0.5 * st.L
+                    if d_line <= 35.0:
+                        approaching_movs[jid].add(seg_k.seg_id)
                     if vid not in self._granted[jid] and vid not in waiting_sets[jid]:
-                        d_line = dist_to_mov - 0.5 * st.L
                         if d_line <= self.stop_zone_m and st.v <= self.yield_check_speed_mps:
                             self._waiting[jid].append((vid, seg_k.seg_id, now_t))
                             waiting_sets[jid].add(vid)
+                        elif self.free_flow_when_clear and not self.strict_single_vehicle and d_line <= 16.0:
+                            ff_candidates[jid].append((d_line, vid, seg_k.seg_id))
                 break  # Only enroll for the immediate next movement
 
         # 3. Grant FIFO slots without allowing starvation or conflicting simultaneous entries
@@ -225,11 +236,11 @@ class UnsignalizedFIFOManager:
                     can_go = dwelled and clear_ready and exit_ok and not box_busy
                 else:
                     conflict_active = self._conflicts_with_any(mid, active_movs) or (
-                        mid in active_movs and from_lane in granted_from_lanes
+                        mid in active_movs and from_lane in granted_from_lanes and not self.free_flow_when_clear
                     )
                     conflict_prio = self._conflicts_with_any(mid, priority_blocked_movs)
-                    same_lane_granted = from_lane in granted_from_lanes
-                    can_go = dwelled and exit_ok and not conflict_active and not conflict_prio and not same_lane_granted
+                    same_lane_blocked = (from_lane in granted_from_lanes) and (not self.free_flow_when_clear)
+                    can_go = dwelled and exit_ok and not conflict_active and not conflict_prio and not same_lane_blocked
 
                 if can_go:
                     gmap[vid] = mid
@@ -243,6 +254,26 @@ class UnsignalizedFIFOManager:
                         priority_blocked_movs.add(mid)
 
             self._waiting[jid] = remaining
+
+            # 4. Optional free-flow yield for minor unsignalized side-street junctions in signalized cities:
+            # if ZERO conflicting vehicles are in the box, waiting, or approaching within 35 m, allow
+            # mainline vehicles to glide through without artificial stop-sign dead-stops!
+            if self.free_flow_when_clear and not self.strict_single_vehicle and ff_candidates[jid]:
+                waiting_movs_rem = {mid for _, mid, _ in self._waiting[jid]}
+                ff_candidates[jid].sort(key=lambda tup: tup[0])
+                for _, vid, mid in ff_candidates[jid]:
+                    if vid in gmap:
+                        continue
+                    if (
+                        self._conflicts_with_any(mid, active_movs)
+                        or self._conflicts_with_any(mid, waiting_movs_rem)
+                        or self._conflicts_with_any(mid, approaching_movs[jid])
+                    ):
+                        continue
+                    if self._has_exit_room(sim, vid, mid, states[vid], sidx, self.spillback_margin_m):
+                        gmap[vid] = mid
+                        active_movs.add(mid)
+                        self._last_busy_t[jid] = now_t
 
     def should_stop(
         self,

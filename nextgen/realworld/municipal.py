@@ -39,6 +39,7 @@ from nextgen.env.geometry import (
     ConflictZone,
     PolylinePath,
     compute_movement_conflict_zone,
+    obb_signed_distance,
 )
 from nextgen.env.network import (
     ApproachLane,
@@ -768,11 +769,274 @@ def _rectify_overlapping_opposing_lanes(
     return rectified, overlapping_pairs
 
 
-def _build_perimeter_entry_prefixes(network: RoadNetwork) -> dict[str, tuple[str, ...]]:
-    """Multi-source BFS from `network.entry_lane_ids` finding shortest entry prefix for every lane."""
+def _rectify_backward_tiny_movements(
+    network: RoadNetwork,
+) -> tuple[RoadNetwork, list[dict[str, Any]]]:
+    """Fix 1 cm SUMO XML rounding artifacts where a tiny straight connector points 180 deg backward.
+
+    In `cologne8` (`133081987#3_0 -> 133081985#0_0`), XML 2-decimal rounding places `to_lane.xy[0]`
+    1 cm behind `from_lane.xy[-1]`, causing the 0.01 m movement polyline to flip 180 deg backward
+    (`yaw=-1.57` between two `+1.66` north-bound lanes) and momentarily spin traversing vehicles
+    sideways across the opposing lane. Trimming 0.10 m off `from_lane`'s end restores a smooth
+    0.09 m forward connector with continuous heading.
+    """
+    bad_movs: list[Movement] = []
+    for mov in network.movements.values():
+        if mov.length_m >= 0.50:
+            continue
+        fl = network.lanes[mov.from_lane_id]
+        tl = network.lanes[mov.to_lane_id]
+        yf = float(fl.path.yaw[-1])
+        yt = float(tl.path.yaw[0])
+        ym = float(mov.path.yaw[0])
+        if math.cos(yf - yt) > 0.5 and math.cos(ym - yf) < 0.0 and fl.length_m > 1.0:
+            bad_movs.append(mov)
+
+    if not bad_movs:
+        return network, []
+
+    new_lanes = dict(network.lanes)
+    new_movs = dict(network.movements)
+    fixed_log: list[dict[str, Any]] = []
+    bad_ids = {m.movement_id for m in bad_movs}
+
+    for mov in bad_movs:
+        fl = new_lanes[mov.from_lane_id]
+        tl = new_lanes[mov.to_lane_id]
+        # Pull from_lane endpoint back by 0.10 m along its incoming tangent so from_end -> to_start points forward
+        s_cut = max(0.5, fl.length_m - 0.10)
+        keep_mask = fl.path.s < s_cut - 1e-6
+        old_end = fl.path.xy[-1].copy()
+        yf = float(fl.path.yaw[-1])
+        new_end = old_end - 0.10 * np.array([math.cos(yf), math.sin(yf)], dtype=np.float64)
+        new_fl_xy = np.vstack([fl.path.xy[keep_mask], new_end[None, :]])
+        new_fl_path = PolylinePath.from_points(new_fl_xy, resample_ds=0.5, smooth=False)
+        end_delta = new_fl_path.xy[-1] - old_end
+        new_lanes[fl.lane_id] = ApproachLane(
+            lane_id=fl.lane_id,
+            edge_id=fl.edge_id,
+            from_junction=fl.from_junction,
+            to_junction=fl.to_junction,
+            lane_index=fl.lane_index,
+            width_m=fl.width_m,
+            speed_limit_mps=fl.speed_limit_mps,
+            path=new_fl_path,
+            is_entry=fl.is_entry,
+            is_exit=fl.is_exit,
+        )
+
+        # Replace the flipped connector with a clean forward segment from new_fl_end to to_lane_start
+        conn_xy = np.vstack([new_fl_path.xy[-1], tl.path.xy[0]])
+        conn_path = PolylinePath.from_points(conn_xy, resample_ds=0.05, smooth=False)
+        new_movs[mov.movement_id] = Movement(
+            movement_id=mov.movement_id,
+            junction_id=mov.junction_id,
+            from_lane_id=mov.from_lane_id,
+            to_lane_id=mov.to_lane_id,
+            from_edge_id=mov.from_edge_id,
+            to_edge_id=mov.to_edge_id,
+            turn=mov.turn,
+            speed_limit_mps=mov.speed_limit_mps,
+            path=conn_path,
+            tl_link_index=mov.tl_link_index,
+        )
+        # Re-anchor any other outgoing movement from the same lane smoothly
+        for omid, omov in list(new_movs.items()):
+            if omid in bad_ids or omov.from_lane_id != fl.lane_id:
+                continue
+            u = omov.path.s / max(1e-6, omov.path.total_length)
+            re_xy = omov.path.xy + (1.0 - u)[:, None] * end_delta[None, :]
+            re_path = PolylinePath.from_points(re_xy, resample_ds=0.25, smooth=False)
+            new_movs[omid] = Movement(
+                movement_id=omov.movement_id,
+                junction_id=omov.junction_id,
+                from_lane_id=omov.from_lane_id,
+                to_lane_id=omov.to_lane_id,
+                from_edge_id=omov.from_edge_id,
+                to_edge_id=omov.to_edge_id,
+                turn=omov.turn,
+                speed_limit_mps=omov.speed_limit_mps,
+                path=re_path,
+                tl_link_index=omov.tl_link_index,
+            )
+
+        fixed_log.append(
+            {
+                "movement_id": mov.movement_id,
+                "old_len_m": round(mov.length_m, 4),
+                "new_len_m": round(conn_path.total_length, 4),
+                "old_yaw_rad": round(float(mov.path.yaw[0]), 3),
+                "new_yaw_rad": round(float(conn_path.yaw[0]), 3),
+            }
+        )
+
+    updated = RoadNetwork(
+        name=network.name,
+        junctions=network.junctions,
+        lanes=new_lanes,
+        movements=new_movs,
+        entry_lane_ids=network.entry_lane_ids,
+        exit_lane_ids=network.exit_lane_ids,
+    )
+    return updated, fixed_log
+
+
+def _trim_overlapping_entry_spawns(
+    network: RoadNetwork,
+    *,
+    vehicle_length_m: float = 4.5,
+    vehicle_width_m: float = 1.85,
+    trigger_clearance_m: float = 0.50,
+    target_clearance_m: float = 0.60,
+    min_remaining_length_m: float = 10.0,
+) -> tuple[RoadNetwork, list[dict[str, Any]], set[str]]:
+    """Trim start of any `is_entry` lane whose `s=0` spawn OBB overlaps active traffic.
+
+    In imported SUMO maps (e.g., `ingolstadt7:124812856#0_2`, `cologne8:132042183_0`), a
+    dead-end-start lane has zero incoming movements (`is_entry=True`), yet its `s=0` spawn
+    pose sits right at an interior junction where another active movement or exiting lane
+    overlaps the spawning vehicle's rear bumper. Because entry lanes have zero incoming
+    movements, trimming `2–5 m` from the upstream start pulls the spawn OBB cleanly clear
+    without breaking any movement continuity or dropping empirical trips.
+
+    Returns `(updated_network, trim_log, unsafe_entry_ids)`.
+    """
+    incoming_counts: dict[str, int] = {}
+    for mov in network.movements.values():
+        incoming_counts[mov.to_lane_id] = incoming_counts.get(mov.to_lane_id, 0) + 1
+
+    # Pre-cache movement & lane arrays for fast spatial prefiltering
+    mov_arrays = [
+        (mid, mov.from_lane_id, mov.to_lane_id, mov.path.xy[:, 0], mov.path.xy[:, 1], mov.path.yaw)
+        for mid, mov in network.movements.items()
+    ]
+    lane_arrays = [
+        (olid, oln.path.xy[:, 0], oln.path.xy[:, 1], oln.path.yaw)
+        for olid, oln in network.lanes.items()
+    ]
+
+    def _min_spawn_clearance(lid: str, x0: float, y0: float, yaw0: float) -> float:
+        min_sd = float("inf")
+        for _, from_l, to_l, xs, ys, yaws in mov_arrays:
+            if from_l == lid or to_l == lid:
+                continue
+            d2 = (xs - x0) ** 2 + (ys - y0) ** 2
+            if float(d2.min()) > 36.0:
+                continue
+            for idx in np.where(d2 <= 36.0)[0]:
+                _, sd = obb_signed_distance(
+                    (x0, y0), yaw0, vehicle_length_m, vehicle_width_m,
+                    (float(xs[idx]), float(ys[idx])), float(yaws[idx]), vehicle_length_m, vehicle_width_m,
+                )
+                if sd < min_sd:
+                    min_sd = float(sd)
+        for olid, xs, ys, yaws in lane_arrays:
+            if olid == lid:
+                continue
+            d2 = (xs - x0) ** 2 + (ys - y0) ** 2
+            if float(d2.min()) > 36.0:
+                continue
+            for idx in np.where(d2 <= 36.0)[0]:
+                _, sd = obb_signed_distance(
+                    (x0, y0), yaw0, vehicle_length_m, vehicle_width_m,
+                    (float(xs[idx]), float(ys[idx])), float(yaws[idx]), vehicle_length_m, vehicle_width_m,
+                )
+                if sd < min_sd:
+                    min_sd = float(sd)
+        return min_sd
+
+    new_lanes: dict[str, ApproachLane] = dict(network.lanes)
+    trim_log: list[dict[str, Any]] = []
+    unsafe_entries: set[str] = set()
+
+    for lid in sorted(network.entry_lane_ids):
+        lane = network.lanes[lid]
+        x0, y0 = float(lane.path.xy[0, 0]), float(lane.path.xy[0, 1])
+        yaw0 = float(lane.path.yaw[0])
+        sd0 = _min_spawn_clearance(lid, x0, y0, yaw0)
+        if sd0 >= trigger_clearance_m:
+            continue
+
+        # Must have zero incoming movements to trim upstream safely
+        if incoming_counts.get(lid, 0) > 0:
+            unsafe_entries.add(lid)
+            continue
+
+        s_arr = lane.path.s
+        chosen_idx: int | None = None
+        chosen_sd = sd0
+        for idx in range(1, len(s_arr)):
+            s_val = float(s_arr[idx])
+            if lane.length_m - s_val < min_remaining_length_m:
+                break
+            sd_k = _min_spawn_clearance(
+                lid,
+                float(lane.path.xy[idx, 0]),
+                float(lane.path.xy[idx, 1]),
+                float(lane.path.yaw[idx]),
+            )
+            if sd_k >= target_clearance_m:
+                chosen_idx = idx
+                chosen_sd = sd_k
+                break
+
+        if chosen_idx is None:
+            unsafe_entries.add(lid)
+            continue
+
+        tail_xy = lane.path.xy[chosen_idx:]
+        new_path = PolylinePath.from_points(tail_xy, resample_ds=0.5, smooth=False)
+        trim_m = float(s_arr[chosen_idx])
+        new_lanes[lid] = ApproachLane(
+            lane_id=lane.lane_id,
+            edge_id=lane.edge_id,
+            from_junction=lane.from_junction,
+            to_junction=lane.to_junction,
+            lane_index=lane.lane_index,
+            width_m=lane.width_m,
+            speed_limit_mps=lane.speed_limit_mps,
+            path=new_path,
+            is_entry=lane.is_entry,
+            is_exit=lane.is_exit,
+        )
+        trim_log.append(
+            {
+                "lane_id": lid,
+                "from_junction": lane.from_junction,
+                "trim_m": round(trim_m, 3),
+                "old_len_m": round(lane.length_m, 3),
+                "new_len_m": round(new_path.total_length, 3),
+                "old_min_sd_m": round(sd0, 3),
+                "new_min_sd_m": round(chosen_sd, 3),
+            }
+        )
+
+    if not trim_log and not unsafe_entries:
+        return network, [], set()
+
+    updated = RoadNetwork(
+        name=network.name,
+        junctions=network.junctions,
+        lanes=new_lanes,
+        movements=network.movements,
+        entry_lane_ids=network.entry_lane_ids,
+        exit_lane_ids=network.exit_lane_ids,
+    )
+    return updated, trim_log, unsafe_entries
+
+
+def _build_perimeter_entry_prefixes(
+    network: RoadNetwork,
+    *,
+    excluded_entries: set[str] | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Multi-source BFS from safe `network.entry_lane_ids` finding shortest entry prefix for every lane."""
+    excl = excluded_entries or set()
     prefixes: dict[str, tuple[str, ...]] = {}
     q: deque[str] = deque()
     for ent in sorted(network.entry_lane_ids):
+        if ent in excl:
+            continue
         prefixes[ent] = (ent,)
         q.append(ent)
     while q:
@@ -800,6 +1064,7 @@ def load_municipal_benchmark(
     verify_sha256: bool = True,
     ensure_valid_protected_signals: bool = True,
     require_perimeter_entries: bool = True,
+    min_same_lane_headway_s: float = 1.50,
     v_max_mps: float = 13.89,
     length_m: float = 4.5,
     width_m: float = 1.85,
@@ -851,6 +1116,16 @@ def load_municipal_benchmark(
         target_center_sep_m=3.20,
     )
 
+    # Pull back any entry lane whose s=0 spawn OBB overlaps another active lane/movement
+    raw_net, trimmed_entries, unsafe_entries = _trim_overlapping_entry_spawns(
+        raw_net,
+        vehicle_length_m=length_m,
+        vehicle_width_m=width_m,
+    )
+
+    # Fix any 1 cm SUMO XML rounding artifact where a tiny straight connector flips 180 deg backward
+    raw_net, fixed_tiny_movs = _rectify_backward_tiny_movements(raw_net)
+
     sig_logs: dict[str, dict[str, Any]] = {}
     if ensure_valid_protected_signals:
         # For saltlake2_udot, NEVER preserve RESCO's dummy 5s RL catalog!
@@ -888,6 +1163,19 @@ def load_municipal_benchmark(
             "n_pairs": len(rectified_pairs),
             "pairs": rectified_pairs,
         }
+    if trimmed_entries or unsafe_entries:
+        sig_logs["_entry_spawn_rectification"] = {
+            "action": "trimmed_overlapping_entry_lane_starts_for_clear_spawn_obb",
+            "n_trimmed": len(trimmed_entries),
+            "trimmed": trimmed_entries,
+            "excluded_unsafe_entries": sorted(unsafe_entries),
+        }
+    if fixed_tiny_movs:
+        sig_logs["_tiny_movement_rectification"] = {
+            "action": "rectified_backward_rounded_tiny_connectors_to_forward_heading",
+            "n_fixed": len(fixed_tiny_movs),
+            "fixed": fixed_tiny_movs,
+        }
 
     edge_to_lanes = _index_edge_to_lanes(net)
 
@@ -901,7 +1189,11 @@ def load_municipal_benchmark(
     else:
         raise ValueError(f"Unsupported demand_source_type: {spec.demand_source_type!r}")
 
-    entry_prefixes = _build_perimeter_entry_prefixes(net) if require_perimeter_entries else {}
+    entry_prefixes = (
+        _build_perimeter_entry_prefixes(net, excluded_entries=unsafe_entries)
+        if require_perimeter_entries
+        else {}
+    )
 
     starts = tuple(float(s) for s in (window_starts_s if window_starts_s is not None else spec.default_window_starts_s))
     dur = float(window_duration_s if window_duration_s is not None else spec.default_window_duration_s)
@@ -909,14 +1201,19 @@ def load_municipal_benchmark(
         raise ValueError(f"window_duration_s must be > 0, got {dur}.")
 
     windows: list[MunicipalWindowCohort] = []
+    n_headway_shifted = 0
+    max_headway_shift_s = 0.0
     for w_idx, t_start in enumerate(starts):
         t_end = t_start + dur
         in_win = [item for item in all_trips if t_start - 1e-9 <= item[0] < t_end - 1e-9]
         specs: list[VehicleSpec] = []
         src_ids: list[str] = []
+        last_t_by_origin: dict[str, float] = {}
         for k_idx, (t_raw, src_id, route_lanes) in enumerate(in_win):
             eff_lanes = route_lanes
-            if require_perimeter_entries and not net.lanes[eff_lanes[0]].is_entry:
+            if require_perimeter_entries and (
+                not net.lanes[eff_lanes[0]].is_entry or eff_lanes[0] in unsafe_entries
+            ):
                 pref = entry_prefixes.get(eff_lanes[0])
                 if pref is None or not set(pref[:-1]).isdisjoint(eff_lanes):
                     continue
@@ -924,6 +1221,16 @@ def load_municipal_benchmark(
 
             route_edges = tuple(net.lanes[lid].edge_id for lid in eff_lanes)
             t_rel = round(max(0.0, t_raw - t_start), 6)
+            # Enforce physically feasible single-lane entry headway (matching SUMO's MSInsertionControl)
+            # so simultaneous 0.00 s same-lane XML departures cannot stack faster than lane saturation flow.
+            if min_same_lane_headway_s > 0.0:
+                prev_t = last_t_by_origin.get(eff_lanes[0])
+                if prev_t is not None and t_rel < prev_t + min_same_lane_headway_s - 1e-9:
+                    new_t = round(prev_t + min_same_lane_headway_s, 6)
+                    max_headway_shift_s = max(max_headway_shift_s, new_t - t_rel)
+                    t_rel = new_t
+                    n_headway_shifted += 1
+                last_t_by_origin[eff_lanes[0]] = t_rel
             specs.append(
                 VehicleSpec(
                     veh_id=f"{spec.benchmark_id}_w{w_idx}_{len(specs):04d}",
@@ -943,11 +1250,12 @@ def load_municipal_benchmark(
             )
             src_ids.append(src_id)
 
+        eff_dur = max(dur, max((sp.t_arrive for sp in specs), default=0.0) + 1e-3)
         cohort = make_custom_demand(
             net,
             specs,
             seed=int(round(t_start)),
-            duration_s=dur,
+            duration_s=eff_dur,
         )
         windows.append(
             MunicipalWindowCohort(
@@ -961,6 +1269,14 @@ def load_municipal_benchmark(
                 n_routed_vehicles=len(specs),
             )
         )
+
+    if n_headway_shifted > 0:
+        sig_logs["_entry_headway_regularization"] = {
+            "action": "enforced_physical_min_same_lane_entry_headway",
+            "min_same_lane_headway_s": float(min_same_lane_headway_s),
+            "n_shifted_arrivals": int(n_headway_shifted),
+            "max_shift_s": round(float(max_headway_shift_s), 3),
+        }
 
     ok_disjoint, disj_errs = verify_windows_disjoint(windows)
     if not ok_disjoint:

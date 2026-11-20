@@ -30,6 +30,7 @@ from nextgen.baselines.idm import (
     IDMDriverEngine,
     IDMParams,
     MATCHED_AV_IDM,
+    StepSpatialIndex,
 )
 from nextgen.baselines.unsignalized import UnsignalizedFIFOManager
 from nextgen.env.network import (
@@ -487,6 +488,7 @@ class MatchedFixedSignalController:
         # Only governs unsignalized minor side streets present on real-world SUMO maps
         self._minor_unsig = UnsignalizedFIFOManager(
             manage_signalized=False,
+            free_flow_when_clear=True,
             stop_dwell_s=0.20,
             spillback_margin_m=params.spillback_margin_m,
         )
@@ -577,11 +579,19 @@ class MatchedMaxPressureSignalController:
 
     Runs in `TrafficSimulator(..., signal_mode="external")`.
     - Uses ONLY strictly validated protected phase groups (zero crossing or merging conflicts).
+      Each phase group is greedily augmented into a maximal conflict-free independent set
+      (e.g., adding non-conflicting right turns on procedural 4-way grids, turning `[3,3,3,3]`
+      split phases into `[4,4,4,4]`) while verifying zero crossing/merging conflict inside every
+      phase group — making the adaptive baseline strictly stronger for fair Stage 5 comparisons.
     - Enforces mandatory `yellow_s=3.0` + `all_red_s=1.0` inter-green clearance on EVERY switch.
     - Enforces `min_green_s=8.0` and `max_green_s=45.0`.
-    - Computes exact Varaiya pressure per phase:
-      `score(p) = sum_{(in, out) in p} (queue_in(m) - queue_out(out_lane))`
-      (with `queue_out = 0` for perimeter exit lanes draining freely to sink).
+    - Scans forward along each vehicle's route up to `pressure_horizon_m` to find its next
+      *signalized* movement (so vehicles queued behind short 0.7–1.0 m real-world SUMO stub lanes
+      are still accurately counted at the downstream signalized junction rather than starved).
+    - Computes exact Varaiya pressure per phase over active movements (`qi > 0`):
+      `score(p) = sum_{(in, out) in p, qi > 0} (queue_in(m) - queue_out(out_lane))`
+      (with `queue_out = 0` for perimeter exit lanes draining freely to sink, and empty movements
+      with `qi == 0` contributing 0 so unrelated downstream traffic never penalizes a phase).
     - Updates `sim._external_signals` cleanly inside `act(sim)` so both `sim.run(ctrl)` and
       manual `cmds = ctrl.act(sim); sim.step(cmds)` work seamlessly.
     """
@@ -616,6 +626,7 @@ class MatchedMaxPressureSignalController:
         self.engine = IDMDriverEngine(params=params, seed=seed)
         self._minor_unsig = UnsignalizedFIFOManager(
             manage_signalized=False,
+            free_flow_when_clear=True,
             stop_dwell_s=0.20,
             spillback_margin_m=params.spillback_margin_m,
         )
@@ -733,32 +744,55 @@ class MatchedMaxPressureSignalController:
             self._junc_states[junc.junction_id] = jst
             self._current_signals[junc.junction_id] = self._encode_signal_map(jst)
 
-    def _update_signals(self, sim: TrafficSimulator) -> None:
+    def _update_signals(
+        self,
+        sim: TrafficSimulator,
+        sidx: StepSpatialIndex | None = None,
+    ) -> None:
         """Run exact Varaiya Max-Pressure + mandatory yellow/all-red inter-green state machine."""
         net = sim.network
         now_t = sim.t
-        states = sim.get_v2v_states()
+        states = sidx.states if sidx is not None else sim.get_v2v_states()
+        if sidx is None and states:
+            sidx = self.engine.build_spatial_index(sim, states)
         exit_lanes = set(net.exit_lane_ids)
 
         # Compute movement incoming queue counts q_in[mov_id] and downstream lane queue counts q_out[lane_id].
-        # On shared single-lane approaches, vehicles behind a head-of-line vehicle cannot discharge
-        # until the head vehicle's movement gets green, so lane queue weight accrues to the head movement.
+        # Scan forward along each vehicle's route to find its FIRST upcoming *signalized* movement
+        # within `pressure_horizon_m` so vehicles queued behind 0.7-1.0 m SUMO split stub lanes are
+        # accurately observed at the downstream signalized junction instead of starving it.
+        # On shared approaches, queued followers behind a head vehicle accrue to the head movement.
         q_in: dict[str, float] = {}
         q_out: dict[str, float] = {}
-        lane_approaching: dict[str, list[tuple[float, str]]] = {}
+        lane_approaching: dict[tuple[str, str], list[tuple[float, str]]] = {}
 
-        for st in states.values():
-            if st.current_lane_id is not None and st.current_lane_id not in exit_lanes:
-                q_out[st.current_lane_id] = q_out.get(st.current_lane_id, 0.0) + 1.0
-            if (
-                not st.in_junction
-                and st.current_lane_id is not None
-                and st.upcoming_movement_id is not None
-                and 0.0 < st.dist_to_junction <= self.pressure_horizon_m
-            ):
-                lane_approaching.setdefault(st.current_lane_id, []).append(
-                    (st.dist_to_junction, st.upcoming_movement_id)
-                )
+        if sidx is not None:
+            for vid, st in states.items():
+                if st.current_lane_id is not None and st.current_lane_id not in exit_lanes:
+                    q_out[st.current_lane_id] = q_out.get(st.current_lane_id, 0.0) + 1.0
+
+                route = sidx.routes[vid]
+                seg_idx = sidx.seg_indices[vid]
+                segs = route.segments
+                for k in range(seg_idx, len(segs)):
+                    seg_k = segs[k]
+                    if seg_k.kind != "movement":
+                        continue
+                    dist_to_sig = seg_k.s_start - st.s_route
+                    if dist_to_sig <= 1e-6:
+                        continue
+                    if seg_k.junction_id in self._junc_states:
+                        if dist_to_sig <= self.pressure_horizon_m:
+                            if st.current_lane_id is not None:
+                                lane_approaching.setdefault((seg_k.junction_id, st.current_lane_id), []).append(
+                                    (dist_to_sig, seg_k.seg_id)
+                                )
+                            else:
+                                q_in[seg_k.seg_id] = q_in.get(seg_k.seg_id, 0.0) + 1.0
+                        # Stop at the FIRST upcoming signalized junction (avoid double-counting downstream)
+                        break
+                    if dist_to_sig > self.pressure_horizon_m:
+                        break
 
         for _, vehs_on_lane in lane_approaching.items():
             vehs_on_lane.sort(key=lambda pair: pair[0])
@@ -778,7 +812,8 @@ class MatchedMaxPressureSignalController:
             if jst.mode == "GREEN":
                 jst.last_served_t[jst.active_phase_idx] = now_t
                 if elapsed >= self.min_green_s - 1e-9:
-                    # Exact Varaiya Max-Pressure score: sum_{(in, out) in p} (q_in - q_out)
+                    # Exact Varaiya Max-Pressure score over active movements (qi > 0):
+                    # empty movements have zero discharge flow and must not penalize the phase.
                     scores: list[float] = []
                     demands: list[float] = []
                     for grp in jst.phase_groups:
@@ -786,10 +821,11 @@ class MatchedMaxPressureSignalController:
                         dem = 0.0
                         for mid in grp:
                             qi = q_in.get(mid, 0.0)
-                            to_lane = net.movements[mid].to_lane_id
-                            qo = 0.0 if to_lane in exit_lanes else q_out.get(to_lane, 0.0)
-                            sc += qi - qo
-                            dem += qi
+                            if qi > 0.0:
+                                to_lane = net.movements[mid].to_lane_id
+                                qo = 0.0 if to_lane in exit_lanes else q_out.get(to_lane, 0.0)
+                                sc += qi - qo
+                                dem += qi
                         scores.append(sc)
                         demands.append(dem)
 
@@ -876,11 +912,12 @@ class MatchedMaxPressureSignalController:
             self._last_sim_id = sim_id
         self._last_t = sim.t
 
-        self._update_signals(sim)
         states = sim.get_v2v_states()
         if not states:
+            self._update_signals(sim, None)
             return {}
         sidx = self.engine.build_spatial_index(sim, states)
+        self._update_signals(sim, sidx)
         self._minor_unsig.update(sim, sidx)
         return self.engine.compute_accelerations(
             sim,

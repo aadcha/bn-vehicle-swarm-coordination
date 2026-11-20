@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -16,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from nextgen.env.demand import VehicleSpec
+from nextgen.env.geometry import obb_signed_distance
 from nextgen.env.network import RoadNetwork, RouteGeometry, RouteSegment
 from nextgen.env.simulator import TrafficSimulator, VehicleV2VState
 
@@ -150,16 +152,19 @@ def idm_following_accel(
     )
     a_raw = amax * (1.0 - (v_pos / v0) ** float(params.delta) - (s_star / s_eff) ** 2)
 
-    # Treiber-Kesting cut-in/spawn damping: keep nominal IDM car-following within smooth
-    # comfortable/leader-matched braking (never phantom-slamming -5.5 m/s^2 when gap >= 0.9 m),
-    # while `jerk_safe_follow_accel` handles true kinematic emergency braking down to `a_min`.
-    if dv <= 0.0 and a_lead >= -2.5 and s_eff >= 0.25:
-        comfort_floor = max(amin, -min(b_comf, 1.8))
-        a_raw = max(comfort_floor, a_raw)
-    elif s_eff >= 0.90:
+    # Treiber-Kesting cut-in/spawn damping: smooth continuous ramp without a discontinuous
+    # brake-check cliff, while `jerk_safe_follow_accel` guarantees exact kinematic safety.
+    if dv <= 0.0 and s_eff >= 0.25:
         lead_brake = max(0.0, -float(a_lead))
-        comfort_floor = max(amin, -max(b_comf, 2.5, lead_brake + 0.5))
+        # Already slower than leader: matching leader's deceleration guarantees gap is non-decreasing
+        comfort_floor = max(amin, -max(min(b_comf, 1.8), lead_brake))
         a_raw = max(comfort_floor, a_raw)
+    elif s_eff >= 0.35:
+        lead_brake = max(0.0, -float(a_lead))
+        tight = max(0.0, min(1.0, (1.0 - s_eff) / 0.65))
+        base_floor = max(b_comf, 2.5, lead_brake)
+        smooth_cap = base_floor + (tight * tight) * (abs(amin) - base_floor)
+        a_raw = max(max(amin, -smooth_cap), a_raw)
 
     return max(amin, min(amax, a_raw))
 
@@ -279,32 +284,29 @@ def jerk_safe_follow_accel(
     vl = max(0.0, float(v_lead))
     amin = float(a_min)
     b_max = abs(amin)
-    if gap_m <= 0.25:
+    if gap_m <= 0.18 and v0 >= vl - 0.15:
         return amin
     if v0 <= 1e-4:
-        return amin if gap_m <= 0.65 else float("inf")
+        return amin if gap_m <= 0.50 else float("inf")
 
     # If leader is actively pulling away faster than us and not braking, never slam -5.5!
-    if v0 <= vl - 0.15 and a_lead >= -1.5 and gap_m >= 0.30:
+    if v0 <= vl - 0.15 and a_lead >= -1.5 and gap_m >= 0.25:
         return float("inf")
 
-    if gap_m <= 0.50:
-        return amin
-
     # Never phantom-slam emergency brakes behind a non-braking leader when not closing
-    if v0 <= vl + 0.35 and a_lead >= -2.5 and gap_m >= 1.10:
+    if v0 <= vl + 0.35 and a_lead >= -1.5 and gap_m >= 1.10:
         return float("inf")
 
     # Smoothly interpolate leader's worst-case braking from current decel to b_max as speed or gap drops
-    # (no discontinuous cliff jump that causes sudden brake-checks!)
-    alpha_v = max(0.0, min(1.0, (2.5 - vl) / 2.5))
-    alpha_g = max(0.0, min(1.0, (1.5 - gap_m) / 1.0))
-    b_base = min(b_max, max(2.6, -float(a_lead) + 0.45))
+    # (string-stable tracking of leader decel prevents spawn-boundary brake-check amplification!)
+    alpha_v = max(0.0, min(1.0, (1.5 - vl) / 1.5))
+    alpha_g = max(0.0, min(1.0, (0.80 - gap_m) / 0.45))
+    b_base = min(b_max, max(2.5, -float(a_lead)))
     b_lead_est = b_base + max(alpha_v, alpha_g) * (b_max - b_base)
 
     d_lead = jerk_stopping_distance(vl, min(0.0, float(a_lead)), b_lead_est, j_max, dt_ctrl=0.0)
     dt_eff = 0.5 * dt_ctrl
-    avail = gap_m + d_lead - 0.55
+    avail = gap_m + d_lead - 0.40
 
     # Comfortable threshold: if braking at 2.4 m/s^2 already leaves plenty of margin, let pure IDM drive!
     if avail >= jerk_stopping_distance(v0, a, 2.4, j_max, dt_eff) + 0.8:
@@ -325,6 +327,97 @@ def jerk_safe_follow_accel(
     return max(amin, -hi)
 
 
+def compute_movement_stop_setbacks(
+    network: RoadNetwork,
+    *,
+    vehicle_length_m: float = 4.5,
+    vehicle_width_m: float = 1.85,
+    stop_buffer_m: float = 0.9,
+    min_clearance_m: float = 0.35,
+) -> dict[str, float]:
+    """Compute exact geometric stop-line setbacks for movements whose approach lane overlaps a conflicting movement.
+
+    On regular intersections (all procedural grids, `saltlake2_udot`, and standard urban lanes),
+    a vehicle stopped at `s_nom = lane_len - 0.5*L - stop_buffer` is already strictly clear of
+    all crossing/merging movements, so its setback is `0.0` (omitted from the returned dict).
+
+    On unusual real-world SUMO cluster geometries (e.g., zero-length Y-merges or looping cluster
+    ramps in `cologne8` where a conflicting movement sweeps upstream into an approach lane),
+    returns the exact positive setback `setback_m` needed so a stopped/yielding vehicle stays
+    strictly clear (`sd >= min_clearance_m`) of every conflicting movement's swept OBB envelope.
+    """
+    setbacks: dict[str, float] = {}
+    for junc in network.junctions.values():
+        cm_adj: dict[str, list[str]] = {}
+        for cz in junc.conflicts:
+            if cz.conflict_type in ("crossing", "merging"):
+                cm_adj.setdefault(cz.movement_a, []).append(cz.movement_b)
+                cm_adj.setdefault(cz.movement_b, []).append(cz.movement_a)
+        if not cm_adj:
+            continue
+
+        for mid, other_mids in cm_adj.items():
+            mov = network.movements.get(mid)
+            if mov is None:
+                continue
+            from_lane = network.lanes.get(mov.from_lane_id)
+            if from_lane is None:
+                continue
+            s_arr = from_lane.path.s
+            s_nom = max(0.0, from_lane.length_m - 0.5 * vehicle_length_m - stop_buffer_m)
+            if s_nom <= 1e-6 or len(s_arr) < 2:
+                continue
+
+            idx_nom = int(min(len(s_arr) - 1, np.searchsorted(s_arr, s_nom, side="right") - 1))
+            idx_nom = max(0, idx_nom)
+            lxy = from_lane.path.xy[: idx_nom + 1]
+            lyaw = from_lane.path.yaw[: idx_nom + 1]
+            lx_min, lx_max = float(lxy[:, 0].min()) - 6.0, float(lxy[:, 0].max()) + 6.0
+            ly_min, ly_max = float(lxy[:, 1].min()) - 6.0, float(lxy[:, 1].max()) + 6.0
+
+            earliest_overlap_idx: int | None = None
+            for omid in other_mids:
+                omov = network.movements.get(omid)
+                if omov is None:
+                    continue
+                mxy = omov.path.xy
+                if (
+                    float(mxy[:, 0].max()) < lx_min
+                    or float(mxy[:, 0].min()) > lx_max
+                    or float(mxy[:, 1].max()) < ly_min
+                    or float(mxy[:, 1].min()) > ly_max
+                ):
+                    continue
+                myaw = omov.path.yaw
+                d2 = (lxy[:, None, 0] - mxy[None, :, 0]) ** 2 + (lxy[:, None, 1] - mxy[None, :, 1]) ** 2
+                cand_i = np.where(d2.min(axis=1) <= 36.0)[0]
+                for ii in cand_i:
+                    i_int = int(ii)
+                    if earliest_overlap_idx is not None and i_int >= earliest_overlap_idx:
+                        break
+                    p1 = (float(lxy[i_int, 0]), float(lxy[i_int, 1]))
+                    y1 = float(lyaw[i_int])
+                    cand_j = np.where(d2[i_int] <= 36.0)[0]
+                    for jj in cand_j:
+                        j_int = int(jj)
+                        _, sd = obb_signed_distance(
+                            p1, y1, vehicle_length_m, vehicle_width_m,
+                            (float(mxy[j_int, 0]), float(mxy[j_int, 1])), float(myaw[j_int]),
+                            vehicle_length_m, vehicle_width_m,
+                        )
+                        if sd < min_clearance_m:
+                            earliest_overlap_idx = i_int
+                            break
+
+            if earliest_overlap_idx is not None:
+                safe_idx = max(0, earliest_overlap_idx - 1)
+                s_safe = float(s_arr[safe_idx])
+                sb = max(0.0, s_nom - s_safe)
+                if sb > 0.05:
+                    setbacks[mid] = sb
+    return setbacks
+
+
 # =============================================================================
 # Spatial Step Index & Multi-Segment Route-Aware IDM Driver Engine
 # =============================================================================
@@ -341,6 +434,7 @@ class StepSpatialIndex:
     seg_occ: dict[str, list[tuple[float, VehicleV2VState]]]
     movs_from_lane: dict[str, list[tuple[float, str, VehicleV2VState]]]
     mov_occ: dict[str, list[tuple[float, VehicleV2VState]]]
+    stop_setbacks: Mapping[str, float] = field(default_factory=dict)
 
 
 JunctionStopHook = Callable[
@@ -375,11 +469,12 @@ class IDMDriverEngine:
         self.seed = int(seed)
         self.lookahead_m = float(lookahead_m)
         self._network: RoadNetwork | None = None
-        self._rng = np.random.default_rng(self.seed)
+        self._stop_setbacks: dict[str, float] = {}
         self._specs: dict[str, VehicleSpec] = {}
         self._routes: dict[str, RouteGeometry] = {}
         self._v_cap_cache: dict[tuple[tuple[str, ...], float, float, float], np.ndarray] = {}
         self._veh_v_cap: dict[str, np.ndarray] = {}
+        self._veh_rngs: dict[str, np.random.Generator] = {}
         self._veh_speed_factor: dict[str, float] = {}
         self._veh_accel_noise: dict[str, float] = {}
         self._obs_history: dict[str, deque[tuple[float, float, float]]] = {}
@@ -387,17 +482,42 @@ class IDMDriverEngine:
         self._last_t: float = -1.0
 
     def reset(self, network: RoadNetwork) -> None:
-        """Reset per-episode driver caches and deterministic RNG for a new network/episode."""
+        """Reset per-episode driver caches and precompute geometric stop-line setbacks."""
         self._network = network
-        self._rng = np.random.default_rng(self.seed)
+        self._stop_setbacks = compute_movement_stop_setbacks(
+            network,
+            stop_buffer_m=self.params.stop_line_buffer_m,
+        )
         self._specs.clear()
         self._routes.clear()
         self._veh_v_cap.clear()
+        self._veh_rngs.clear()
         self._veh_speed_factor.clear()
         self._veh_accel_noise.clear()
         self._obs_history.clear()
         self._last_sim_id = None
         self._last_t = -1.0
+
+    def _get_veh_rng(self, vid: str) -> np.random.Generator:
+        """Return strictly per-vehicle deterministic RNG (prefix-causal: independent of future arrivals)."""
+        rng = self._veh_rngs.get(vid)
+        if rng is None:
+            digest = hashlib.blake2b(f"{self.seed}:{vid}".encode("utf-8"), digest_size=8).digest()
+            veh_seed = int.from_bytes(digest, "little")
+            rng = np.random.default_rng(veh_seed)
+            self._veh_rngs[vid] = rng
+        return rng
+
+    def _get_veh_speed_factor(self, vid: str) -> float:
+        """Lazily sample per-vehicle speed heterogeneity from its independent deterministic RNG."""
+        fac = self._veh_speed_factor.get(vid)
+        if fac is None:
+            if self.params.speed_noise_std > 0.0:
+                fac = float(np.clip(1.0 + self._get_veh_rng(vid).normal(0.0, self.params.speed_noise_std), 0.85, 1.10))
+            else:
+                fac = 1.0
+            self._veh_speed_factor[vid] = fac
+        return fac
 
     def _ensure_demand_indexed(self, sim: TrafficSimulator) -> None:
         sim_id = id(sim)
@@ -407,6 +527,7 @@ class IDMDriverEngine:
         self._last_t = sim.t
         if self._specs:
             return
+        # Index static route geometry metadata ONLY (zero RNG draws -> strictly prefix-causal)
         for spec in sim.demand.vehicles:
             self._specs[spec.veh_id] = spec
             geom = sim.network.build_route_geometry(spec.route_lane_ids)
@@ -417,12 +538,6 @@ class IDMDriverEngine:
                 v_cap = geom.speed_limit_profile(spec.v_max_mps, spec.a_min_mps2, spec.mu_lat)
                 self._v_cap_cache[cache_key] = v_cap
             self._veh_v_cap[spec.veh_id] = v_cap
-            if self.params.speed_noise_std > 0.0:
-                fac = float(np.clip(1.0 + self._rng.normal(0.0, self.params.speed_noise_std), 0.85, 1.10))
-            else:
-                fac = 1.0
-            self._veh_speed_factor[spec.veh_id] = fac
-            self._veh_accel_noise[spec.veh_id] = 0.0
 
     def build_spatial_index(
         self,
@@ -467,6 +582,7 @@ class IDMDriverEngine:
             seg_occ=seg_occ,
             movs_from_lane=movs_from_lane,
             mov_occ=mov_occ,
+            stop_setbacks=self._stop_setbacks,
         )
 
     def _desired_speed_with_curve_lookahead(self, vid: str, s_route: float, st: VehicleV2VState) -> float:
@@ -482,7 +598,7 @@ class IDMDriverEngine:
             i0 = max(0, min(n - 1, int(np.searchsorted(s_grid, s_route, side="left"))))
             i1 = max(i0, min(n - 1, int(np.searchsorted(s_grid, s_route + 6.0, side="right"))))
         v_cap_loc = float(v_cap_grid[i0 : i1 + 1].min())
-        v_des = min(st.v_max, st.speed_limit, v_cap_loc) * self.params.v_cruise_ratio * self._veh_speed_factor[vid]
+        v_des = min(st.v_max, st.speed_limit, v_cap_loc) * self.params.v_cruise_ratio * self._get_veh_speed_factor(vid)
         return max(1.0, min(st.v_max, v_des))
 
     def _signal_for_upcoming_movement(
@@ -666,8 +782,8 @@ class IDMDriverEngine:
                                 best_lead_gap = gap
                                 best_lead_v = st_o.v
                             a_ef = jerk_safe_follow_accel(
-                        st.v, st.a, gap, st_o.v, amin_eff, j_max, dt_ctrl, a_lead=st_o.a, s_route=st.s_route
-                    )
+                                st.v, st.a, gap, st_o.v, amin_eff, j_max, dt_ctrl, a_lead=st_o.a, s_route=st.s_route
+                            )
                             if a_ef < a_emg_follow:
                                 a_emg_follow = a_ef
 
@@ -696,10 +812,52 @@ class IDMDriverEngine:
                                 best_lead_gap = gap
                                 best_lead_v = st_o.v
                             a_ef = jerk_safe_follow_accel(
-                        st.v, st.a, gap, st_o.v, amin_eff, j_max, dt_ctrl, a_lead=st_o.a, s_route=st.s_route
-                    )
+                                st.v, st.a, gap, st_o.v, amin_eff, j_max, dt_ctrl, a_lead=st_o.a, s_route=st.s_route
+                            )
                             if a_ef < a_emg_follow:
                                 a_emg_follow = a_ef
+
+                        # Also follow vehicles directly past the end of seg_k on a continuation to_lane:
+                        # (a) when seg_k is the final route segment (vehicle center travels to seg_k.s_end,
+                        #     so its front bumper reaches 0.5*L past seg_k.s_end before despawning!), OR
+                        # (b) across a short (< 3 m) diverging split onto another branch whose rear bumper still protrudes.
+                        is_last_seg = (k == len(segs) - 1)
+                        lane_obj = net.lanes[seg_k.seg_id]
+                        end_x = float(lane_obj.path.xy[-1, 0])
+                        end_y = float(lane_obj.path.xy[-1, 1])
+                        end_yaw = float(lane_obj.path.yaw[-1])
+                        nx_l, ny_l = -math.sin(end_yaw), math.cos(end_yaw)
+                        for omov in net.outgoing_movements(seg_k.seg_id):
+                            if not is_last_seg and (omov.movement_id == next_mov_id or omov.length_m >= 3.0):
+                                continue
+                            max_down_s = (0.5 * st.L + 12.0) if is_last_seg else (0.5 * st.L + 3.5)
+                            for s_loc_o, st_o in sidx.seg_occ.get(omov.to_lane_id, ()):
+                                if st_o.id == vid:
+                                    continue
+                                down_s = omov.length_m + s_loc_o
+                                if down_s > max_down_s + 0.5 * st_o.L:
+                                    break
+                                # Verify lateral overlap with seg_k continuation so parallel 3.2m lanes aren't conflated
+                                lat_d = abs((st_o.x - end_x) * nx_l + (st_o.y - end_y) * ny_l)
+                                if not is_last_seg and lat_d > 0.5 * (st.W + st_o.W) + 0.35:
+                                    continue
+                                dist_2d = math.hypot(st_o.x - st.x, st_o.y - st.y)
+                                gap = min(dist_to_lane_end + down_s, dist_2d) - 0.5 * (st.L + st_o.L)
+                                if gap > self.lookahead_m:
+                                    break
+                                a_f = idm_following_accel(
+                                    st.v, v_des, gap, st_o.v, params, a_max_eff=amax_eff, a_min_eff=amin_eff, a_lead=st_o.a
+                                )
+                                if a_f < best_lead_idm:
+                                    best_lead_idm = a_f
+                                    best_lead_gap = gap
+                                    best_lead_v = st_o.v
+                                a_ef = jerk_safe_follow_accel(
+                                    st.v, st.a, gap, st_o.v, amin_eff, j_max, dt_ctrl, a_lead=st_o.a, s_route=st.s_route
+                                )
+                                if a_ef < a_emg_follow:
+                                    a_emg_follow = a_ef
+                                break
 
             # Apply optional causal human reaction delay to car-following stimulus
             if delay_s > 1e-6:
@@ -743,9 +901,10 @@ class IDMDriverEngine:
                 cross_merge_conflicts = any(
                     cz.conflict_type != "diverging" for cz in net.conflicts_for_movement(seg_k.seg_id)
                 )
-                d_bumper_to_line = dist_to_mov - 0.5 * st.L
+                setback = self._stop_setbacks.get(seg_k.seg_id, 0.0)
+                d_bumper_to_line = dist_to_mov - setback - 0.5 * st.L
                 d_stop_avail = d_bumper_to_line - params.stop_line_buffer_m
-                already_past_line = (dist_to_mov <= 0.5 * st.L and st.v > 1.0)
+                already_past_line = (dist_to_mov - setback <= 0.5 * st.L and st.v > 1.0)
 
                 must_stop = False
                 if not already_past_line:
@@ -803,12 +962,12 @@ class IDMDriverEngine:
                         if a_jerk_stop < a_idm_stop:
                             in_critical_braking = True
 
-            # 3. Mild human acceleration variability (only outside critical safety braking)
+            # 3. Mild human acceleration variability (only outside critical safety braking; per-vehicle causal RNG)
             if params.accel_noise_std > 0.0 and not in_critical_braking and st.v > 0.5:
                 prev_n = self._veh_accel_noise.get(vid, 0.0)
                 # Smooth AR(1) temporal correlation (~0.5 s correlation time)
                 new_n = 0.75 * prev_n + math.sqrt(1.0 - 0.75 * 0.75) * float(
-                    self._rng.normal(0.0, params.accel_noise_std)
+                    self._get_veh_rng(vid).normal(0.0, params.accel_noise_std)
                 )
                 new_n = max(-2.0 * params.accel_noise_std, min(2.0 * params.accel_noise_std, new_n))
                 self._veh_accel_noise[vid] = new_n
@@ -827,6 +986,7 @@ __all__ = [
     "JunctionStopHook",
     "MATCHED_AV_IDM",
     "StepSpatialIndex",
+    "compute_movement_stop_setbacks",
     "idm_following_accel",
     "idm_free_accel",
     "jerk_safe_follow_accel",

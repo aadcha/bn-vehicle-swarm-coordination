@@ -36,6 +36,7 @@ from nextgen.env import (
     build_grid_network,
     generate_random_demand,
     load_sumo_network,
+    make_custom_demand,
     validate_signal_plan,
 )
 from nextgen.realworld import (
@@ -278,6 +279,57 @@ def test_procedural_grids_all_four_baselines_zero_collisions_and_ranking(
 
 
 # =============================================================================
+# 4b. Strict Prefix Causality Across All 4 Baselines (Gate M2-3)
+# =============================================================================
+
+
+def test_all_four_baselines_strict_prefix_causality() -> None:
+    """Mutating/truncating future arrivals (t > 15 s) MUST produce bit-for-bit identical actions at t <= 15 s."""
+    net = build_grid_network(
+        2,
+        2,
+        block_lengths_x=115.0,
+        block_lengths_y=115.0,
+        fringe_length=120.0,
+        signal_style="split",
+        green_s=12.0,
+        yellow_s=3.0,
+        all_red_s=1.0,
+        name="prefix_causality_2x2",
+    )
+    full_demand = generate_random_demand(net, seed=42, duration_s=45.0, arrival_rate_veh_per_s=0.80)
+    trunc_specs = [v for v in full_demand.vehicles if v.t_arrive <= 15.0]
+    assert 0 < len(trunc_specs) < len(full_demand.vehicles)
+    trunc_demand = make_custom_demand(net, trunc_specs, seed=42, duration_s=45.0)
+
+    factories = [
+        ("MatchedFixed", "fixed", lambda: MatchedFixedSignalController(seed=7)),
+        ("MatchedMaxPressure", "external", lambda: MatchedMaxPressureSignalController(seed=7)),
+        ("RealisticHuman", "fixed", lambda: RealisticHumanSignalController(seed=7)),
+        ("UnsignalizedYield", "none", lambda: UnsignalizedYieldController(seed=7)),
+    ]
+    for name, mode, make_ctrl in factories:
+        c_full = make_ctrl()
+        c_trunc = make_ctrl()
+        c_full.reset(net)
+        c_trunc.reset(net)
+        s_full = TrafficSimulator(net, full_demand, signal_mode=mode)
+        s_trunc = TrafficSimulator(net, trunc_demand, signal_mode=mode)
+        max_diff = 0.0
+        for _ in range(150):  # 15.0 s at dt_ctrl=0.10 s
+            a_full = c_full.act(s_full)
+            a_trunc = c_trunc.act(s_trunc)
+            assert set(a_full.keys()) == set(a_trunc.keys()), f"{name}: active set diverged"
+            for vid in a_full:
+                diff = abs(a_full[vid] - a_trunc[vid])
+                if diff > max_diff:
+                    max_diff = diff
+            s_full.step(a_full)
+            s_trunc.step(a_trunc)
+        assert max_diff == 0.0, f"{name} violated prefix causality: max |da| = {max_diff}"
+
+
+# =============================================================================
 # 5. All 4 Verified Real-World Municipal Benchmarks (I-R3, I-B2, 0 Collisions)
 # =============================================================================
 
@@ -326,22 +378,40 @@ def test_realworld_municipal_disjoint_windows_and_zero_collisions(benchmark_id: 
         )
         assert ok is True and errs == []
 
-    # Closed-loop 0-collision verification on Window 0 under MatchedFixed AND MatchedMaxPressure
-    w0 = bundle.windows[0]
-    dur = w0.cohort.duration_s
-    for name, mode, ctrl in (
-        ("MatchedFixed", "fixed", MatchedFixedSignalController()),
-        ("MatchedMaxPressure", "external", MatchedMaxPressureSignalController()),
-    ):
-        sim = TrafficSimulator(bundle.network, w0.cohort, signal_mode=mode)
-        ctrl.reset(bundle.network)
-        m = sim.run(ctrl, max_time_s=dur + 200.0)
-        assert m["cohort_sha256"] == w0.cohort.cohort_sha256
-        assert m["collision_pairs"] == 0, f"{benchmark_id} {name} had {m['collision_pairs']} collisions!"
-        assert m["collision_events"] == 0
-        assert m["max_v_violation_mps"] <= 1e-5
-        assert m["max_a_violation_mps2"] <= 1e-5
-        assert m["max_friction_violation_mps2"] <= 1e-5
-        assert m["nan_detected"] is False
-        assert m["teleport_count"] == 0
-        assert m["n_completed"] > 0
+    # Closed-loop 0-collision verification across multiple disjoint windows (W0, W1, W4 — plus W2 for
+    # ingolstadt7) under MatchedFixed, MatchedMaxPressure, AND RealisticHuman!
+    eval_indices = (0, 1, 2, 4) if benchmark_id == "ingolstadt7" else (0, 1, 4)
+    for w_idx in eval_indices:
+        win = bundle.windows[w_idx]
+        dur = win.cohort.duration_s
+        win_res: dict[str, dict[str, float]] = {}
+        for name, mode, ctrl in (
+            ("MatchedFixed", "fixed", MatchedFixedSignalController()),
+            ("MatchedMaxPressure", "external", MatchedMaxPressureSignalController()),
+            ("RealisticHuman", "fixed", RealisticHumanSignalController(seed=100 + w_idx)),
+        ):
+            sim = TrafficSimulator(bundle.network, win.cohort, signal_mode=mode)
+            ctrl.reset(bundle.network)
+            m = sim.run(ctrl, max_time_s=dur + 200.0)
+            win_res[name] = m
+            assert m["cohort_sha256"] == win.cohort.cohort_sha256
+            assert m["collision_pairs"] == 0, (
+                f"{benchmark_id} W{w_idx} {name} had {m['collision_pairs']} collisions!"
+            )
+            assert m["collision_events"] == 0
+            assert m["max_v_violation_mps"] <= 1e-5
+            assert m["max_a_violation_mps2"] <= 1e-5
+            assert m["max_friction_violation_mps2"] <= 1e-5
+            assert m["nan_detected"] is False
+            assert m["teleport_count"] == 0
+            assert m["n_completed"] > 0
+
+        # Adaptive Max-Pressure must genuinely drain better than fixed-time signals (no stub-lane deadlock!)
+        assert win_res["MatchedMaxPressure"]["completion_rate"] > win_res["MatchedFixed"]["completion_rate"], (
+            f"{benchmark_id} W{w_idx}: MP comp={win_res['MatchedMaxPressure']['completion_rate']:.3f} "
+            f"<= Fix comp={win_res['MatchedFixed']['completion_rate']:.3f}"
+        )
+        assert win_res["MatchedMaxPressure"]["mean_delay_all_s"] < win_res["MatchedFixed"]["mean_delay_all_s"], (
+            f"{benchmark_id} W{w_idx}: MP delay={win_res['MatchedMaxPressure']['mean_delay_all_s']:.2f} "
+            f">= Fix delay={win_res['MatchedFixed']['mean_delay_all_s']:.2f}"
+        )
