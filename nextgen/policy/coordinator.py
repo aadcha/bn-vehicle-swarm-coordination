@@ -399,7 +399,8 @@ def _extract_graph_parent_messages(
                 if mov_i is not None and st_j_orig is not None and st_j_orig.upcoming_movement_id is not None:
                     cz = network.conflict_between(mov_i.movement_id, st_j_orig.upcoming_movement_id)
                     if cz is not None:
-                        len_pad = 0.5 * max(0.0, float(st_i.L) - 4.5)
+                        # Account for ConflictZone polyline knot discretization (`sample_ds=0.30 m`) + extra length
+                        len_pad = 0.5 * max(0.0, float(st_i.L) - 4.5) + 0.35
                         d_enter_i = float(st_i.dist_to_junction) + float(cz.s_enter_a) - len_pad
                         d_exit_i = float(st_i.dist_to_junction) + float(cz.s_exit_a) + len_pad
                     mov_j = network.movements.get(st_j_use.upcoming_movement_id or "") if st_j_use is not None else None

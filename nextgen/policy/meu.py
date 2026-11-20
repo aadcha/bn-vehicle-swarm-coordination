@@ -314,6 +314,13 @@ def _conflict_parent_risk(
     # Expected overlap duration severity (breaks flat 1.0 saturation cleanly when overlap is unavoidable)
     sev_bin = np.where(finite_in[:, None], inter, 0.0)
     sev_expected = omega * (sev_bin @ b_t)
+    # Break flat tie when already at conflict entry margin (d_enter_i <= 0) and stopping inside:
+    # penalize creeping deeper into an occupied conflict zone strictly weighted by DBN risk p_expected
+    if parent.d_enter_i <= 0.0:
+        stopped_inside = ~np.isfinite(tau_out_i)
+        if np.any(stopped_inside):
+            intrusion = np.maximum(0.0, s_grid[-1]) / max(1.0, float(parent.d_exit_i))
+            sev_expected = sev_expected + np.where(stopped_inside, p_expected * intrusion, 0.0)
     return p_expected, sev_expected
 
 

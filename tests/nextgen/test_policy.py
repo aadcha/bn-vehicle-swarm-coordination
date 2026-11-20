@@ -252,8 +252,12 @@ def test_trained_policy_checkpoint_integrity_and_val_zero_collisions(tmp_path: P
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         load_trained_policy(tampered, pol_meta, verify_sha256=True)
 
-    # Multi-intersection held-out VAL verification: 0 collisions, high nonstop, strict I-P3, JSON snapshots
-    for topo_name, seed, rate in (("val_grid2x2_125", 2000, 0.80), ("val_grid2x3_115", 2001, 0.85)):
+    # Multi-intersection held-out VAL verification (including M4-1 high-density r=1.20): 0 collisions, high nonstop, strict I-P3, JSON snapshots
+    for topo_name, seed, rate in (
+        ("val_grid2x2_125", 2000, 0.80),
+        ("val_grid2x3_115", 2001, 0.85),
+        ("val_grid2x3_115", 2010, 1.20),
+    ):
         net, _, sim = make_split_episode(topo_name, seed, "val", duration_s=35.0, arrival_rate_veh_per_s=rate)
         coord = EmergentDBNCoordinator(
             dbn,
