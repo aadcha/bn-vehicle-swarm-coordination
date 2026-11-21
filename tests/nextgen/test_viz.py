@@ -605,3 +605,27 @@ def test_reuse_blender_manifest_guard(tmp_path: Path) -> None:
     assert _verify_reusable_blender_manifest(no_cor, **kw) is False
     assert _verify_reusable_blender_manifest(no_cor, **{**kw, "include_corridor_overview": False}) is True
 
+
+def test_v21_checkpoint_resolution_and_unified_horizon_defaults() -> None:
+    """Verify V2.1 checkpoint/meta resolution and unified 420.0s Phase 1 horizon matching benchmark.py."""
+    import inspect
+    from nextgen.viz.run_stage7_viz import (
+        _resolve_checkpoint_and_meta,
+        _run_phase1_traced_episode,
+        run_stage7_pipeline,
+    )
+
+    sig_ep = inspect.signature(_run_phase1_traced_episode)
+    assert float(sig_ep.parameters["max_time_s"].default) == 420.0
+
+    sig_pipe = inspect.signature(run_stage7_pipeline)
+    assert float(sig_pipe.parameters["max_time_s"].default) == 420.0
+    for param_name in ("dbn_checkpoint", "policy_checkpoint", "skip_phase2_benchmark", "v21_naming"):
+        assert param_name in sig_pipe.parameters
+
+    dbn_ckpt, dbn_meta = _resolve_checkpoint_and_meta("outputs/nextgen/models/dbn_updater_v21.pt")
+    assert dbn_ckpt.is_file() and dbn_meta is not None and dbn_meta.is_file()
+    pol_ckpt, pol_meta = _resolve_checkpoint_and_meta("outputs/nextgen/models/weaving_policy_v21.pt")
+    assert pol_ckpt.is_file() and pol_meta is not None and pol_meta.is_file()
+
+

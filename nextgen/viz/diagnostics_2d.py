@@ -527,7 +527,8 @@ def plot_fig2_dbn_structure_and_posteriors(
 
     cmap_py = plt.get_cmap("coolwarm")
     id_to_idx = {nid: i for i, nid in enumerate(node_ids)}
-    for idx_ord, nid in enumerate(node_ids):
+    node_xy_list: list[tuple[str, float, float, str]] = []
+    for nid in node_ids:
         st = v2v_d.get(nid)
         if st is None:
             continue
@@ -541,24 +542,80 @@ def plot_fig2_dbn_structure_and_posteriors(
         ny = vy_i + 0.55 * float(st["L"]) * math.sin(float(st["yaw"]))
         ax_dag.plot([vx_i, nx], [vy_i, ny], color="#111827", linewidth=1.3, zorder=6)
         lbl = f"{short_label[nid]} ({st['turn_intent']}, {float(st['v']):.1f}m/s)"
-        # Offset label cleanly inward toward frame center to prevent edge/title clipping
-        dx_lbl = -10.5 if vx_i > cx_box + 0.25 * half_span else (+9.5 if vx_i < cx_box - 0.25 * half_span else 4.5)
-        dy_lbl = -8.0 if vy_i > cy_box + 0.25 * half_span else (+7.0 if idx_ord % 2 == 0 else -7.0)
-        ha_lbl = "right" if dx_lbl < 0 else "left"
-        ax_dag.annotate(
-            lbl,
-            xy=(vx_i, vy_i),
-            xytext=(vx_i + dx_lbl, vy_i + dy_lbl),
-            ha=ha_lbl,
-            va="center",
-            fontsize=7.3,
-            fontweight="bold",
-            color="#111827",
-            bbox={"boxstyle": "round,pad=0.18", "facecolor": "white", "edgecolor": "#9CA3AF", "alpha": 0.90},
-            arrowprops={"arrowstyle": "-", "color": "#6B7280", "lw": 0.75},
-            clip_on=True,
-            zorder=8,
-        )
+        node_xy_list.append((nid, vx_i, vy_i, lbl))
+
+    # Reserve omega* badge rectangle before placing node labels so zero boxes ever collide
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    if edges_g and 0 <= best_e < len(edges_g):
+        ed_b = edges_g[best_e]
+        s_b = v2v_d.get(ed_b.get("src_id", ed_b.get("src")))
+        d_b = v2v_d.get(ed_b.get("dst_id", ed_b.get("dst")))
+        if s_b is not None and d_b is not None:
+            mx_b = 0.5 * (float(s_b["x"]) + float(d_b["x"]))
+            my_b = 0.5 * (float(s_b["y"]) + float(d_b["y"]))
+            bw_o = max(11.0, 0.28 * half_span)
+            bh_o = max(4.2, 0.11 * half_span)
+            placed_boxes.append((mx_b - 0.5 * bw_o, my_b - 0.5 * bh_o, mx_b + 0.5 * bw_o, my_b + 0.5 * bh_o))
+
+    # Deterministic non-overlapping radial callout placement around active vehicles
+    if node_xy_list:
+        mean_vx = float(np.mean([p[1] for p in node_xy_list]))
+        mean_vy = float(np.mean([p[2] for p in node_xy_list]))
+        bh_lbl = max(5.0, 0.145 * half_span)
+        pad_box = max(1.2, 0.032 * half_span)
+        xmin_l = cx_box - 0.96 * half_span
+        xmax_l = cx_box + 0.96 * half_span
+        ymin_l = cy_box - 0.94 * half_span
+        ymax_l = cy_box + 0.94 * half_span
+        cand_radii = (0.24 * half_span, 0.36 * half_span, 0.50 * half_span, 0.66 * half_span, 0.82 * half_span)
+        cand_angles = [2.0 * math.pi * k / 24.0 for k in range(24)]
+
+        for nid, vx_i, vy_i, lbl in node_xy_list:
+            bw_lbl = max(14.5, (0.025 * len(lbl) + 0.08) * half_span)
+            out_ang = math.atan2(vy_i - mean_vy, vx_i - mean_vx)
+            best_xy = (vx_i, vy_i + 0.25 * half_span)
+            best_cost = float("inf")
+            for rad_c in cand_radii:
+                for ang_c in cand_angles:
+                    tx = min(xmax_l - 0.5 * bw_lbl, max(xmin_l + 0.5 * bw_lbl, vx_i + rad_c * math.cos(ang_c)))
+                    ty = min(ymax_l - 0.5 * bh_lbl, max(ymin_l + 0.5 * bh_lbl, vy_i + rad_c * math.sin(ang_c)))
+                    x0, y0 = tx - 0.5 * bw_lbl - pad_box, ty - 0.5 * bh_lbl - pad_box
+                    x1, y1 = tx + 0.5 * bw_lbl + pad_box, ty + 0.5 * bh_lbl + pad_box
+                    cost = 0.0
+                    # Strict AABB separation against all placed boxes
+                    for bx0, by0, bx1, by1 in placed_boxes:
+                        ox = min(x1, bx1) - max(x0, bx0)
+                        oy = min(y1, by1) - max(y0, by0)
+                        if ox > 0.0 and oy > 0.0:
+                            cost += 2000.0 + 120.0 * ox * oy
+                    # Avoid covering any vehicle polygon
+                    for _, ovx, ovy, _ in node_xy_list:
+                        if (x0 - 2.6) <= ovx <= (x1 + 2.6) and (y0 - 2.6) <= ovy <= (y1 + 2.6):
+                            cost += 650.0
+                    # Prefer short, radially outward leaders
+                    dist_vt = math.hypot(tx - vx_i, ty - vy_i)
+                    ang_diff = abs(((math.atan2(ty - vy_i, tx - vx_i) - out_ang + math.pi) % (2.0 * math.pi)) - math.pi)
+                    cost += 0.85 * dist_vt + 2.2 * ang_diff
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_xy = (tx, ty)
+
+            tx_f, ty_f = best_xy
+            placed_boxes.append((tx_f - 0.5 * bw_lbl, ty_f - 0.5 * bh_lbl, tx_f + 0.5 * bw_lbl, ty_f + 0.5 * bh_lbl))
+            ax_dag.annotate(
+                lbl,
+                xy=(vx_i, vy_i),
+                xytext=(tx_f, ty_f),
+                ha="center",
+                va="center",
+                fontsize=7.2,
+                fontweight="bold",
+                color="#111827",
+                bbox={"boxstyle": "round,pad=0.18", "facecolor": "white", "edgecolor": "#9CA3AF", "alpha": 0.92},
+                arrowprops={"arrowstyle": "-", "color": "#4B5563", "lw": 0.85, "shrinkA": 2, "shrinkB": 3},
+                clip_on=True,
+                zorder=8,
+            )
 
     # Directed DAG edges j -> i with edge weights omega
     for e_idx, ed in enumerate(edges_g):
