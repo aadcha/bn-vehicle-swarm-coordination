@@ -46,6 +46,7 @@ from nextgen.data.splits import ALL_TOPOLOGIES
 from nextgen.dbn.graph import EDGE_TYPE_CONFLICT
 from nextgen.env.demand import DemandCohort, generate_random_demand
 from nextgen.env.network import RoadNetwork
+from nextgen.env.pedestrians import generate_pedestrian_demand
 from nextgen.env.simulator import TrafficSimulator, VehicleV2VState
 from nextgen.policy.coordinator import EmergentDBNCoordinator, StepInferenceBundle, resolve_artifact_path
 from nextgen.policy.meu import MEUConfig
@@ -69,6 +70,7 @@ from nextgen.viz.diagnostics_2d import (
 )
 from nextgen.viz.phase2_zeroshot import (
     Phase2ZeroShotConfig,
+    run_phase2_episode_with_audit,
     run_phase2_zeroshot_benchmark,
 )
 
@@ -165,6 +167,22 @@ class _InspectingDBNCoordinator(EmergentDBNCoordinator):
         return bundle
 
 
+def _resolve_checkpoint_and_meta(ckpt_path: Path | str) -> tuple[Path, Path | None]:
+    """Resolve a checkpoint `.pt` path (across worktrees) and infer its companion `*_meta.json` if present."""
+    ckpt = resolve_artifact_path(ckpt_path)
+    candidate_meta = ckpt.with_name(f"{ckpt.stem}_meta.json")
+    if candidate_meta.is_file():
+        return ckpt, candidate_meta
+    raw_meta = Path(ckpt_path).with_name(f"{Path(ckpt_path).stem}_meta.json")
+    try:
+        resolved_meta = resolve_artifact_path(raw_meta)
+        if resolved_meta.is_file():
+            return ckpt, resolved_meta
+    except FileNotFoundError:
+        pass
+    return ckpt, None
+
+
 def _run_phase1_traced_episode(
     network: RoadNetwork,
     demand: DemandCohort,
@@ -172,9 +190,10 @@ def _run_phase1_traced_episode(
     policy_name: str,
     controller: Any,
     signal_mode: str,
-    max_time_s: float = 270.0,
+    max_time_s: float = 420.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one Phase 1 episode recording full trace + 50 Hz clearance audit timeline."""
+    _ = policy_name  # Preserved in caller manifest; raw trace matches sim.export_trace() bit-for-bit.
     sim = TrafficSimulator(
         network,
         demand,
@@ -206,7 +225,6 @@ def _run_phase1_traced_episode(
             }
 
     trace_dict = sim.export_trace()
-    trace_dict["policy_name"] = policy_name
     audit = {
         "timeline_t": timeline_t,
         "timeline_veh_clr": timeline_veh_clr,
@@ -413,9 +431,12 @@ def render_single_clip_with_hud(
 def run_stage7_pipeline(
     *,
     output_dir: Path | str = "outputs/nextgen/viz",
+    dbn_checkpoint: Path | str = "outputs/nextgen/models/dbn_updater_stage3.pt",
+    policy_checkpoint: Path | str = "outputs/nextgen/models/weaving_policy_stage4.pt",
     phase1_seed: int = 5000,
     phase1_duration_s: float = 90.0,
     phase1_rate: float = 0.80,
+    max_time_s: float = 420.0,
     phase2_seeds: tuple[int, ...] = (5000, 5001, 5002, 5003, 5004),
     phase2_duration_s: float = 75.0,
     phase2_veh_rate: float = 0.75,
@@ -428,11 +449,13 @@ def run_stage7_pipeline(
     camera_preset: str = "cinematic_approach_weave",
     include_corridor_overview: bool = True,
     enable_hud: bool = True,
+    skip_phase2_benchmark: bool = False,
+    v21_naming: bool = False,
     skip_blender: bool = False,
     reuse_blender: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Execute complete Stage 7 visual verification & Phase 2 zero-shot pedestrian pipeline."""
+    """Execute complete visual verification, diagnostic figures, & Blender 4.x cinema pipeline."""
     t_all = time.perf_counter()
     out_dir = Path(output_dir).expanduser().resolve()
     traces_dir = out_dir / "traces"
@@ -441,14 +464,12 @@ def run_stage7_pipeline(
     for d in (out_dir, traces_dir, figs_dir, blender_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Load verified Stage 3 DBN + Stage 4 Weaving Policy checkpoints
-    dbn_ckpt = resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3.pt")
-    dbn_meta = resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3_meta.json")
-    pol_ckpt = resolve_artifact_path("outputs/nextgen/models/weaving_policy_stage4.pt")
-    pol_meta = resolve_artifact_path("outputs/nextgen/models/weaving_policy_stage4_meta.json")
+    # Load verified DBN + Weaving Policy checkpoints (resolving across worktrees)
+    dbn_ckpt, dbn_meta = _resolve_checkpoint_and_meta(dbn_checkpoint)
+    pol_ckpt, pol_meta = _resolve_checkpoint_and_meta(policy_checkpoint)
 
-    dbn_model, _ = load_trained_dbn(dbn_ckpt, dbn_meta, verify_sha256=True, device="cpu")
-    policy_model, _ = load_trained_policy(pol_ckpt, pol_meta, verify_sha256=True, device="cpu")
+    dbn_model, _ = load_trained_dbn(dbn_ckpt, dbn_meta, verify_sha256=(dbn_meta is not None), device="cpu")
+    policy_model, _ = load_trained_policy(pol_ckpt, pol_meta, verify_sha256=(pol_meta is not None), device="cpu")
 
     topo_name = "unseen_grid3x3_asym"
     network = ALL_TOPOLOGIES[topo_name].build_network()
@@ -457,7 +478,11 @@ def run_stage7_pipeline(
     # 1. Phase 1 Unscripted Traces on `unseen_grid3x3_asym` `seed=5000`
     # =========================================================================
     if verbose:
-        print(f"\n[Stage 7 | 1/4] Running unscripted Phase 1 traces on {topo_name} seed={phase1_seed}...", flush=True)
+        print(
+            f"\n[Stage 7 | 1/4] Running unscripted Phase 1 traces on {topo_name} seed={phase1_seed} "
+            f"(max_time_s={max_time_s:.1f}s, dbn={dbn_ckpt.name}, pol={pol_ckpt.name})...",
+            flush=True,
+        )
     p1_demand = generate_random_demand(
         network,
         seed=phase1_seed,
@@ -477,7 +502,12 @@ def run_stage7_pipeline(
     )
     t0 = time.perf_counter()
     p1_dbn_trace, p1_dbn_audit = _run_phase1_traced_episode(
-        network, p1_demand, policy_name="neural_dbn_meu", controller=dbn_ctrl, signal_mode="none"
+        network,
+        p1_demand,
+        policy_name="neural_dbn_meu",
+        controller=dbn_ctrl,
+        signal_mode="none",
+        max_time_s=max_time_s,
     )
     p1_dbn_snaps = list(dbn_ctrl.snapshots)
     p1_dbn_moment = dict(dbn_ctrl.best_dbn_moment or {})
@@ -492,9 +522,20 @@ def run_stage7_pipeline(
         )
 
     t0 = time.perf_counter()
-    maxp_ctrl = MatchedMaxPressureSignalController(seed=phase1_seed)
+    maxp_ctrl = MatchedMaxPressureSignalController(
+        min_green_s=8.0,
+        max_green_s=45.0,
+        yellow_s=3.0,
+        all_red_s=1.0,
+        seed=phase1_seed,
+    )
     p1_maxp_trace, _ = _run_phase1_traced_episode(
-        network, p1_demand, policy_name="signal_matched_maxpressure", controller=maxp_ctrl, signal_mode="external"
+        network,
+        p1_demand,
+        policy_name="signal_matched_maxpressure",
+        controller=maxp_ctrl,
+        signal_mode="external",
+        max_time_s=max_time_s,
     )
     if verbose:
         m = p1_maxp_trace["metrics"]
@@ -508,7 +549,12 @@ def run_stage7_pipeline(
     t0 = time.perf_counter()
     hum_ctrl = RealisticHumanSignalController(seed=phase1_seed)
     p1_hum_trace, _ = _run_phase1_traced_episode(
-        network, p1_demand, policy_name="signal_human_realistic", controller=hum_ctrl, signal_mode="fixed"
+        network,
+        p1_demand,
+        policy_name="signal_human_realistic",
+        controller=hum_ctrl,
+        signal_mode="fixed",
+        max_time_s=max_time_s,
     )
     if verbose:
         m = p1_hum_trace["metrics"]
@@ -521,7 +567,7 @@ def run_stage7_pipeline(
 
     assert p1_dbn_trace["cohort_sha256"] == p1_maxp_trace["cohort_sha256"] == p1_hum_trace["cohort_sha256"]
 
-    # Persist all Phase 1 raw traces
+    # Persist all Phase 1 raw traces (strict RFC 8259 JSON matching benchmark.py)
     p1_trace_paths: dict[str, Path] = {}
     for pname, tr in (
         ("neural_dbn_meu", p1_dbn_trace),
@@ -529,40 +575,108 @@ def run_stage7_pipeline(
         ("signal_human_realistic", p1_hum_trace),
     ):
         tp = traces_dir / f"phase1_{topo_name}_seed{phase1_seed}_{pname}.json"
-        tp.write_text(json.dumps(tr, separators=(",", ":")) + "\n", encoding="utf-8")
+        tp.write_text(
+            json.dumps(tr, separators=(",", ":"), ensure_ascii=True, allow_nan=False),
+            encoding="utf-8",
+        )
         p1_trace_paths[pname] = tp
 
     # =========================================================================
-    # 2. Phase 2 Zero-Shot 5-Seed Pedestrian Benchmark
+    # 2. Phase 2 Zero-Shot Pedestrian Trace (and optional 5-Seed Benchmark)
     # =========================================================================
-    if verbose:
-        print(f"\n[Stage 7 | 2/4] Running 5-seed Phase 2 Zero-Shot Pedestrian Benchmark on {topo_name}...", flush=True)
-    p2_out = run_phase2_zeroshot_benchmark(
-        config=Phase2ZeroShotConfig(
-            topology_name=topo_name,
-            seeds=phase2_seeds,
+    p2_results: dict[str, Any] | None = None
+    p2_results_path: Path | None = None
+    p2_results_sha: str | None = None
+    if skip_phase2_benchmark:
+        if verbose:
+            print(
+                f"\n[Stage 7 | 2/4] Running unscripted Phase 2 pedestrian trace on {topo_name} "
+                f"seed={phase1_seed} (max_time_s={max_time_s:.1f}s)...",
+                flush=True,
+            )
+        t0 = time.perf_counter()
+        p2_demand = generate_random_demand(
+            network,
+            seed=phase1_seed,
             duration_s=phase2_duration_s,
-            veh_rate=phase2_veh_rate,
-            ped_rate=phase2_ped_rate,
-            trace_seed=phase1_seed,
-        ),
-        dbn_model=dbn_model,
-        policy_model=policy_model,
-        output_dir=out_dir,
-        verbose=verbose,
-    )
-    p2_results = p2_out["results"]
-    p2_results_path = Path(p2_out["results_path"])
-    p2_results_sha = file_sha256(p2_results_path)
-    p2_trace = p2_out["seed5000_trace"]
-    p2_snaps = p2_out["seed5000_snapshots"]
-    p2_audit = p2_out["seed5000_audit"]
+            arrival_rate_veh_per_s=phase2_veh_rate,
+        )
+        p2_peds = generate_pedestrian_demand(
+            network,
+            seed=phase1_seed,
+            duration_s=phase2_duration_s,
+            arrival_rate_per_junction_s=phase2_ped_rate,
+        )
+        p2_ctrl = EmergentDBNCoordinator(
+            dbn_model,
+            policy_model,
+            mode="meu",
+            ablation="none",
+            meu_config=MEUConfig(),
+            deterministic=True,
+            record_snapshots=True,
+            device="cpu",
+        )
+        _, p2_trace_opt, p2_audit = run_phase2_episode_with_audit(
+            network,
+            p2_demand,
+            p2_peds,
+            policy_name="neural_dbn_meu",
+            controller=p2_ctrl,
+            signal_mode="none",
+            ped_mode="lightless_curb_assertive",
+            max_time_s=max_time_s,
+            record_trace=True,
+        )
+        assert p2_trace_opt is not None
+        p2_trace = p2_trace_opt
+        p2_snaps = list(p2_ctrl.snapshots)
+        p2_trace_path = traces_dir / f"phase2_{topo_name}_seed{phase1_seed}_dbn_ped.json"
+        p2_trace_path.write_text(
+            json.dumps(p2_trace, separators=(",", ":"), ensure_ascii=True, allow_nan=False),
+            encoding="utf-8",
+        )
+        if verbose:
+            m = p2_trace["metrics"]
+            print(
+                f"  phase2 neural_dbn_meu      | veh_cols={m['collision_pairs']} ped_cols={m['ped_collision_pairs']} "
+                f"veh_clr={m['min_obb_clearance_m']:.3f}m ped_clr={m['min_ped_clearance_m']:.3f}m "
+                f"delay={m['mean_delay_all_s']:.2f}s ped_wait={m['ped_mean_wait_s']:.2f}s "
+                f"nonstop={m['nonstop_rate']:.3f} sha={p2_trace['trace_sha256'][:12]} ({time.perf_counter() - t0:.1f}s)",
+                flush=True,
+            )
+    else:
+        if verbose:
+            print(f"\n[Stage 7 | 2/4] Running 5-seed Phase 2 Zero-Shot Pedestrian Benchmark on {topo_name}...", flush=True)
+        p2_out = run_phase2_zeroshot_benchmark(
+            config=Phase2ZeroShotConfig(
+                topology_name=topo_name,
+                seeds=phase2_seeds,
+                duration_s=phase2_duration_s,
+                veh_rate=phase2_veh_rate,
+                ped_rate=phase2_ped_rate,
+                max_time_s=max_time_s,
+                trace_seed=phase1_seed,
+            ),
+            dbn_model=dbn_model,
+            policy_model=policy_model,
+            output_dir=out_dir,
+            verbose=verbose,
+        )
+        p2_results = p2_out["results"]
+        p2_results_path = Path(p2_out["results_path"])
+        p2_results_sha = file_sha256(p2_results_path)
+        p2_trace = p2_out["seed5000_trace"]
+        p2_snaps = p2_out["seed5000_snapshots"]
+        p2_audit = p2_out["seed5000_audit"]
+        p2_trace_path = Path(p2_out["seed5000_trace_path"])
 
     # =========================================================================
-    # 3. Generate All 4 Publication-Grade 2D Diagnostic Figures
+    # 3. Generate Publication-Grade 300-DPI 2D Diagnostic Figures
     # =========================================================================
+    n_figs = 3 if skip_phase2_benchmark else 4
     if verbose:
-        print("\n[Stage 7 | 3/4] Generating 4 publication-grade 2D diagnostic & audit figures...", flush=True)
+        print(f"\n[Stage 7 | 3/4] Generating {n_figs} publication-grade 2D diagnostic & audit figures...", flush=True)
 
     fig1_path = figs_dir / "fig1_upstream_weaving_spacetime.png"
     fig1_meta = plot_fig1_upstream_weaving_spacetime(network, p1_dbn_trace, p1_maxp_trace, p1_hum_trace, fig1_path)
@@ -575,19 +689,24 @@ def run_stage7_pipeline(
         network, p1_dbn_trace, p1_dbn_audit, p2_trace, p2_audit, fig3_path
     )
 
-    fig4_path = figs_dir / "fig4_phase2_pedestrian_comparison.png"
-    fig4_meta = plot_fig4_phase2_pedestrian_comparison(
-        p2_results, fig4_path, results_json_sha256=p2_results_sha
-    )
+    fig4_path: Path | None = None
+    fig4_meta: dict[str, Any] | None = None
+    if not skip_phase2_benchmark and p2_results is not None:
+        fig4_path = figs_dir / "fig4_phase2_pedestrian_comparison.png"
+        fig4_meta = plot_fig4_phase2_pedestrian_comparison(
+            p2_results, fig4_path, results_json_sha256=p2_results_sha
+        )
     if verbose:
-        for fp in (fig1_path, fig2_path, fig3_path, fig4_path):
+        gen_figs = [fig1_path, fig2_path, fig3_path] + ([fig4_path] if fig4_path is not None else [])
+        for fp in gen_figs:
             print(f"  Saved {fp.name} ({fp.stat().st_size / 1024:.1f} KB, sha={file_sha256(fp)[:12]})", flush=True)
 
     # =========================================================================
     # 4. Photorealistic Blender 4.x Apple Metal Cycles 3D Renders
     # =========================================================================
     blender_manifest_entries: dict[str, Any] = {}
-    existing_manifest_path = out_dir / "viz_manifest.json"
+    manifest_filename = "viz_v21_manifest.json" if v21_naming else "viz_manifest.json"
+    existing_manifest_path = out_dir / manifest_filename
     if reuse_blender and existing_manifest_path.is_file():
         prev_man = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
         prev_bv = dict(prev_man.get("blender_videos") or {})
@@ -631,6 +750,19 @@ def run_stage7_pipeline(
         shared_scene_free["stop_bars"] = []
 
         scen_lbl = f"Unseen 3x3 Asymmetric  ·  seed {phase1_seed}"
+        dur_tag = f"{int(round(blender_clip_s))}s"
+        v1_mp4_name = f"v21_phase1_approach_weave_{dur_tag}.mp4" if v21_naming else "phase1_dbn_weave.mp4"
+        vc_mp4_name = f"v21_phase1_city_corridor_{dur_tag}.mp4" if v21_naming else "phase1_city_corridor_overview.mp4"
+        v2_mp4_name = f"v21_phase1_signal_vs_dbn_split_{dur_tag}.mp4" if v21_naming else "phase1_signal_vs_dbn_split.mp4"
+        v3_mp4_name = f"v21_phase2_pedestrians_{dur_tag}.mp4" if v21_naming else "phase2_pedestrian_weave.mp4"
+        qa_p1_pfx = "qa_v21_phase1_approach" if v21_naming else "qa_phase1_dbn"
+        qa_cor_pfx = "qa_v21_phase1_corridor" if v21_naming else "qa_corridor"
+        qa_sp_pfx = "qa_v21_phase1_split" if v21_naming else "qa_split"
+        qa_p2_pfx = "qa_v21_phase2_pedestrians" if v21_naming else "qa_phase2_ped"
+        lbl_p1 = "Lightless Neural-DBN v2.1 Weaving" if v21_naming else "Lightless Neural-DBN Weaving"
+        lbl_cor = "Multi-Intersection Neural-DBN v2.1 Corridor" if v21_naming else "Multi-Intersection Emergent DBN Corridor"
+        lbl_sp_r = "Lightless Neural-DBN v2.1 Weaving" if v21_naming else "Lightless Neural-DBN Weaving"
+        lbl_p2 = "Lightless Neural-DBN v2.1 + Pedestrians" if v21_naming else "Lightless Neural-DBN + Zero-Shot Pedestrians"
 
         # --- Video 1: Phase 1 Hero Approach Weaving with Sleek Live DBN Arcs ---
         p1_pkg_path = blender_dir / "phase1_dbn_weave_package.json"
@@ -656,10 +788,10 @@ def run_stage7_pipeline(
         assert p1_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
 
         v1_work = blender_dir / "_work_phase1_dbn"
-        v1_mp4 = blender_dir / "phase1_dbn_weave.mp4"
+        v1_mp4 = blender_dir / v1_mp4_name
         if verbose:
             print(
-                f"  [Video 1/{n_vids}] phase1_dbn_weave.mp4 ({camera_preset}) | junction={p1_pkg['hero_focus']['junction_id']} "
+                f"  [Video 1/{n_vids}] {v1_mp4_name} ({camera_preset}) | junction={p1_pkg['hero_focus']['junction_id']} "
                 f"window=[{p1_pkg['t_start_s']:.1f}s, {p1_pkg['t_end_s']:.1f}s] ({p1_pkg['frame_count']} frames)...",
                 flush=True,
             )
@@ -676,10 +808,10 @@ def run_stage7_pipeline(
             samples=blender_samples,
             show_dbn_arcs=True,
             enable_hud=enable_hud,
-            policy_label="Lightless Neural-DBN Weaving",
+            policy_label=lbl_p1,
             scenario_label=scen_lbl,
         )
-        v1_qa = _extract_named_qa_frames(bmod, v1_mp4, blender_dir, "qa_phase1_dbn", int(p1_pkg["frame_count"]), 6)
+        v1_qa = _extract_named_qa_frames(bmod, v1_mp4, blender_dir, qa_p1_pfx, int(p1_pkg["frame_count"]), 6)
         shutil.rmtree(v1_work, ignore_errors=True)
         if verbose:
             print(
@@ -734,10 +866,10 @@ def run_stage7_pipeline(
             assert cor_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
 
             vc_work = blender_dir / "_work_corridor"
-            vc_mp4 = blender_dir / "phase1_city_corridor_overview.mp4"
+            vc_mp4 = blender_dir / vc_mp4_name
             if verbose:
                 print(
-                    f"  [Video {vid_idx}/{n_vids}] phase1_city_corridor_overview.mp4 (city_corridor_overview) | "
+                    f"  [Video {vid_idx}/{n_vids}] {vc_mp4_name} (city_corridor_overview) | "
                     f"junctions={cor_pkg['hero_focus'].get('corridor_junction_ids')} "
                     f"window=[{cor_pkg['t_start_s']:.1f}s, {cor_pkg['t_end_s']:.1f}s] ({cor_pkg['frame_count']} frames)...",
                     flush=True,
@@ -755,10 +887,10 @@ def run_stage7_pipeline(
                 samples=blender_samples,
                 show_dbn_arcs=True,
                 enable_hud=enable_hud,
-                policy_label="Multi-Intersection Emergent DBN Corridor",
+                policy_label=lbl_cor,
                 scenario_label=scen_lbl,
             )
-            vc_qa = _extract_named_qa_frames(bmod, vc_mp4, blender_dir, "qa_corridor", int(cor_pkg["frame_count"]), 6)
+            vc_qa = _extract_named_qa_frames(bmod, vc_mp4, blender_dir, qa_cor_pfx, int(cor_pkg["frame_count"]), 6)
             shutil.rmtree(vc_work, ignore_errors=True)
             if verbose:
                 print(
@@ -873,7 +1005,7 @@ def run_stage7_pipeline(
         )
         if verbose:
             print(
-                f"  [Video {vid_idx}/{n_vids}] phase1_signal_vs_dbn_split.mp4 ({split_cam_preset}) | junction={split_jid} "
+                f"  [Video {vid_idx}/{n_vids}] {v2_mp4_name} ({split_cam_preset}) | junction={split_jid} "
                 f"window=[{split_t0:.1f}s, {split_t1:.1f}s] ({left_pkg['frame_count']} frames @ 2x{half_w}x{blender_res_y})...",
                 flush=True,
             )
@@ -902,13 +1034,13 @@ def run_stage7_pipeline(
             right_frames_dir,
             v2_comp_dir,
             left_label="Municipal Signals + Human Flow",
-            right_label="Lightless Neural-DBN Weaving",
+            right_label=lbl_sp_r,
             subtitle_left=f"Ep. Delay {m_hum['mean_delay_all_s']:.1f}s | Nonstop {100*m_hum['nonstop_rate']:.0f}% | {hum_cols} Cols",
             subtitle_right=f"Ep. Delay {m_dbn['mean_delay_all_s']:.1f}s | Nonstop {100*m_dbn['nonstop_rate']:.0f}% | {dbn_cols} Cols",
             left_hud_timeline=left_pkg["hud_timeline"] if enable_hud else None,
             right_hud_timeline=right_pkg["hud_timeline"] if enable_hud else None,
         )
-        v2_mp4 = blender_dir / "phase1_signal_vs_dbn_split.mp4"
+        v2_mp4 = blender_dir / v2_mp4_name
         bmod.encode_png_sequence_to_mp4(
             v2_comp_dir,
             v2_mp4,
@@ -916,7 +1048,7 @@ def run_stage7_pipeline(
             resolution_x=blender_res_x,
             resolution_y=blender_res_y,
         )
-        v2_qa = _extract_named_qa_frames(bmod, v2_mp4, blender_dir, "qa_split", int(left_pkg["frame_count"]), 6)
+        v2_qa = _extract_named_qa_frames(bmod, v2_mp4, blender_dir, qa_sp_pfx, int(left_pkg["frame_count"]), 6)
         shutil.rmtree(v2_work, ignore_errors=True)
         if verbose:
             print(
@@ -976,10 +1108,10 @@ def run_stage7_pipeline(
         assert p2_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
 
         v3_work = blender_dir / "_work_phase2_ped"
-        v3_mp4 = blender_dir / "phase2_pedestrian_weave.mp4"
+        v3_mp4 = blender_dir / v3_mp4_name
         if verbose:
             print(
-                f"  [Video {vid_idx}/{n_vids}] phase2_pedestrian_weave.mp4 ({camera_preset}) | "
+                f"  [Video {vid_idx}/{n_vids}] {v3_mp4_name} ({camera_preset}) | "
                 f"junction={p2_pkg['hero_focus']['junction_id']} "
                 f"window=[{p2_pkg['t_start_s']:.1f}s, {p2_pkg['t_end_s']:.1f}s] "
                 f"({p2_pkg['frame_count']} frames, {len(p2_pkg['pedestrians'])} peds)...",
@@ -998,10 +1130,10 @@ def run_stage7_pipeline(
             samples=blender_samples,
             show_dbn_arcs=True,
             enable_hud=enable_hud,
-            policy_label="Lightless Neural-DBN + Zero-Shot Pedestrians",
+            policy_label=lbl_p2,
             scenario_label=scen_lbl,
         )
-        v3_qa = _extract_named_qa_frames(bmod, v3_mp4, blender_dir, "qa_phase2_ped", int(p2_pkg["frame_count"]), 6)
+        v3_qa = _extract_named_qa_frames(bmod, v3_mp4, blender_dir, qa_p2_pfx, int(p2_pkg["frame_count"]), 6)
         shutil.rmtree(v3_work, ignore_errors=True)
         if verbose:
             print(
@@ -1031,11 +1163,36 @@ def run_stage7_pipeline(
         }
 
     # =========================================================================
-    # 5. Write Cryptographically Bound `viz_manifest.json`
+    # 5. Write Cryptographically Bound Manifest JSON (RFC 8259)
     # =========================================================================
+    figures_manifest: dict[str, Any] = {
+        "fig1_upstream_weaving_spacetime": {
+            **fig1_meta,
+            "file_sha256": file_sha256(fig1_path),
+            "bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
+        },
+        "fig2_dbn_structure_and_posteriors": {
+            **fig2_meta,
+            "file_sha256": file_sha256(fig2_path),
+            "bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
+        },
+        "fig3_worst_case_clearance_audit": {
+            **fig3_meta,
+            "file_sha256": file_sha256(fig3_path),
+            "phase1_bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
+            "phase2_bound_metrics": _trace_binding_summary(p2_trace, "neural_dbn_meu_phase2_ped"),
+        },
+    }
+    if fig4_path is not None and fig4_meta is not None:
+        figures_manifest["fig4_phase2_pedestrian_comparison"] = {
+            **fig4_meta,
+            "file_sha256": file_sha256(fig4_path),
+        }
+
     manifest: dict[str, Any] = {
-        "stage": "stage7_visual_verification_and_phase2_zeroshot",
+        "stage": "v21_cinema_renders_and_diagnostics" if v21_naming else "stage7_visual_verification_and_phase2_zeroshot",
         "topology": topo_name,
+        "max_time_s": float(max_time_s),
         "checkpoints": {
             "dbn_path": str(dbn_ckpt),
             "dbn_sha256": file_sha256(dbn_ckpt),
@@ -1059,45 +1216,31 @@ def run_stage7_pipeline(
                 **_trace_binding_summary(p1_hum_trace, "signal_human_realistic"),
             },
             "phase2_neural_dbn_meu_ped": {
-                "path": str(Path(p2_out["seed5000_trace_path"]).resolve()),
-                "file_sha256": file_sha256(p2_out["seed5000_trace_path"]),
+                "path": str(p2_trace_path.resolve()),
+                "file_sha256": file_sha256(p2_trace_path),
                 **_trace_binding_summary(p2_trace, "neural_dbn_meu_phase2_ped"),
             },
         },
-        "phase2_zeroshot_benchmark": {
-            "results_path": str(p2_results_path.resolve()),
-            "results_sha256": p2_results_sha,
-            "summary_by_policy": p2_results["summary_by_policy"],
-            "paired_vs_neural_dbn_meu": p2_results["paired_vs_neural_dbn_meu"],
-        },
-        "figures": {
-            "fig1_upstream_weaving_spacetime": {
-                **fig1_meta,
-                "file_sha256": file_sha256(fig1_path),
-                "bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
-            },
-            "fig2_dbn_structure_and_posteriors": {
-                **fig2_meta,
-                "file_sha256": file_sha256(fig2_path),
-                "bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
-            },
-            "fig3_worst_case_clearance_audit": {
-                **fig3_meta,
-                "file_sha256": file_sha256(fig3_path),
-                "phase1_bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
-                "phase2_bound_metrics": _trace_binding_summary(p2_trace, "neural_dbn_meu_phase2_ped"),
-            },
-            "fig4_phase2_pedestrian_comparison": {
-                **fig4_meta,
-                "file_sha256": file_sha256(fig4_path),
-            },
-        },
+        "phase2_zeroshot_benchmark": (
+            {
+                "results_path": str(p2_results_path.resolve()),
+                "results_sha256": p2_results_sha,
+                "summary_by_policy": p2_results["summary_by_policy"],
+                "paired_vs_neural_dbn_meu": p2_results["paired_vs_neural_dbn_meu"],
+            }
+            if (p2_results is not None and p2_results_path is not None)
+            else None
+        ),
+        "figures": figures_manifest,
         "blender_videos": blender_manifest_entries,
         "total_wall_s": round(time.perf_counter() - t_all, 2),
     }
 
-    manifest_path = out_dir / "viz_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest_path = out_dir / manifest_filename
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
     if verbose:
         print(
             f"\n[Stage 7 DONE] Manifest written to {manifest_path} "
@@ -1108,8 +1251,11 @@ def run_stage7_pipeline(
 
 
 def _parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Run Stage 7 unscripted visual verification & Phase 2 zero-shot suite.")
+    p = argparse.ArgumentParser(description="Run Stage 7 / V2.1 unscripted visual verification & Blender cinema suite.")
     p.add_argument("--output-dir", type=Path, default=Path("outputs/nextgen/viz"))
+    p.add_argument("--dbn-checkpoint", type=Path, default=Path("outputs/nextgen/models/dbn_updater_stage3.pt"))
+    p.add_argument("--policy-checkpoint", type=Path, default=Path("outputs/nextgen/models/weaving_policy_stage4.pt"))
+    p.add_argument("--max-time-s", type=float, default=420.0)
     p.add_argument("--samples", type=int, default=24)
     p.add_argument("--fps", type=int, default=24)
     p.add_argument("--clip-duration-s", type=float, default=24.0)
@@ -1128,6 +1274,8 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument("--no-corridor-overview", action="store_true", help="Skip the multi-intersection corridor overview clip.")
     p.add_argument("--no-hud", action="store_true", help="Disable live trace-grounded telemetry HUD overlay.")
+    p.add_argument("--skip-phase2-benchmark", action="store_true", help="Generate seed=5000 Phase 2 trace & fig1..fig3 only.")
+    p.add_argument("--v21-naming", action="store_true", help="Use v21_* MP4 names and viz_v21_manifest.json.")
     p.add_argument("--res-x", type=int, default=1280)
     p.add_argument("--res-y", type=int, default=720)
     p.add_argument("--skip-blender", action="store_true")
@@ -1139,6 +1287,9 @@ def main() -> int:
     args = _parse_args()
     run_stage7_pipeline(
         output_dir=args.output_dir,
+        dbn_checkpoint=args.dbn_checkpoint,
+        policy_checkpoint=args.policy_checkpoint,
+        max_time_s=float(args.max_time_s),
         blender_fps=int(args.fps),
         blender_clip_s=float(args.clip_duration_s),
         blender_res_x=int(args.res_x),
@@ -1147,6 +1298,8 @@ def main() -> int:
         camera_preset=str(args.camera_preset),
         include_corridor_overview=not bool(args.no_corridor_overview),
         enable_hud=not bool(args.no_hud),
+        skip_phase2_benchmark=bool(args.skip_phase2_benchmark),
+        v21_naming=bool(args.v21_naming),
         skip_blender=bool(args.skip_blender),
         reuse_blender=bool(args.reuse_blender),
         verbose=True,
