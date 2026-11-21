@@ -2793,7 +2793,7 @@ def compose_split_screen_image(
             ns = 100.0 * float(hud_fr.get("live_nonstop_rate", 1.0))
             spd = float(hud_fr.get("live_mean_speed_mps", 0.0))
             ep_d = float(hud_fr.get("episode_mean_delay_s", 0.0))
-            live_line = f"Cleared {cl:2d}/{tot}  ·  Nonstop {ns:3.0f}%  ·  {spd:4.1f} m/s  ·  Delay {ep_d:.1f}s"
+            live_line = f"Cleared {cl:2d}/{tot} · Nonstop {ns:3.0f}% · {spd:4.1f} m/s · Ep Delay {ep_d:.1f}s"
             draw_2x.text((tx, pad_y + int(round(54 * sf))), live_line, font=font_sub, fill=(216, 230, 248, 242))
 
             # Compact live collisions pill in top-right of panel card

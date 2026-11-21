@@ -215,6 +215,76 @@ def _run_phase1_traced_episode(
     return trace_dict, audit
 
 
+def _verify_reusable_blender_manifest(
+    prev_bv: Mapping[str, Any],
+    *,
+    p1_dbn_trace: Mapping[str, Any],
+    p1_hum_trace: Mapping[str, Any],
+    p2_trace: Mapping[str, Any],
+    camera_preset: str,
+    enable_hud: bool,
+    blender_clip_s: float,
+    blender_fps: int,
+    blender_res_x: int,
+    blender_res_y: int,
+    include_corridor_overview: bool,
+) -> bool:
+    """Cryptographically & structurally verify cached Blender clips match current traces and render config."""
+    p1_sha_now = str(p1_dbn_trace["trace_sha256"])
+    p1_hum_sha_now = str(p1_hum_trace["trace_sha256"])
+    p2_sha_now = str(p2_trace["trace_sha256"])
+    expected_res = [int(blender_res_x), int(blender_res_y)]
+
+    def _trace_span_s(tr: Mapping[str, Any]) -> float:
+        frs = tr.get("frames") or ()
+        if len(frs) < 2:
+            return float(blender_clip_s)
+        return max(0.0, float(frs[-1]["t"]) - float(frs[0]["t"]))
+
+    def _expected_frames(max_span_s: float) -> int:
+        return max(2, int(round(min(float(blender_clip_s), float(max_span_s)) * int(blender_fps))))
+
+    p1_span = _trace_span_s(p1_dbn_trace)
+    p1_hum_span = _trace_span_s(p1_hum_trace)
+    p2_span = _trace_span_s(p2_trace)
+    split_span = min(p1_span, p1_hum_span)
+
+    def _entry_matches_render_cfg(entry: Mapping[str, Any], exp_cam: str, exp_frames: int) -> bool:
+        return (
+            entry.get("camera_preset") == exp_cam
+            and bool(entry.get("hud_enabled", False)) == bool(enable_hud)
+            and int(entry.get("frame_count", -1)) == exp_frames
+            and int(entry.get("fps", -1)) == int(blender_fps)
+            and list(entry.get("resolution") or []) == expected_res
+            and Path(str(entry.get("video_path", ""))).is_file()
+        )
+
+    return (
+        "phase1_dbn_weave" in prev_bv
+        and "phase1_signal_vs_dbn_split" in prev_bv
+        and "phase2_pedestrian_weave" in prev_bv
+        and (prev_bv["phase1_dbn_weave"].get("audit_binding") or {}).get("trace_sha256") == p1_sha_now
+        and (prev_bv["phase1_signal_vs_dbn_split"].get("left_audit_binding") or {}).get("trace_sha256") == p1_hum_sha_now
+        and (prev_bv["phase1_signal_vs_dbn_split"].get("right_audit_binding") or {}).get("trace_sha256") == p1_sha_now
+        and (prev_bv["phase2_pedestrian_weave"].get("audit_binding") or {}).get("trace_sha256") == p2_sha_now
+        and _entry_matches_render_cfg(prev_bv["phase1_dbn_weave"], camera_preset, _expected_frames(p1_span))
+        and _entry_matches_render_cfg(
+            prev_bv["phase1_signal_vs_dbn_split"], "split_screen_twin", _expected_frames(split_span)
+        )
+        and _entry_matches_render_cfg(prev_bv["phase2_pedestrian_weave"], camera_preset, _expected_frames(p2_span))
+        and (
+            (not include_corridor_overview)
+            or (
+                "phase1_city_corridor_overview" in prev_bv
+                and (prev_bv["phase1_city_corridor_overview"].get("audit_binding") or {}).get("trace_sha256") == p1_sha_now
+                and _entry_matches_render_cfg(
+                    prev_bv["phase1_city_corridor_overview"], "city_corridor_overview", _expected_frames(p1_span)
+                )
+            )
+        )
+    )
+
+
 def _extract_named_qa_frames(
     blender_mod: Any,
     mp4_path: Path,
@@ -521,22 +591,24 @@ def run_stage7_pipeline(
     if reuse_blender and existing_manifest_path.is_file():
         prev_man = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
         prev_bv = dict(prev_man.get("blender_videos") or {})
-        # Cryptographically verify every reused video matches the exact current trace_sha256 & exists on disk!
-        p1_sha_now = str(p1_dbn_trace["trace_sha256"])
-        p1_hum_sha_now = str(p1_hum_trace["trace_sha256"])
-        p2_sha_now = str(p2_trace["trace_sha256"])
-        ok_reuse = (
-            "phase1_dbn_weave" in prev_bv
-            and "phase1_signal_vs_dbn_split" in prev_bv
-            and "phase2_pedestrian_weave" in prev_bv
-            and prev_bv["phase1_dbn_weave"]["audit_binding"]["trace_sha256"] == p1_sha_now
-            and prev_bv["phase1_signal_vs_dbn_split"]["left_audit_binding"]["trace_sha256"] == p1_hum_sha_now
-            and prev_bv["phase1_signal_vs_dbn_split"]["right_audit_binding"]["trace_sha256"] == p1_sha_now
-            and prev_bv["phase2_pedestrian_weave"]["audit_binding"]["trace_sha256"] == p2_sha_now
-            and all(Path(v["video_path"]).is_file() for v in prev_bv.values())
+        ok_reuse = _verify_reusable_blender_manifest(
+            prev_bv,
+            p1_dbn_trace=p1_dbn_trace,
+            p1_hum_trace=p1_hum_trace,
+            p2_trace=p2_trace,
+            camera_preset=camera_preset,
+            enable_hud=enable_hud,
+            blender_clip_s=blender_clip_s,
+            blender_fps=blender_fps,
+            blender_res_x=blender_res_x,
+            blender_res_y=blender_res_y,
+            include_corridor_overview=include_corridor_overview,
         )
         if not ok_reuse:
-            raise RuntimeError("Cannot --reuse-blender: trace_sha256 mismatch or missing MP4 file!")
+            raise RuntimeError(
+                "Cannot --reuse-blender: trace_sha256, camera_preset, hud_enabled, frame_count, "
+                "corridor clip, or MP4 file mismatch!"
+            )
         blender_manifest_entries = prev_bv
         if verbose:
             print("\n[Stage 7 | 4/4] Reusing SHA-256-verified Blender MP4s & QA frames (bit-identical traces).", flush=True)
@@ -823,14 +895,16 @@ def run_stage7_pipeline(
         )
         m_hum = p1_hum_trace["metrics"]
         m_dbn = p1_dbn_trace["metrics"]
+        hum_cols = int(m_hum.get("collision_pairs", 0)) + int(m_hum.get("ped_collision_pairs", 0))
+        dbn_cols = int(m_dbn.get("collision_pairs", 0)) + int(m_dbn.get("ped_collision_pairs", 0))
         compose_split_screen_sequence(
             left_frames_dir,
             right_frames_dir,
             v2_comp_dir,
             left_label="Municipal Signals + Human Flow",
             right_label="Lightless Neural-DBN Weaving",
-            subtitle_left=f"Ep. Delay {m_hum['mean_delay_all_s']:.1f}s | Nonstop {100*m_hum['nonstop_rate']:.0f}% | 0 Cols",
-            subtitle_right=f"Ep. Delay {m_dbn['mean_delay_all_s']:.1f}s | Nonstop {100*m_dbn['nonstop_rate']:.0f}% | 0 Cols",
+            subtitle_left=f"Ep. Delay {m_hum['mean_delay_all_s']:.1f}s | Nonstop {100*m_hum['nonstop_rate']:.0f}% | {hum_cols} Cols",
+            subtitle_right=f"Ep. Delay {m_dbn['mean_delay_all_s']:.1f}s | Nonstop {100*m_dbn['nonstop_rate']:.0f}% | {dbn_cols} Cols",
             left_hud_timeline=left_pkg["hud_timeline"] if enable_hud else None,
             right_hud_timeline=right_pkg["hud_timeline"] if enable_hud else None,
         )

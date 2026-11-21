@@ -543,3 +543,65 @@ def test_live_hud_trace_grounding_and_dynamic_collision_honesty() -> None:
     )
     assert ov_split.size == (1280, 720)
     assert float(np.asarray(ov_split)[12:52, 20:540].mean()) < 90.0
+
+
+def test_reuse_blender_manifest_guard(tmp_path: Path) -> None:
+    """Verify --reuse-blender rejects mismatched camera_preset, hud, frame_count, corridor clip, or trace_sha256."""
+    from nextgen.viz.run_stage7_viz import _verify_reusable_blender_manifest
+
+    dummy_mp4 = tmp_path / "clip.mp4"
+    dummy_mp4.write_bytes(b"fake-mp4")
+    tr_p1 = {"trace_sha256": "a" * 64, "frames": [{"t": 0.0}, {"t": 60.0}]}
+    tr_hum = {"trace_sha256": "b" * 64, "frames": [{"t": 0.0}, {"t": 60.0}]}
+    tr_p2 = {"trace_sha256": "c" * 64, "frames": [{"t": 0.0}, {"t": 60.0}]}
+
+    def _entry(cam: str, sha: str, *, hud: bool = True, frames: int = 576) -> dict:
+        return {
+            "video_path": str(dummy_mp4),
+            "camera_preset": cam,
+            "hud_enabled": hud,
+            "frame_count": frames,
+            "fps": 24,
+            "resolution": [1280, 720],
+            "audit_binding": {"trace_sha256": sha},
+        }
+
+    valid_bv = {
+        "phase1_dbn_weave": _entry("cinematic_approach_weave", "a" * 64),
+        "phase1_city_corridor_overview": _entry("city_corridor_overview", "a" * 64),
+        "phase1_signal_vs_dbn_split": {
+            "video_path": str(dummy_mp4),
+            "camera_preset": "split_screen_twin",
+            "hud_enabled": True,
+            "frame_count": 576,
+            "fps": 24,
+            "resolution": [1280, 720],
+            "left_audit_binding": {"trace_sha256": "b" * 64},
+            "right_audit_binding": {"trace_sha256": "a" * 64},
+        },
+        "phase2_pedestrian_weave": _entry("cinematic_approach_weave", "c" * 64),
+    }
+    kw = dict(
+        p1_dbn_trace=tr_p1,
+        p1_hum_trace=tr_hum,
+        p2_trace=tr_p2,
+        camera_preset="cinematic_approach_weave",
+        enable_hud=True,
+        blender_clip_s=24.0,
+        blender_fps=24,
+        blender_res_x=1280,
+        blender_res_y=720,
+        include_corridor_overview=True,
+    )
+    assert _verify_reusable_blender_manifest(valid_bv, **kw) is True
+    # Reject camera_preset mismatch (e.g. old intersection_aerial_study clips)
+    assert _verify_reusable_blender_manifest(valid_bv, **{**kw, "camera_preset": "intersection_aerial_study"}) is False
+    # Reject HUD toggle mismatch
+    assert _verify_reusable_blender_manifest(valid_bv, **{**kw, "enable_hud": False}) is False
+    # Reject clip length / frame_count mismatch (e.g. old 10s clips vs 24s request)
+    assert _verify_reusable_blender_manifest(valid_bv, **{**kw, "blender_clip_s": 10.0}) is False
+    # Reject missing corridor clip when include_corridor_overview=True, allow when False
+    no_cor = {k: v for k, v in valid_bv.items() if k != "phase1_city_corridor_overview"}
+    assert _verify_reusable_blender_manifest(no_cor, **kw) is False
+    assert _verify_reusable_blender_manifest(no_cor, **{**kw, "include_corridor_overview": False}) is True
+
