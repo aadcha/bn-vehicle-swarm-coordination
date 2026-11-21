@@ -57,6 +57,8 @@ from nextgen.viz.blender_bridge import (
     compose_split_screen_sequence,
     export_nextgen_blender_package,
     load_blender_render_engine,
+    overlay_single_view_hud_sequence,
+    select_city_corridor_window,
     select_synchronized_split_window,
 )
 from nextgen.viz.diagnostics_2d import (
@@ -280,6 +282,64 @@ def _trace_binding_summary(trace_dict: Mapping[str, Any], policy_name: str) -> d
     }
 
 
+def render_single_clip_with_hud(
+    bmod: Any,
+    pkg_path: Path,
+    pkg: Mapping[str, Any],
+    out_mp4: Path,
+    work_dir: Path,
+    *,
+    camera_preset: str,
+    res_x: int,
+    res_y: int,
+    fps: int,
+    samples: int,
+    show_dbn_arcs: bool,
+    enable_hud: bool,
+    policy_label: str,
+    scenario_label: str,
+) -> dict[str, Any]:
+    """Render one Blender clip and optionally composite the 100% trace-grounded live telemetry HUD."""
+    raw_frames_dir = work_dir / "raw_frames"
+    hud_frames_dir = work_dir / "hud_frames"
+    cfg = bmod.BlenderRenderConfig(
+        camera_preset=camera_preset,
+        resolution_x=res_x,
+        resolution_y=res_y,
+        samples=samples,
+        still_samples=max(samples, 32),
+        render_video=not enable_hud,
+        render_stills=False,
+        frames_png_dir=str(raw_frames_dir) if enable_hud else None,
+        motion_blur=True,
+        use_dof=True,
+        fstop=9.0,
+        time_of_day="golden_afternoon",
+        show_dbn_arcs=show_dbn_arcs,
+        prefer_gpu=True,
+    )
+    man = bmod.render_blender_scene(pkg_path, work_dir, config=cfg)
+    if enable_hud:
+        overlay_single_view_hud_sequence(
+            raw_frames_dir,
+            hud_frames_dir,
+            pkg["hud_timeline"],
+            policy_label=policy_label,
+            scenario_label=scenario_label,
+            show_dbn_legend=show_dbn_arcs,
+        )
+        bmod.encode_png_sequence_to_mp4(
+            hud_frames_dir,
+            out_mp4,
+            fps=fps,
+            resolution_x=res_x,
+            resolution_y=res_y,
+        )
+    else:
+        shutil.copy2(Path(man["video_path"]), out_mp4)
+    return man
+
+
 def run_stage7_pipeline(
     *,
     output_dir: Path | str = "outputs/nextgen/viz",
@@ -291,10 +351,13 @@ def run_stage7_pipeline(
     phase2_veh_rate: float = 0.75,
     phase2_ped_rate: float = 0.15,
     blender_fps: int = 24,
-    blender_clip_s: float = 12.0,
+    blender_clip_s: float = 24.0,
     blender_res_x: int = 1280,
     blender_res_y: int = 720,
     blender_samples: int = 24,
+    camera_preset: str = "cinematic_approach_weave",
+    include_corridor_overview: bool = True,
+    enable_hud: bool = True,
     skip_blender: bool = False,
     reuse_blender: bool = False,
     verbose: bool = True,
@@ -478,22 +541,26 @@ def run_stage7_pipeline(
         if verbose:
             print("\n[Stage 7 | 4/4] Reusing SHA-256-verified Blender MP4s & QA frames (bit-identical traces).", flush=True)
     elif not skip_blender:
+        n_vids = 4 if include_corridor_overview else 3
         if verbose:
             print(
-                f"\n[Stage 7 | 4/4] Rendering 3 photorealistic Blender 4.x Metal Cycles videos "
-                f"({blender_res_x}x{blender_res_y} @ {blender_fps} fps, samples={blender_samples}, {blender_clip_s:.1f}s)...",
+                f"\n[Stage 7 | 4/4] Rendering {n_vids} photorealistic Blender 4.x Metal Cycles videos "
+                f"({blender_res_x}x{blender_res_y} @ {blender_fps} fps, samples={blender_samples}, "
+                f"{blender_clip_s:.1f}s, camera={camera_preset}, hud={enable_hud})...",
                 flush=True,
             )
         bmod = load_blender_render_engine()
 
-        # Build shared city geometry once (identical buildings, trees, lamps across signal-free & signalized twins!)
+        # Build shared city geometry once (identical buildings, trees, lamps, parks across twins!)
         shared_scene_sig = build_blender_city_scene(network, is_signal_free=False)
         shared_scene_free = dict(shared_scene_sig)
         shared_scene_free["is_signal_free"] = True
         shared_scene_free["signals"] = []
         shared_scene_free["stop_bars"] = []
 
-        # --- Video 1: Phase 1 Aerial Study of Unscripted DBN Weaving with Glowing DBN Arcs ---
+        scen_lbl = f"Unseen 3x3 Asymmetric  ·  seed {phase1_seed}"
+
+        # --- Video 1: Phase 1 Hero Approach Weaving with Sleek Live DBN Arcs ---
         p1_pkg_path = blender_dir / "phase1_dbn_weave_package.json"
         p1_pkg = export_nextgen_blender_package(
             p1_dbn_trace,
@@ -502,13 +569,12 @@ def run_stage7_pipeline(
             config=NextGenBlenderExportConfig(
                 target_fps=blender_fps,
                 clip_duration_s=blender_clip_s,
+                camera_mode="approach",
                 include_dbn_arcs=True,
                 min_dbn_omega=0.25,
                 max_dbn_arcs_per_frame=24,
                 is_signal_free=True,
                 is_av_fleet=True,
-                aerial_standoff_m=46.0,
-                aerial_height_m=38.0,
                 policy_name="neural_dbn_meu",
             ),
             city_scene_override=shared_scene_free,
@@ -518,30 +584,29 @@ def run_stage7_pipeline(
         assert p1_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
 
         v1_work = blender_dir / "_work_phase1_dbn"
+        v1_mp4 = blender_dir / "phase1_dbn_weave.mp4"
         if verbose:
             print(
-                f"  [Video 1/3] phase1_dbn_weave.mp4 | junction={p1_pkg['hero_focus']['junction_id']} "
+                f"  [Video 1/{n_vids}] phase1_dbn_weave.mp4 ({camera_preset}) | junction={p1_pkg['hero_focus']['junction_id']} "
                 f"window=[{p1_pkg['t_start_s']:.1f}s, {p1_pkg['t_end_s']:.1f}s] ({p1_pkg['frame_count']} frames)...",
                 flush=True,
             )
-        v1_cfg = bmod.BlenderRenderConfig(
-            camera_preset="intersection_aerial_study",
-            resolution_x=blender_res_x,
-            resolution_y=blender_res_y,
+        v1_man = render_single_clip_with_hud(
+            bmod,
+            p1_pkg_path,
+            p1_pkg,
+            v1_mp4,
+            v1_work,
+            camera_preset=camera_preset,
+            res_x=blender_res_x,
+            res_y=blender_res_y,
+            fps=blender_fps,
             samples=blender_samples,
-            still_samples=max(blender_samples, 32),
-            render_video=True,
-            render_stills=False,
-            motion_blur=True,
-            use_dof=True,
-            fstop=8.0,
-            time_of_day="golden_afternoon",
             show_dbn_arcs=True,
-            prefer_gpu=True,
+            enable_hud=enable_hud,
+            policy_label="Lightless Neural-DBN Weaving",
+            scenario_label=scen_lbl,
         )
-        v1_man = bmod.render_blender_scene(p1_pkg_path, v1_work, config=v1_cfg)
-        v1_mp4 = blender_dir / "phase1_dbn_weave.mp4"
-        shutil.copy2(Path(v1_man["video_path"]), v1_mp4)
         v1_qa = _extract_named_qa_frames(bmod, v1_mp4, blender_dir, "qa_phase1_dbn", int(p1_pkg["frame_count"]), 6)
         shutil.rmtree(v1_work, ignore_errors=True)
         if verbose:
@@ -555,6 +620,8 @@ def run_stage7_pipeline(
             "video_sha256": file_sha256(v1_mp4),
             "package_path": str(p1_pkg_path.resolve()),
             "package_sha256": file_sha256(p1_pkg_path),
+            "camera_preset": camera_preset,
+            "hud_enabled": bool(enable_hud),
             "resolution": [blender_res_x, blender_res_y],
             "fps": blender_fps,
             "frame_count": int(p1_pkg["frame_count"]),
@@ -568,7 +635,87 @@ def run_stage7_pipeline(
             "qa_frames": v1_qa,
         }
 
-        # --- Video 2: Synchronized Split-Screen (Left: Signals + Human vs Right: Lightless DBN) ---
+        # --- Video 2 (Optional Multi-Intersection Showcase): City Corridor Overview ---
+        vid_idx = 2
+        if include_corridor_overview:
+            cor_pkg_path = blender_dir / "phase1_city_corridor_overview_package.json"
+            cor_pkg = export_nextgen_blender_package(
+                p1_dbn_trace,
+                network,
+                dbn_snapshots=p1_dbn_snaps,
+                config=NextGenBlenderExportConfig(
+                    target_fps=blender_fps,
+                    clip_duration_s=blender_clip_s,
+                    camera_mode="corridor",
+                    include_dbn_arcs=True,
+                    min_dbn_omega=0.25,
+                    max_dbn_arcs_per_frame=36,
+                    dbn_arc_radius_m=165.0,
+                    is_signal_free=True,
+                    is_av_fleet=True,
+                    policy_name="neural_dbn_meu",
+                ),
+                city_scene_override=shared_scene_free,
+                output_json_path=cor_pkg_path,
+            )
+            assert cor_pkg["fidelity_audit"]["max_pos_err_m"] == 0.0
+            assert cor_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
+
+            vc_work = blender_dir / "_work_corridor"
+            vc_mp4 = blender_dir / "phase1_city_corridor_overview.mp4"
+            if verbose:
+                print(
+                    f"  [Video {vid_idx}/{n_vids}] phase1_city_corridor_overview.mp4 (city_corridor_overview) | "
+                    f"junctions={cor_pkg['hero_focus'].get('corridor_junction_ids')} "
+                    f"window=[{cor_pkg['t_start_s']:.1f}s, {cor_pkg['t_end_s']:.1f}s] ({cor_pkg['frame_count']} frames)...",
+                    flush=True,
+                )
+            vc_man = render_single_clip_with_hud(
+                bmod,
+                cor_pkg_path,
+                cor_pkg,
+                vc_mp4,
+                vc_work,
+                camera_preset="city_corridor_overview",
+                res_x=blender_res_x,
+                res_y=blender_res_y,
+                fps=blender_fps,
+                samples=blender_samples,
+                show_dbn_arcs=True,
+                enable_hud=enable_hud,
+                policy_label="Multi-Intersection Emergent DBN Corridor",
+                scenario_label=scen_lbl,
+            )
+            vc_qa = _extract_named_qa_frames(bmod, vc_mp4, blender_dir, "qa_corridor", int(cor_pkg["frame_count"]), 6)
+            shutil.rmtree(vc_work, ignore_errors=True)
+            if verbose:
+                print(
+                    f"    -> Rendered {vc_mp4.name} ({vc_mp4.stat().st_size / (1024*1024):.2f} MB, "
+                    f"{vc_man['video_render_s']:.1f}s, backend={vc_man['gpu_backend']})",
+                    flush=True,
+                )
+            blender_manifest_entries["phase1_city_corridor_overview"] = {
+                "video_path": str(vc_mp4.resolve()),
+                "video_sha256": file_sha256(vc_mp4),
+                "package_path": str(cor_pkg_path.resolve()),
+                "package_sha256": file_sha256(cor_pkg_path),
+                "camera_preset": "city_corridor_overview",
+                "hud_enabled": bool(enable_hud),
+                "resolution": [blender_res_x, blender_res_y],
+                "fps": blender_fps,
+                "frame_count": int(cor_pkg["frame_count"]),
+                "window_s": [cor_pkg["t_start_s"], cor_pkg["t_end_s"]],
+                "corridor_junction_ids": cor_pkg["hero_focus"].get("corridor_junction_ids"),
+                "show_dbn_arcs": True,
+                "render_wall_s": vc_man["video_render_s"],
+                "gpu_backend": vc_man["gpu_backend"],
+                "fidelity_audit": cor_pkg["fidelity_audit"],
+                "audit_binding": cor_pkg["audit_binding"],
+                "qa_frames": vc_qa,
+            }
+            vid_idx += 1
+
+        # --- Video 3: Synchronized Split-Screen (Lower 34-38 deg Queued Arterial Hero Angle + Live HUD) ---
         split_focus = select_synchronized_split_window(
             p1_hum_trace,
             p1_dbn_trace,
@@ -576,12 +723,11 @@ def run_stage7_pipeline(
             shared_scene_free,
             clip_duration_s=blender_clip_s,
             aerial_standoff_m=48.0,
-            aerial_height_m=40.0,
+            aerial_height_m=35.0,
         )
         split_jid = str(split_focus["junction_id"])
         split_t0 = float(split_focus["recommended_window"]["t_start_s"])
         split_t1 = float(split_focus["recommended_window"]["t_end_s"])
-        split_az = float(split_focus["aerial_azimuth_rad"])
 
         left_pkg_path = blender_dir / "split_left_signals_human_package.json"
         right_pkg_path = blender_dir / "split_right_lightless_dbn_package.json"
@@ -596,15 +742,14 @@ def run_stage7_pipeline(
                 t_start_s=split_t0,
                 t_end_s=split_t1,
                 focus_junction_id=split_jid,
+                camera_mode="split",
                 include_dbn_arcs=False,
                 is_signal_free=False,
                 is_av_fleet=False,
-                aerial_standoff_m=48.0,
-                aerial_height_m=40.0,
-                camera_azimuth_override_rad=split_az,
                 policy_name="signal_human_realistic",
             ),
             city_scene_override=shared_scene_sig,
+            hero_focus_override=split_focus,
             output_json_path=left_pkg_path,
         )
         right_pkg = export_nextgen_blender_package(
@@ -617,15 +762,14 @@ def run_stage7_pipeline(
                 t_start_s=split_t0,
                 t_end_s=split_t1,
                 focus_junction_id=split_jid,
+                camera_mode="split",
                 include_dbn_arcs=False,
                 is_signal_free=True,
                 is_av_fleet=True,
-                aerial_standoff_m=48.0,
-                aerial_height_m=40.0,
-                camera_azimuth_override_rad=split_az,
                 policy_name="neural_dbn_meu",
             ),
             city_scene_override=shared_scene_free,
+            hero_focus_override=split_focus,
             output_json_path=right_pkg_path,
         )
         assert left_pkg["fidelity_audit"]["max_pos_err_m"] == 0.0
@@ -637,8 +781,9 @@ def run_stage7_pipeline(
         v2_left_dir = v2_work / "left"
         v2_right_dir = v2_work / "right"
         v2_comp_dir = v2_work / "comp_frames"
+        split_cam_preset = "split_screen_twin"
         half_cfg = bmod.BlenderRenderConfig(
-            camera_preset="intersection_aerial_study",
+            camera_preset=split_cam_preset,
             resolution_x=half_w,
             resolution_y=blender_res_y,
             vertical_fov_lock_16_9=True,
@@ -649,14 +794,14 @@ def run_stage7_pipeline(
             frames_png_dir=None,
             motion_blur=True,
             use_dof=True,
-            fstop=8.0,
+            fstop=9.0,
             time_of_day="golden_afternoon",
             show_dbn_arcs=False,
             prefer_gpu=True,
         )
         if verbose:
             print(
-                f"  [Video 2/3] phase1_signal_vs_dbn_split.mp4 | junction={split_jid} "
+                f"  [Video {vid_idx}/{n_vids}] phase1_signal_vs_dbn_split.mp4 ({split_cam_preset}) | junction={split_jid} "
                 f"window=[{split_t0:.1f}s, {split_t1:.1f}s] ({left_pkg['frame_count']} frames @ 2x{half_w}x{blender_res_y})...",
                 flush=True,
             )
@@ -682,10 +827,12 @@ def run_stage7_pipeline(
             left_frames_dir,
             right_frames_dir,
             v2_comp_dir,
-            left_label="Municipal Signals + NGSIM Human Flow",
+            left_label="Municipal Signals + Human Flow",
             right_label="Lightless Neural-DBN Weaving",
-            subtitle_left=f"Mean Delay {m_hum['mean_delay_all_s']:.1f}s | Nonstop {100*m_hum['nonstop_rate']:.0f}% | 0 Cols",
-            subtitle_right=f"Mean Delay {m_dbn['mean_delay_all_s']:.1f}s | Nonstop {100*m_dbn['nonstop_rate']:.0f}% | 0 Cols",
+            subtitle_left=f"Ep. Delay {m_hum['mean_delay_all_s']:.1f}s | Nonstop {100*m_hum['nonstop_rate']:.0f}% | 0 Cols",
+            subtitle_right=f"Ep. Delay {m_dbn['mean_delay_all_s']:.1f}s | Nonstop {100*m_dbn['nonstop_rate']:.0f}% | 0 Cols",
+            left_hud_timeline=left_pkg["hud_timeline"] if enable_hud else None,
+            right_hud_timeline=right_pkg["hud_timeline"] if enable_hud else None,
         )
         v2_mp4 = blender_dir / "phase1_signal_vs_dbn_split.mp4"
         bmod.encode_png_sequence_to_mp4(
@@ -710,6 +857,8 @@ def run_stage7_pipeline(
             "left_package_sha256": file_sha256(left_pkg_path),
             "right_package_path": str(right_pkg_path.resolve()),
             "right_package_sha256": file_sha256(right_pkg_path),
+            "camera_preset": split_cam_preset,
+            "hud_enabled": bool(enable_hud),
             "resolution": [blender_res_x, blender_res_y],
             "fps": blender_fps,
             "frame_count": int(left_pkg["frame_count"]),
@@ -723,8 +872,9 @@ def run_stage7_pipeline(
             "right_audit_binding": right_pkg["audit_binding"],
             "qa_frames": v2_qa,
         }
+        vid_idx += 1
 
-        # --- Video 3: Phase 2 Lightless Car + Crosswalk Pedestrian Weaving with DBN Arcs ---
+        # --- Video 4: Phase 2 Lightless Car + Crosswalk Pedestrian Weaving with Coral & Cyan DBN Arcs ---
         p2_pkg_path = blender_dir / "phase2_pedestrian_weave_package.json"
         p2_pkg = export_nextgen_blender_package(
             p2_trace,
@@ -733,6 +883,7 @@ def run_stage7_pipeline(
             config=NextGenBlenderExportConfig(
                 target_fps=blender_fps,
                 clip_duration_s=blender_clip_s,
+                camera_mode="approach",
                 include_dbn_arcs=True,
                 min_dbn_omega=0.25,
                 max_dbn_arcs_per_frame=24,
@@ -751,31 +902,31 @@ def run_stage7_pipeline(
         assert p2_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
 
         v3_work = blender_dir / "_work_phase2_ped"
+        v3_mp4 = blender_dir / "phase2_pedestrian_weave.mp4"
         if verbose:
             print(
-                f"  [Video 3/3] phase2_pedestrian_weave.mp4 | junction={p2_pkg['hero_focus']['junction_id']} "
+                f"  [Video {vid_idx}/{n_vids}] phase2_pedestrian_weave.mp4 ({camera_preset}) | "
+                f"junction={p2_pkg['hero_focus']['junction_id']} "
                 f"window=[{p2_pkg['t_start_s']:.1f}s, {p2_pkg['t_end_s']:.1f}s] "
                 f"({p2_pkg['frame_count']} frames, {len(p2_pkg['pedestrians'])} peds)...",
                 flush=True,
             )
-        v3_cfg = bmod.BlenderRenderConfig(
-            camera_preset="intersection_aerial_study",
-            resolution_x=blender_res_x,
-            resolution_y=blender_res_y,
+        v3_man = render_single_clip_with_hud(
+            bmod,
+            p2_pkg_path,
+            p2_pkg,
+            v3_mp4,
+            v3_work,
+            camera_preset=camera_preset,
+            res_x=blender_res_x,
+            res_y=blender_res_y,
+            fps=blender_fps,
             samples=blender_samples,
-            still_samples=max(blender_samples, 32),
-            render_video=True,
-            render_stills=False,
-            motion_blur=True,
-            use_dof=True,
-            fstop=8.0,
-            time_of_day="golden_afternoon",
             show_dbn_arcs=True,
-            prefer_gpu=True,
+            enable_hud=enable_hud,
+            policy_label="Lightless Neural-DBN + Zero-Shot Pedestrians",
+            scenario_label=scen_lbl,
         )
-        v3_man = bmod.render_blender_scene(p2_pkg_path, v3_work, config=v3_cfg)
-        v3_mp4 = blender_dir / "phase2_pedestrian_weave.mp4"
-        shutil.copy2(Path(v3_man["video_path"]), v3_mp4)
         v3_qa = _extract_named_qa_frames(bmod, v3_mp4, blender_dir, "qa_phase2_ped", int(p2_pkg["frame_count"]), 6)
         shutil.rmtree(v3_work, ignore_errors=True)
         if verbose:
@@ -789,6 +940,8 @@ def run_stage7_pipeline(
             "video_sha256": file_sha256(v3_mp4),
             "package_path": str(p2_pkg_path.resolve()),
             "package_sha256": file_sha256(p2_pkg_path),
+            "camera_preset": camera_preset,
+            "hud_enabled": bool(enable_hud),
             "resolution": [blender_res_x, blender_res_y],
             "fps": blender_fps,
             "frame_count": int(p2_pkg["frame_count"]),
@@ -885,7 +1038,22 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--output-dir", type=Path, default=Path("outputs/nextgen/viz"))
     p.add_argument("--samples", type=int, default=24)
     p.add_argument("--fps", type=int, default=24)
-    p.add_argument("--clip-duration-s", type=float, default=12.0)
+    p.add_argument("--clip-duration-s", type=float, default=24.0)
+    p.add_argument(
+        "--camera-preset",
+        type=str,
+        default="cinematic_approach_weave",
+        choices=(
+            "cinematic_approach_weave",
+            "city_corridor_overview",
+            "intersection_aerial_study",
+            "intersection_overhead_angle",
+            "city_hero_orbit",
+            "intersection_weave_corner",
+        ),
+    )
+    p.add_argument("--no-corridor-overview", action="store_true", help="Skip the multi-intersection corridor overview clip.")
+    p.add_argument("--no-hud", action="store_true", help="Disable live trace-grounded telemetry HUD overlay.")
     p.add_argument("--res-x", type=int, default=1280)
     p.add_argument("--res-y", type=int, default=720)
     p.add_argument("--skip-blender", action="store_true")
@@ -902,6 +1070,9 @@ def main() -> int:
         blender_res_x=int(args.res_x),
         blender_res_y=int(args.res_y),
         blender_samples=int(args.samples),
+        camera_preset=str(args.camera_preset),
+        include_corridor_overview=not bool(args.no_corridor_overview),
+        enable_hud=not bool(args.no_hud),
         skip_blender=bool(args.skip_blender),
         reuse_blender=bool(args.reuse_blender),
         verbose=True,
