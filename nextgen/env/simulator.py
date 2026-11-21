@@ -55,6 +55,18 @@ class CollisionEvent:
 
 
 @dataclass(frozen=True)
+class UpcomingJunctionRef:
+    """Strictly causal V2V reference to one upcoming conflict junction along a vehicle's route."""
+
+    junction_id: str
+    movement_id: str
+    dist_to_junction: float
+    in_junction: bool
+    free_eta: float
+    turn_intent: TurnClass | Literal["NONE"] = "NONE"
+
+
+@dataclass(frozen=True)
 class VehicleV2VState:
     """Strictly causal V2V broadcast snapshot of one active vehicle at current time `t`."""
 
@@ -85,6 +97,7 @@ class VehicleV2VState:
     leader_id: str | None
     leader_gap_m: float
     leader_v: float
+    upcoming_junctions: tuple[UpcomingJunctionRef, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -555,6 +568,79 @@ class TrafficSimulator:
             su, vu, au = s_nxt, v_nxt, a_nxt
         return True, False
 
+    def _friction_jerk_release_check(
+        self,
+        spec: VehicleSpec,
+        geom: RouteGeometry,
+        s0: float,
+        v0: float,
+        a0: float,
+        dt_step: float,
+    ) -> bool:
+        """Verify hard braking `a0 < 0` can release at `+j_max` inside combined tire friction circle.
+
+        Single-vehicle kinematic check (symmetric twin of `_jerk_ramp_check`): guarantees that a
+        vehicle braking hard while entering a sharp OSM curve vertex smoothly releases longitudinal
+        deceleration into `sqrt(a_lon^2 + a_lat^2) <= mu_lat * g` without exceeding `j_max`.
+        """
+        mu_g = spec.mu_lat * GRAVITY_MPS2
+        a_safe_floor = -0.55 * mu_g
+        if a0 >= a_safe_floor - 1e-9 or v0 <= 1e-6:
+            return True
+
+        s_grid = geom.path.s
+        kappa_grid = geom.path.kappa
+        n_grid = int(s_grid.shape[0])
+        ds_u = geom.path._uniform_ds
+        total_len = geom.total_length
+        j_max = spec.j_max_mps3
+
+        # Immediate combined friction check at s0
+        _, _, _, k0_val = geom.path.eval_scalar(s0)
+        if math.hypot(a0, v0 * v0 * abs(k0_val)) > mu_g - 1e-5:
+            return False
+
+        # O(1) fast path: if peak curvature in the jerk-release horizon fits inside friction circle
+        t_rel = max(0.0, (a_safe_floor - a0) / j_max) + dt_step
+        s_hi = min(total_len, s0 + v0 * t_rel + 0.5)
+        if ds_u > 0.0:
+            i_lo = max(0, min(n_grid - 1, int(s0 / ds_u)))
+            i_hi = max(i_lo, min(n_grid - 1, int(math.ceil(s_hi / ds_u))))
+        else:
+            i_lo = max(0, int(np.searchsorted(s_grid, s0, side="left")) - 1)
+            i_hi = min(n_grid - 1, int(np.searchsorted(s_grid, s_hi, side="right")))
+        k_peak = float(np.max(np.abs(kappa_grid[i_lo : i_hi + 1])))
+        if math.hypot(a0, v0 * v0 * k_peak) <= mu_g - 1e-4:
+            return True
+
+        # Dense dt_phys rollout ramping braking upward at +j_max toward 0.0
+        su = s0
+        vu = v0
+        au = a0
+        dt_p = max(0.005, min(self.dt_phys, dt_step))
+        while au < a_safe_floor - 1e-9 and vu > 1e-6 and su < total_len:
+            a_nxt = min(0.0, au + j_max * dt_p)
+            v_nxt = max(0.0, vu + a_nxt * dt_p)
+            s_nxt = min(total_len, su + 0.5 * (vu + v_nxt) * dt_p)
+            if ds_u > 0.0:
+                k0 = max(0, int(math.ceil(su / ds_u)))
+                k1 = min(n_grid - 1, int(s_nxt / ds_u))
+            else:
+                k0 = int(np.searchsorted(s_grid, su, side="left"))
+                k1 = int(np.searchsorted(s_grid, s_nxt, side="right")) - 1
+            ds_seg = s_nxt - su
+            for k in range(k0, k1 + 1):
+                sk = float(s_grid[k])
+                frac = (sk - su) / ds_seg if ds_seg > 1e-12 else 1.0
+                v_at_k = vu + frac * (v_nxt - vu)
+                if math.hypot(a_nxt, v_at_k * v_at_k * abs(float(kappa_grid[k]))) > mu_g - 1e-5:
+                    return False
+            _, _, _, k_end = geom.path.eval_scalar(s_nxt)
+            if math.hypot(a_nxt, v_nxt * v_nxt * abs(k_end)) > mu_g - 1e-5:
+                return False
+            su, vu, au = s_nxt, v_nxt, a_nxt
+        return True
+
     def _jerk_feasible_spawn_speed(
         self,
         spec: VehicleSpec,
@@ -646,6 +732,28 @@ class TrafficSimulator:
                         else:
                             hi_b = mid_b
                     a = lo_b
+
+            # Symmetric single-vehicle friction-circle jerk-release check when braking hard into sharp curves
+            if a < -0.55 * mu_g and v_prev > 1e-6:
+                def _is_fric_release_ok(a_try: float) -> bool:
+                    v1 = max(0.0, v_prev + a_try * dt_step)
+                    s1 = av.s + 0.5 * (v_prev + v1) * dt_step
+                    return self._friction_jerk_release_check(spec, av.route, s1, v1, a_try, dt_step)
+
+                if not _is_fric_release_ok(a):
+                    a_rel_hi = min(a_hi, a_jerk_hi, -0.55 * mu_g)
+                    if a_rel_hi > a + 1e-9:
+                        if not _is_fric_release_ok(a_rel_hi):
+                            a = a_rel_hi
+                        else:
+                            lo_f, hi_f = a, a_rel_hi
+                            for _ in range(10):
+                                mid_f = 0.5 * (lo_f + hi_f)
+                                if _is_fric_release_ok(mid_f):
+                                    hi_f = mid_f
+                                else:
+                                    lo_f = mid_f
+                            a = hi_f
         else:
             v_cand = max(0.0, v_prev + a * dt_step)
             s_cand = av.s + 0.5 * (v_prev + v_cand) * dt_step
@@ -995,11 +1103,11 @@ class TrafficSimulator:
     # =========================================================================
 
     def _compute_same_lane_leaders(self) -> dict[str, tuple[str | None, float, float]]:
-        """Compute physical same-lane / across-stopline leader `(id, gap_m, v)` causally."""
+        """Compute physical same-path / cross-stub leader `(id, gap_m, v)` causally up to `r_comm_m`."""
         # Group active vehicles by current lane or movement
         on_lane: dict[str, list[tuple[float, _ActiveVehicle]]] = {}
         on_mov: dict[str, list[tuple[float, _ActiveVehicle]]] = {}
-        movs_from_lane: dict[str, list[tuple[float, _ActiveVehicle]]] = {}
+        movs_from_lane: dict[str, list[tuple[float, str, _ActiveVehicle]]] = {}
 
         for av in self._active.values():
             seg = av.route.segment_at(av.s)
@@ -1010,70 +1118,100 @@ class TrafficSimulator:
                 on_mov.setdefault(seg.seg_id, []).append((s_local, av))
                 mov = self.network.movements.get(seg.seg_id)
                 if mov is not None:
-                    movs_from_lane.setdefault(mov.from_lane_id, []).append((s_local, av))
+                    movs_from_lane.setdefault(mov.from_lane_id, []).append((s_local, seg.seg_id, av))
 
         for lst in on_lane.values():
             lst.sort(key=lambda pair: pair[0])
         for lst in on_mov.values():
             lst.sort(key=lambda pair: pair[0])
         for lst in movs_from_lane.values():
-            lst.sort(key=lambda pair: pair[0])
+            lst.sort(key=lambda triple: triple[0])
 
         leaders: dict[str, tuple[str | None, float, float]] = {}
+        r_scan = self.r_comm_m
         for vid, av in self._active.items():
-            seg = av.route.segment_at(av.s)
-            s_local = av.s - seg.s_start
+            segs = av.route.segments
+            k0 = av.route.segment_index_at(av.s)
+            seg0 = segs[k0]
+            s_local = av.s - seg0.s_start
             best_id: str | None = None
             best_gap = float("inf")
             best_v = float("inf")
 
-            if seg.kind == "lane":
-                lane = self.network.lanes[seg.seg_id]
-                # 1. Vehicles ahead on the exact same lane
-                for s_other, other in on_lane.get(seg.seg_id, ()):
-                    if other.spec.veh_id == vid or s_other <= s_local + 1e-9:
-                        continue
-                    gap = (s_other - s_local) - 0.5 * (av.spec.length_m + other.spec.length_m)
-                    if gap < best_gap:
-                        best_gap = gap
-                        best_id = other.spec.veh_id
-                        best_v = other.v
-                    break
-                # 2. If no leader on this lane, check vehicles just past stop-line entering from this lane
-                if best_id is None:
-                    rem_lane = max(0.0, lane.length_m - s_local)
-                    for s_other, other in movs_from_lane.get(seg.seg_id, ()):
-                        if other.spec.veh_id == vid:
-                            continue
-                        gap = (rem_lane + s_other) - 0.5 * (av.spec.length_m + other.spec.length_m)
-                        if gap < best_gap:
-                            best_gap = gap
-                            best_id = other.spec.veh_id
-                            best_v = other.v
+            # 1. Vehicles ahead on the exact same current segment (lane or movement)
+            cur_list = on_lane.get(seg0.seg_id, ()) if seg0.kind == "lane" else on_mov.get(seg0.seg_id, ())
+            for s_other, other in cur_list:
+                if other.spec.veh_id == vid or s_other <= s_local + 1e-9:
+                    continue
+                gap = (s_other - s_local) - 0.5 * (av.spec.length_m + other.spec.length_m)
+                if gap < best_gap:
+                    best_gap = gap
+                    best_id = other.spec.veh_id
+                    best_v = other.v
+                break
+
+            # 2. Scan forward along ego's route across lane -> movement -> short stub -> next movement up to R_comm
+            if best_id is None:
+                n_segs = len(segs)
+                for k in range(k0 + 1, n_segs):
+                    seg_k = segs[k]
+                    dist_to_seg = float(seg_k.s_start - av.s)
+                    is_beyond_immediate = k > k0 + 1
+                    if is_beyond_immediate and dist_to_seg > r_scan + 5.0:
                         break
-            else:
-                mov = self.network.movements[seg.seg_id]
-                # 1. Vehicles ahead on the exact same movement
-                for s_other, other in on_mov.get(seg.seg_id, ()):
-                    if other.spec.veh_id == vid or s_other <= s_local + 1e-9:
-                        continue
-                    gap = (s_other - s_local) - 0.5 * (av.spec.length_m + other.spec.length_m)
-                    if gap < best_gap:
-                        best_gap = gap
-                        best_id = other.spec.veh_id
-                        best_v = other.v
-                    break
-                # 2. Vehicles ahead on the exit lane of this movement
-                if best_id is None:
-                    rem_mov = max(0.0, mov.length_m - s_local)
-                    for s_other, other in on_lane.get(mov.to_lane_id, ()):
-                        if other.spec.veh_id == vid:
-                            continue
-                        gap = (rem_mov + s_other) - 0.5 * (av.spec.length_m + other.spec.length_m)
-                        if gap < best_gap:
-                            best_gap = gap
-                            best_id = other.spec.veh_id
-                            best_v = other.v
+                    if best_id is not None and (dist_to_seg - 0.5 * (av.spec.length_m + 10.0)) >= best_gap:
+                        break
+
+                    if seg_k.kind == "lane":
+                        for s_other, other in on_lane.get(seg_k.seg_id, ()):
+                            if other.spec.veh_id == vid:
+                                continue
+                            gap = (dist_to_seg + s_other) - 0.5 * (av.spec.length_m + other.spec.length_m)
+                            if is_beyond_immediate and gap > r_scan:
+                                break
+                            if gap < best_gap:
+                                best_gap = gap
+                                best_id = other.spec.veh_id
+                                best_v = other.v
+                            break
+                    else:
+                        # Movement segment: check exact same movement first
+                        for s_other, other in on_mov.get(seg_k.seg_id, ()):
+                            if other.spec.veh_id == vid:
+                                continue
+                            gap = (dist_to_seg + s_other) - 0.5 * (av.spec.length_m + other.spec.length_m)
+                            if is_beyond_immediate and gap > r_scan:
+                                break
+                            if gap < best_gap:
+                                best_gap = gap
+                                best_id = other.spec.veh_id
+                                best_v = other.v
+                            break
+
+                        # Also check diverging movements launching from the preceding approach lane
+                        # while those vehicles still overlap our launch/diverging zone
+                        prev_seg = segs[k - 1]
+                        if prev_seg.kind == "lane":
+                            for s_other, other_mov_id, other in movs_from_lane.get(prev_seg.seg_id, ()):
+                                if other.spec.veh_id == vid or other_mov_id == seg_k.seg_id:
+                                    continue
+                                cz_div = self.network.conflict_between(seg_k.seg_id, other_mov_id)
+                                still_blocking = (
+                                    (cz_div is not None and s_other <= cz_div.s_exit_b + 0.5)
+                                    or s_other <= other.spec.length_m + 1.0
+                                )
+                                if not still_blocking:
+                                    continue
+                                gap = (dist_to_seg + s_other) - 0.5 * (av.spec.length_m + other.spec.length_m)
+                                if is_beyond_immediate and gap > r_scan:
+                                    continue
+                                if gap < best_gap:
+                                    best_gap = gap
+                                    best_id = other.spec.veh_id
+                                    best_v = other.v
+                                break
+
+                    if best_id is not None:
                         break
 
             leaders[vid] = (best_id, best_gap, best_v if best_id is not None else float("inf"))
@@ -1082,33 +1220,38 @@ class TrafficSimulator:
     def get_v2v_states(self) -> dict[str, VehicleV2VState]:
         """Extract strictly causal V2V broadcast states for all currently active vehicles."""
         leaders = self._compute_same_lane_leaders()
+        conflict_jids = self.network.conflict_junction_ids
+        r_comm = self.r_comm_m
         out: dict[str, VehicleV2VState] = {}
 
         for vid in sorted(self._active.keys()):
             av = self._active[vid]
             spec = av.spec
-            seg = av.route.segment_at(av.s)
+            segs = av.route.segments
+            seg_idx = av.route.segment_index_at(av.s)
+            seg = segs[seg_idx]
             next_mov = av.route.next_movement_segment(av.s)
             in_junc = seg.kind == "movement"
             cur_lane_id = seg.seg_id if seg.kind == "lane" else None
             cur_mov_id = seg.seg_id if seg.kind == "movement" else None
+
+            def _causal_eta(dist_m: float) -> float:
+                if dist_m <= 0.0:
+                    return 0.0
+                v_lim = min(spec.v_max_mps, seg.speed_limit_mps)
+                v0 = min(av.v, v_lim)
+                d_acc = max(0.0, (v_lim * v_lim - v0 * v0) / (2.0 * spec.a_max_mps2))
+                if dist_m <= d_acc:
+                    v_end = math.sqrt(v0 * v0 + 2.0 * spec.a_max_mps2 * dist_m)
+                    return (v_end - v0) / spec.a_max_mps2
+                return (v_lim - v0) / spec.a_max_mps2 + (dist_m - d_acc) / max(0.5, v_lim)
 
             if next_mov is not None:
                 cur_junc = next_mov.junction_id
                 up_mov_id = next_mov.seg_id
                 turn_intent: TurnClass | Literal["NONE"] = next_mov.turn
                 dist_to_junc = float(next_mov.s_start - av.s)
-                if dist_to_junc <= 0.0:
-                    free_eta = 0.0
-                else:
-                    v_lim = min(spec.v_max_mps, seg.speed_limit_mps)
-                    v0 = min(av.v, v_lim)
-                    d_acc = max(0.0, (v_lim * v_lim - v0 * v0) / (2.0 * spec.a_max_mps2))
-                    if dist_to_junc <= d_acc:
-                        v_end = math.sqrt(v0 * v0 + 2.0 * spec.a_max_mps2 * dist_to_junc)
-                        free_eta = (v_end - v0) / spec.a_max_mps2
-                    else:
-                        free_eta = (v_lim - v0) / spec.a_max_mps2 + (dist_to_junc - d_acc) / max(0.5, v_lim)
+                free_eta = _causal_eta(dist_to_junc)
                 sig_state = self._signal_state_for(cur_junc, up_mov_id, self.t)
             else:
                 cur_junc = None
@@ -1117,6 +1260,35 @@ class TrafficSimulator:
                 dist_to_junc = float("inf")
                 free_eta = float("inf")
                 sig_state = "NONE"
+
+            # Causal list of all upcoming conflict junctions along ego's known route within R_comm
+            upcoming_refs: list[UpcomingJunctionRef] = []
+            seen_jids: set[str] = set()
+            for k in range(seg_idx, len(segs)):
+                sk = segs[k]
+                if sk.kind != "movement" or sk.junction_id is None:
+                    continue
+                d_k = float(sk.s_start - av.s)
+                if d_k > r_comm + 1e-9:
+                    break
+                jid_k = sk.junction_id
+                if jid_k not in conflict_jids or jid_k in seen_jids:
+                    continue
+                junc_k = self.network.junctions[jid_k]
+                if math.hypot(av.x - junc_k.xy[0], av.y - junc_k.xy[1]) <= r_comm + 1e-9:
+                    seen_jids.add(jid_k)
+                    is_cur_mov = (k == seg_idx)
+                    eta_k = free_eta if (next_mov is not None and sk is next_mov) else _causal_eta(d_k)
+                    upcoming_refs.append(
+                        UpcomingJunctionRef(
+                            junction_id=jid_k,
+                            movement_id=sk.seg_id,
+                            dist_to_junction=d_k,
+                            in_junction=is_cur_mov,
+                            free_eta=eta_k,
+                            turn_intent=sk.turn,
+                        )
+                    )
 
             lead_id, lead_gap, lead_v = leaders[vid]
             out[vid] = VehicleV2VState(
@@ -1147,6 +1319,7 @@ class TrafficSimulator:
                 leader_id=lead_id,
                 leader_gap_m=lead_gap,
                 leader_v=lead_v,
+                upcoming_junctions=tuple(upcoming_refs),
             )
         return out
 
@@ -1157,23 +1330,33 @@ class TrafficSimulator:
         include_exiting: bool = False,
         v2v_states: Mapping[str, VehicleV2VState] | None = None,
     ) -> dict[str, list[VehicleV2VState]]:
-        """Group active vehicles within `r_comm_m` of each real intersection for local DBN inference."""
+        """Group active vehicles within `r_comm_m` of every conflict junction for local DBN inference."""
         radius = self.r_comm_m if r_comm_m is None else float(r_comm_m)
         states = v2v_states if v2v_states is not None else self.get_v2v_states()
+        conflict_juncs = self.network.conflict_junctions
         hoods: dict[str, list[VehicleV2VState]] = {
-            j.junction_id: [] for j in self.network.intersections
+            j.junction_id: [] for j in conflict_juncs
         }
 
         for st in states.values():
             if include_exiting:
-                for junc in self.network.intersections:
-                    if math.hypot(st.x - junc.xy[0], st.y - junc.xy[1]) <= radius:
+                for junc in conflict_juncs:
+                    if math.hypot(st.x - junc.xy[0], st.y - junc.xy[1]) <= radius + 1e-9:
                         hoods[junc.junction_id].append(st)
+            elif st.upcoming_junctions:
+                seen_j: set[str] = set()
+                for ref in st.upcoming_junctions:
+                    jid = ref.junction_id
+                    if jid in hoods and jid not in seen_j:
+                        junc = self.network.junctions[jid]
+                        if math.hypot(st.x - junc.xy[0], st.y - junc.xy[1]) <= radius + 1e-9:
+                            hoods[jid].append(st)
+                            seen_j.add(jid)
             else:
                 jid = st.current_junction
                 if jid is not None and jid in hoods:
                     junc = self.network.junctions[jid]
-                    if math.hypot(st.x - junc.xy[0], st.y - junc.xy[1]) <= radius:
+                    if math.hypot(st.x - junc.xy[0], st.y - junc.xy[1]) <= radius + 1e-9:
                         hoods[jid].append(st)
 
         for lst in hoods.values():
@@ -1341,6 +1524,7 @@ __all__ = [
     "SignalMode",
     "StepResult",
     "TrafficSimulator",
+    "UpcomingJunctionRef",
     "VehicleTripRecord",
     "VehicleV2VState",
 ]

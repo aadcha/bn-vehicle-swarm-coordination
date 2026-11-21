@@ -55,6 +55,7 @@ from nextgen.dbn.graph import (
     compute_movement_free_eta_to_s,
     extract_candidate_graph,
     movement_curve_speed_mps,
+    project_vehicle_to_junction,
 )
 from nextgen.dbn.neural_updater import NeuralDBNUpdater, UnlearnedPriorDBN
 from nextgen.env.network import GRAVITY_MPS2, Movement, RoadNetwork
@@ -203,15 +204,31 @@ def _build_corridor_follow_graph(
         node_feats[idx] = _encode_vehicle_node(st, jxy, eta_ref, radius)
         free_etas[idx] = float(max(-2.0, min(20.0, eta_ref)))
 
-    # Order follow pairs front-to-back along chains so `enforce_lane_monotone_priority` is strictly acyclic
-    # Leader has smaller dist_to_junction (or smaller route_remaining on exit lane)
+    # Order follow pairs tightest-gap first and guard against rare small-roundabout cycles
     needed_pairs.sort(
         key=lambda pair: (
+            float(v2v_states[pair[1]].leader_gap_m),
             float(v2v_states[pair[0]].route_remaining),
             pair[0],
             pair[1],
         )
     )
+    corr_adj: list[list[int]] = [[] for _ in range(n)]
+
+    def _corr_can_reach(start: int, target: int) -> bool:
+        if start == target:
+            return True
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nxt in corr_adj[cur]:
+                if nxt == target:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return False
 
     p_u: list[int] = []
     p_v: list[int] = []
@@ -228,8 +245,9 @@ def _build_corridor_follow_graph(
     for lid, fid in needed_pairs:
         u = id_to_idx[lid]
         v = id_to_idx[fid]
-        if u == v:
+        if u == v or _corr_can_reach(v, u):
             continue
+        corr_adj[u].append(v)
         st_l = v2v_states[lid]
         st_f = v2v_states[fid]
         gap = max(0.0, float(st_f.leader_gap_m))
@@ -404,13 +422,14 @@ def _build_junction_candidate_graph_with_ped_v2x(
     n_ped = len(peds_sorted)
     n_tot = n_veh + n_ped
 
-    # Map vehicle node_id -> (idx, VehicleV2VState, Movement | None)
+    # Map vehicle node_id -> (idx, junction-projected VehicleV2VState, Movement | None)
     veh_map = {st.id: st for st in vehs}
     veh_list: list[tuple[int, VehicleV2VState, Movement | None]] = []
     for v_idx, vid in enumerate(base.node_ids):
-        st_v = veh_map.get(vid)
-        if st_v is None:
+        st_raw = veh_map.get(vid)
+        if st_raw is None:
             continue
+        st_v = project_vehicle_to_junction(st_raw, junction_id) or st_raw
         mov_v = network.movements.get(st_v.upcoming_movement_id) if st_v.upcoming_movement_id is not None else None
         veh_list.append((v_idx, st_v, mov_v))
 
@@ -735,9 +754,23 @@ def _extract_graph_parent_messages(
         node_perm = list(range(n))
         edge_perm = list(range(e_cnt))
 
+    is_corridor = g.junction_id == "__corridor__"
+    proj_cache: dict[str, VehicleV2VState] = {}
+
+    def _state_for_graph(vid_q: str) -> VehicleV2VState | None:
+        raw = v2v_states.get(vid_q)
+        if raw is None or is_corridor:
+            return raw
+        cached = proj_cache.get(vid_q)
+        if cached is not None:
+            return cached
+        proj = project_vehicle_to_junction(raw, g.junction_id) or raw
+        proj_cache[vid_q] = proj
+        return proj
+
     for i in range(n):
         vid = g.node_ids[i]
-        st_i = v2v_states.get(vid)
+        st_i = _state_for_graph(vid)
         if st_i is None:
             continue  # pedestrian node (root, has no incoming edges anyway)
         mov_i = network.movements.get(st_i.upcoming_movement_id) if st_i.upcoming_movement_id is not None else None
@@ -762,8 +795,8 @@ def _extract_graph_parent_messages(
             etype = int(g.edge_types[e])
             csub = int(g.conflict_subtypes[e])
             parent_id = g.node_ids[j_use]
-            st_j_orig = v2v_states.get(g.node_ids[j_orig])
-            st_j_use = v2v_states.get(parent_id)
+            st_j_orig = _state_for_graph(g.node_ids[j_orig])
+            st_j_use = _state_for_graph(parent_id)
 
             tau_in_j = float(g.tau_in_src[e_use])
             tau_out_j = float(g.tau_out_src[e_use])
@@ -823,12 +856,14 @@ def _extract_graph_parent_messages(
                         and st_i.current_movement_id != st_j_orig.current_movement_id
                     ):
                         # Diverging same-approach vehicles inside junction box: check diverging ConflictZone
+                        # Use min(arc_diff, euclid) so sharper outer curves never overestimate physical gap!
                         cz_div = network.conflict_between(st_i.current_movement_id, st_j_orig.current_movement_id)
-                        if cz_div is not None and (float(st_j_orig.dist_to_junction) + float(cz_div.s_exit_b)) > -0.2:
+                        if cz_div is not None and (float(st_j_orig.dist_to_junction) + float(cz_div.s_exit_b)) > -0.5:
+                            d_arc = float(st_i.dist_to_junction) - float(st_j_orig.dist_to_junction)
+                            d_euc = math.hypot(float(st_j_orig.x) - float(st_i.x), float(st_j_orig.y) - float(st_i.y))
                             follow_gap = max(
                                 0.0,
-                                (float(st_i.dist_to_junction) - float(st_j_orig.dist_to_junction))
-                                - 0.5 * (float(st_i.L) + float(st_j_orig.L)),
+                                min(d_arc, d_euc) - 0.5 * (float(st_i.L) + float(st_j_orig.L)),
                             )
                         else:
                             # Leader has completely turned out of ego's movement path
@@ -941,6 +976,7 @@ class EmergentDBNCoordinator:
 
         self._network: RoadNetwork | None = None
         self.dbn_cache = DBNBeliefCache()
+        self._junction_caches: dict[str, DBNBeliefCache] = {}
         self.corridor_cache = DBNBeliefCache()
         self.snapshots: list[dict[str, Any]] = []
 
@@ -953,6 +989,7 @@ class EmergentDBNCoordinator:
         if network is not None:
             self._network = network
         self.dbn_cache.reset()
+        self._junction_caches.clear()
         self.corridor_cache.reset()
         self.snapshots.clear()
         self._recorded_mod_keys.clear()
@@ -974,40 +1011,43 @@ class EmergentDBNCoordinator:
         pedestrians_by_junction: Mapping[str, Sequence[PedestrianV2VState]] | None = None,
         pedestrian_v2x_states: Mapping[str, PedestrianV2XState] | None = None,
     ) -> StepInferenceBundle:
-        """Run strictly causal DBN updates across all junctions + unified corridor FOLLOW graph."""
+        """Run strictly causal DBN updates across all conflict junctions + unified corridor FOLLOW graph."""
         if not v2v_states:
             self.dbn_cache.prune(set())
+            self._junction_caches.clear()
             self.corridor_cache.prune(set())
             return StepInferenceBundle(contexts={}, junction_results={}, corridor_result=None)
 
-        # 1. Group active vehicles within R_comm of their upcoming/current intersection
-        hoods: dict[str, list[VehicleV2VState]] = {j.junction_id: [] for j in network.intersections}
-        for st in v2v_states.values():
-            jid = st.current_junction
-            if jid is not None and jid in hoods:
-                junc = network.junctions[jid]
-                if math.hypot(float(st.x) - junc.xy[0], float(st.y) - junc.xy[1]) <= self.r_comm_m + 1e-9:
-                    hoods[jid].append(st)
+        # 1. Group active vehicles within R_comm of EVERY upcoming conflict junction along their route
+        conflict_juncs = network.conflict_junctions
+        hoods: dict[str, list[VehicleV2VState]] = {j.junction_id: [] for j in conflict_juncs}
+        veh_desired_primary: dict[str, str | None] = {}
+        for vid, st in v2v_states.items():
+            if st.upcoming_junctions:
+                veh_desired_primary[vid] = st.upcoming_junctions[0].junction_id
+                seen_j: set[str] = set()
+                for ref in st.upcoming_junctions:
+                    jid = ref.junction_id
+                    if jid in hoods and jid not in seen_j:
+                        junc = network.junctions[jid]
+                        if math.hypot(float(st.x) - junc.xy[0], float(st.y) - junc.xy[1]) <= self.r_comm_m + 1e-9:
+                            hoods[jid].append(st)
+                            seen_j.add(jid)
+            else:
+                jid = st.current_junction
+                veh_desired_primary[vid] = jid if (jid is not None and jid in hoods) else None
+                if jid is not None and jid in hoods:
+                    junc = network.junctions[jid]
+                    if math.hypot(float(st.x) - junc.xy[0], float(st.y) - junc.xy[1]) <= self.r_comm_m + 1e-9:
+                        hoods[jid].append(st)
         for lst in hoods.values():
             lst.sort(key=lambda s: s.id)
 
-        # 2. Run explicit Neural DBN inference at every intersection
+        # 2. Run explicit Neural DBN inference at every conflict junction with per-junction temporal caches
+        #    (prevents multi-junction vehicles from thrashing GRU hidden / b_T across simultaneous junctions!)
         junc_ped_confs: dict[str, dict[tuple[str, str], CrosswalkConflict]] = {}
-        if not pedestrian_v2x_states:
-            # Exact Phase 1 code path (100% bit-for-bit backward compatibility)
-            junc_results = self.dbn_model.step_network(
-                network,
-                hoods,
-                self.dbn_cache,
-                timestamp=float(timestamp),
-                pedestrians_by_junction=pedestrians_by_junction,
-                r_comm_m=self.r_comm_m,
-                ablation=self.ablation,
-                ablation_seed=self.ablation_seed,
-                update_cache=True,
-            )
-        else:
-            ped_v2x_by_junc: dict[str, list[PedestrianV2XState]] = {jid: [] for jid in hoods}
+        ped_v2x_by_junc: dict[str, list[PedestrianV2XState]] = {jid: [] for jid in hoods}
+        if pedestrian_v2x_states:
             for ped in pedestrian_v2x_states.values():
                 jid = ped.junction_id
                 if jid in ped_v2x_by_junc:
@@ -1015,111 +1055,154 @@ class EmergentDBNCoordinator:
                     if math.hypot(float(ped.x) - junc.xy[0], float(ped.y) - junc.xy[1]) <= self.r_comm_m + 1e-9:
                         ped_v2x_by_junc[jid].append(ped)
 
-            junc_results = {}
-            legacy_ped_map = pedestrians_by_junction or {}
-            for jid in sorted(hoods.keys()):
-                vehs_j = hoods[jid]
-                j_peds = ped_v2x_by_junc.get(jid, [])
-                if not j_peds:
-                    cand_j = extract_candidate_graph(
-                        jid,
-                        vehs_j,
-                        network,
-                        pedestrians=legacy_ped_map.get(jid, ()),
-                        r_comm_m=self.r_comm_m,
-                    )
-                    junc_results[jid] = self.dbn_model.forward_junction(
-                        cand_j,
-                        self.dbn_cache,
-                        timestamp=float(timestamp),
-                        ablation=self.ablation,
-                        ablation_seed=self.ablation_seed,
-                        update_cache=True,
-                    )
-                    continue
+        junc_results: dict[str, tuple[IntersectionDBNState, IntersectionDBNPosteriors]] = {}
+        legacy_ped_map = pedestrians_by_junction or {}
+        empty_cache = DBNBeliefCache()
 
-                cand_j, p_confs = _build_junction_candidate_graph_with_ped_v2x(
+        for jid in sorted(hoods.keys()):
+            vehs_j = hoods[jid]
+            j_peds = ped_v2x_by_junc.get(jid, [])
+            leg_peds = legacy_ped_map.get(jid, ())
+            if not vehs_j and not j_peds and not leg_peds:
+                cand_empty = extract_candidate_graph(jid, (), network, pedestrians=(), r_comm_m=self.r_comm_m)
+                junc_results[jid] = self.dbn_model.forward_junction(
+                    cand_empty,
+                    empty_cache,
+                    timestamp=float(timestamp),
+                    ablation=self.ablation,
+                    ablation_seed=self.ablation_seed,
+                    update_cache=False,
+                )
+                continue
+
+            j_cache = self._junction_caches.get(jid)
+            if j_cache is None:
+                j_cache = DBNBeliefCache()
+                self._junction_caches[jid] = j_cache
+
+            # Seed newly entering vehicles' ego GRU hidden & action belief from primary cache
+            # (leaving junction-local prev_b_T fresh/uniform per M3-3)
+            for st_v in vehs_j:
+                vid_s = st_v.id
+                if vid_s not in j_cache.prev_hidden and vid_s in self.dbn_cache.prev_hidden:
+                    j_cache.prev_hidden[vid_s] = self.dbn_cache.prev_hidden[vid_s]
+                if vid_s not in j_cache.prev_b_A and vid_s in self.dbn_cache.prev_b_A:
+                    j_cache.prev_b_A[vid_s] = self.dbn_cache.prev_b_A[vid_s]
+
+            if not j_peds:
+                cand_j = extract_candidate_graph(
                     jid,
                     vehs_j,
-                    j_peds,
                     network,
+                    pedestrians=leg_peds,
                     r_comm_m=self.r_comm_m,
                 )
-                junc_ped_confs[jid] = p_confs
-
-                # Snapshot causal prior beliefs BEFORE forward_junction updates cache
-                prev_bA_snap = [self.dbn_cache.prev_b_A.get(nid) for nid in cand_j.node_ids]
-                prev_bT_snap = [
-                    self.dbn_cache.prev_b_T.get(nid)
-                    if self.dbn_cache.prev_junction.get(nid) == jid
-                    else None
-                    for nid in cand_j.node_ids
-                ]
-
-                state_raw, _ = self.dbn_model.forward_junction(
+                junc_results[jid] = self.dbn_model.forward_junction(
                     cand_j,
-                    self.dbn_cache,
+                    j_cache,
                     timestamp=float(timestamp),
                     ablation=self.ablation,
                     ablation_seed=self.ablation_seed,
                     update_cache=True,
                 )
+                continue
 
-                dev = state_raw.temporal_A_cpd.device
-                dtp = state_raw.temporal_A_cpd.dtype
-                unif_a_t = torch.full((N_ACTION,), 1.0 / N_ACTION, dtype=dtp, device=dev)
-                unif_t_t = torch.full((N_TIME_BINS,), 1.0 / N_TIME_BINS, dtype=dtp, device=dev)
-                prev_bA_t = torch.stack(
-                    [t.to(device=dev, dtype=dtp) if t is not None else unif_a_t for t in prev_bA_snap], dim=0
-                )
-                prev_bT_t = torch.stack(
-                    [t.to(device=dev, dtype=dtp) if t is not None else unif_t_t for t in prev_bT_snap], dim=0
-                )
+            cand_j, p_confs = _build_junction_candidate_graph_with_ped_v2x(
+                jid,
+                vehs_j,
+                j_peds,
+                network,
+                r_comm_m=self.r_comm_m,
+            )
+            junc_ped_confs[jid] = p_confs
 
-                state_cal = _calibrate_pedestrian_dbn_state(state_raw, pedestrian_v2x_states)
-                post_cal = infer_dbn_posteriors(
-                    state_cal,
-                    prev_b_A=prev_bA_t,
-                    prev_b_T=prev_bT_t,
-                    ablation=self.ablation,
-                    ablation_seed=self.ablation_seed,
-                )
+            # Snapshot causal prior beliefs BEFORE forward_junction updates cache
+            prev_bA_snap = [j_cache.prev_b_A.get(nid) for nid in cand_j.node_ids]
+            prev_bT_snap = [
+                j_cache.prev_b_T.get(nid)
+                if j_cache.prev_junction.get(nid) == jid
+                else None
+                for nid in cand_j.node_ids
+            ]
 
-                # Commit calibrated DBN posteriors back into causal belief cache
-                for idx, nid in enumerate(cand_j.node_ids):
-                    self.dbn_cache.prev_b_A[nid] = post_cal.b_A[idx]
-                    self.dbn_cache.prev_b_T[nid] = post_cal.b_T[idx]
-                    self.dbn_cache.prev_junction[nid] = jid
-                for e_idx, key in enumerate(state_cal.graph.edge_keys):
-                    self.dbn_cache.prev_edge_prob[key] = post_cal.edge_probs_used[e_idx]
+            state_raw, _ = self.dbn_model.forward_junction(
+                cand_j,
+                j_cache,
+                timestamp=float(timestamp),
+                ablation=self.ablation,
+                ablation_seed=self.ablation_seed,
+                update_cache=True,
+            )
 
-                junc_results[jid] = (state_cal, post_cal)
+            dev = state_raw.temporal_A_cpd.device
+            dtp = state_raw.temporal_A_cpd.dtype
+            unif_a_t = torch.full((N_ACTION,), 1.0 / N_ACTION, dtype=dtp, device=dev)
+            unif_t_t = torch.full((N_TIME_BINS,), 1.0 / N_TIME_BINS, dtype=dtp, device=dev)
+            prev_bA_t = torch.stack(
+                [t.to(device=dev, dtype=dtp) if t is not None else unif_a_t for t in prev_bA_snap], dim=0
+            )
+            prev_bT_t = torch.stack(
+                [t.to(device=dev, dtype=dtp) if t is not None else unif_t_t for t in prev_bT_snap], dim=0
+            )
 
-        # Collect per-vehicle junction beliefs & directed parent messages
+            state_cal = _calibrate_pedestrian_dbn_state(state_raw, pedestrian_v2x_states or {})
+            post_cal = infer_dbn_posteriors(
+                state_cal,
+                prev_b_A=prev_bA_t,
+                prev_b_T=prev_bT_t,
+                ablation=self.ablation,
+                ablation_seed=self.ablation_seed,
+            )
+
+            # Commit calibrated DBN posteriors back into junction causal belief cache
+            for idx, nid in enumerate(cand_j.node_ids):
+                j_cache.prev_b_A[nid] = post_cal.b_A[idx]
+                j_cache.prev_b_T[nid] = post_cal.b_T[idx]
+                j_cache.prev_junction[nid] = jid
+            for e_idx, key in enumerate(state_cal.graph.edge_keys):
+                j_cache.prev_edge_prob[key] = post_cal.edge_probs_used[e_idx]
+
+            junc_results[jid] = (state_cal, post_cal)
+
+        # Collect per-vehicle junction beliefs & cleanly aggregated multi-junction parent messages
         veh_primary_junc: dict[str, str | None] = {}
         veh_b_A: dict[str, np.ndarray] = {}
         veh_b_T: dict[str, np.ndarray] = {}
         veh_p_yield: dict[str, float] = {}
         veh_parents: dict[str, list[ParentBeliefMessage]] = {vid: [] for vid in v2v_states}
+        veh_seen_nonfollow: dict[str, set[tuple[str, int, str]]] = {vid: set() for vid in v2v_states}
+        veh_follow_best: dict[str, dict[str, tuple[bool, float, int]]] = {vid: {} for vid in v2v_states}
         junction_covered_follow: set[tuple[str, str]] = set()
         in_any_junction: set[str] = set()
 
-        for jid, (state_j, post_j) in junc_results.items():
+        for jid in sorted(junc_results.keys()):
+            state_j, post_j = junc_results[jid]
             g = state_j.graph
             if g.num_nodes == 0:
                 continue
             b_a_np = post_j.b_A.detach().cpu().numpy().astype(np.float32, copy=False)
             b_t_np = post_j.b_T.detach().cpu().numpy().astype(np.float32, copy=False)
             py_np = post_j.p_yield.detach().cpu().numpy().astype(np.float32, copy=False)
+            j_cache = self._junction_caches.get(jid)
 
             for idx, vid in enumerate(g.node_ids):
                 if vid not in v2v_states:
                     continue
                 in_any_junction.add(vid)
-                veh_primary_junc[vid] = jid
-                veh_b_A[vid] = b_a_np[idx].copy()
-                veh_b_T[vid] = b_t_np[idx].copy()
-                veh_p_yield[vid] = float(py_np[idx])
+                is_primary = (veh_desired_primary.get(vid) == jid)
+                if is_primary or vid not in veh_b_A:
+                    veh_primary_junc[vid] = jid
+                    veh_b_A[vid] = b_a_np[idx].copy()
+                    veh_b_T[vid] = b_t_np[idx].copy()
+                    veh_p_yield[vid] = float(py_np[idx])
+                    if j_cache is not None:
+                        if vid in j_cache.prev_hidden:
+                            self.dbn_cache.prev_hidden[vid] = j_cache.prev_hidden[vid]
+                        if vid in j_cache.prev_b_A:
+                            self.dbn_cache.prev_b_A[vid] = j_cache.prev_b_A[vid]
+                        if vid in j_cache.prev_b_T:
+                            self.dbn_cache.prev_b_T[vid] = j_cache.prev_b_T[vid]
+                        self.dbn_cache.prev_junction[vid] = jid
 
             for e in range(g.num_edges):
                 if int(g.edge_types[e]) == EDGE_TYPE_FOLLOW:
@@ -1135,8 +1218,29 @@ class EmergentDBNCoordinator:
                 ped_conflicts=junc_ped_confs.get(jid),
             )
             for vid, msgs in j_msgs.items():
-                if vid in veh_parents and msgs:
-                    veh_parents[vid].extend(msgs)
+                if vid not in veh_parents or not msgs:
+                    continue
+                is_primary = (veh_desired_primary.get(vid) == jid)
+                p_list_v = veh_parents[vid]
+                seen_nf = veh_seen_nonfollow[vid]
+                foll_map = veh_follow_best[vid]
+                for m in msgs:
+                    if m.edge_type == EDGE_TYPE_FOLLOW:
+                        # Deduplicate identical physical FOLLOW parent across overlapping junction DBNs
+                        prev_entry = foll_map.get(m.parent_id)
+                        if prev_entry is None:
+                            foll_map[m.parent_id] = (is_primary, float(m.omega), len(p_list_v))
+                            p_list_v.append(m)
+                        else:
+                            prev_prim, prev_w, prev_idx = prev_entry
+                            if (is_primary and not prev_prim) or (is_primary == prev_prim and float(m.omega) > prev_w):
+                                p_list_v[prev_idx] = m
+                                foll_map[m.parent_id] = (is_primary, float(m.omega), prev_idx)
+                    else:
+                        key_nf = (m.parent_id, int(m.edge_type), jid)
+                        if key_nf not in seen_nf:
+                            seen_nf.add(key_nf)
+                            p_list_v.append(m)
 
         # 3. Unified corridor FOLLOW DBN for mid-block & cross-boundary same-lane leaders
         cand_corr = _build_corridor_follow_graph(
@@ -1180,13 +1284,24 @@ class EmergentDBNCoordinator:
             )
             for vid, msgs in c_msgs.items():
                 if vid in veh_parents and msgs:
-                    veh_parents[vid].extend(msgs)
+                    foll_map = veh_follow_best[vid]
+                    for m in msgs:
+                        if m.edge_type == EDGE_TYPE_FOLLOW and m.parent_id in foll_map:
+                            continue
+                        veh_parents[vid].append(m)
 
         # 4. Prune caches strictly to currently active vehicle (+ active pedestrian) IDs
         active_veh_ids = set(v2v_states.keys())
         active_dbn_ids = active_veh_ids | set(pedestrian_v2x_states.keys()) if pedestrian_v2x_states else active_veh_ids
         self.dbn_cache.prune(active_dbn_ids)
         self.corridor_cache.prune(active_veh_ids)
+        empty_jids: list[str] = []
+        for jid_c, j_cache in self._junction_caches.items():
+            j_cache.prune(active_dbn_ids)
+            if not j_cache.prev_b_A and not j_cache.prev_hidden:
+                empty_jids.append(jid_c)
+        for jid_c in empty_jids:
+            del self._junction_caches[jid_c]
 
         # 5. Pack final per-vehicle causal DBN contexts
         unif_a = np.full((N_ACTION,), 1.0 / N_ACTION, dtype=np.float32)
