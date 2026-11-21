@@ -244,7 +244,7 @@ def paired_comparison(
         "wilcoxon_stat": round(float(wilc["statistic"]), 6),
         "wilcoxon_method": str(wilc["method"]),
         "n_nonzero_pairs": int(wilc["n_nonzero"]),
-        "p_value_raw": round(float(wilc["p_value"]), 8),
+        "p_value_raw": float(wilc["p_value"]),
         "cliffs_delta": round(float(cd), 6),
         "cliffs_magnitude": cd_mag,
         "n_a_better": n_a_better,
@@ -286,7 +286,7 @@ def compare_reference_against_arms(
     adj_p = holm_bonferroni_dict(raw_p)
     for other in others:
         p_h = float(adj_p[other])
-        results[other]["p_value_holm"] = round(p_h, 8)
+        results[other]["p_value_holm"] = float(p_h)
         results[other]["significant_holm_05"] = bool(p_h < 0.05)
 
     return results

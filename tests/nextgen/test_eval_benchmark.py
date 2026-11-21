@@ -184,6 +184,36 @@ def test_cliffs_delta_and_compare_reference_against_arms() -> None:
     assert family["baseline_b"]["significant_holm_05"] is False
 
 
+def test_exact_wilcoxon_n30_and_n10_preserves_full_precision_no_zero_truncation() -> None:
+    """Guard S1: exact discrete Wilcoxon p-values at n=30 (2*2^-30) must never truncate to 0.0."""
+    n30_ref = [float(i) * 0.1 for i in range(1, 31)]
+    n30_arms = {
+        "neural_dbn_meu": n30_ref,
+        **{f"comp_{k}": [v + 10.0 + k + 0.07 * idx for idx, v in enumerate(n30_ref)] for k in range(5)},
+    }
+    fam30 = compare_reference_against_arms("neural_dbn_meu", n30_arms, lower_is_better=True, n_boot=500)
+    expected_raw = 2.0 * (2.0 ** -30)
+    expected_holm = 5.0 * expected_raw
+    for comp in fam30.values():
+        assert comp["wilcoxon_method"] == "exact"
+        assert comp["p_value_raw"] > 0.0
+        assert comp["p_value_raw"] == pytest.approx(expected_raw, rel=1e-12)
+        assert comp["p_value_holm"] > 0.0
+        assert comp["p_value_holm"] == pytest.approx(expected_holm, rel=1e-12)
+
+    # Also verify exact n=10 Holm scaling (8 * 2 * 2^-10 == 0.015625 exactly, zero 8th-decimal drift)
+    n10_ref = [float(i) * 0.1 for i in range(1, 11)]
+    n10_arms = {
+        "neural_dbn_meu": n10_ref,
+        **{f"comp_{k}": [v + 20.0 + k + 0.13 * idx for idx, v in enumerate(n10_ref)] for k in range(8)},
+    }
+    fam10 = compare_reference_against_arms("neural_dbn_meu", n10_arms, lower_is_better=True, n_boot=500)
+    for comp in fam10.values():
+        assert comp["wilcoxon_method"] == "exact"
+        assert comp["p_value_raw"] == pytest.approx(2.0 * (2.0 ** -10), rel=1e-12)
+        assert comp["p_value_holm"] == pytest.approx(8.0 * 2.0 * (2.0 ** -10), rel=1e-12)
+
+
 # =============================================================================
 # 3. Episode Aggregation & Cohort SHA-256 Parity Mismatch Detection
 # =============================================================================
@@ -628,6 +658,10 @@ def test_v21_benchmark_artifacts_parity_completeness_and_trace_hashes() -> None:
 
     assert suite_a["pooled_primary_20_all_9_arms"]["n_episodes"] == 20
     assert suite_a["pooled_all_30_main_6_arms"]["n_episodes"] == 30
+    assert "0.00e+00" not in md_text, "Exact finite-sample Wilcoxon p-values must never render as 0.00e+00!"
+    for comp in suite_a["pooled_all_30_main_6_arms"]["paired_stats_vs_neural_dbn_meu"]["mean_delay_all_s"].values():
+        assert comp["p_value_raw"] == pytest.approx(2.0 * (2.0 ** -30), rel=1e-12)
+        assert comp["p_value_holm"] == pytest.approx(5.0 * 2.0 * (2.0 ** -30), rel=1e-12)
 
     # --- Suite B Verification (Zero-Shot DBN Calibration I-D3, incl. On-Policy Time-Bin NLL) ---
     suite_b = data["suite_b"]
