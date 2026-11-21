@@ -36,11 +36,24 @@ from nextgen.eval import (
     validate_zero_shot_test_spec,
     verify_arm_cohort_parity,
 )
+from nextgen.eval.benchmark import (
+    SUITE_D_6_ARMS,
+    SUITE_D_SEEDS,
+    SUITE_D_TOPOLOGY,
+    V21_SUITE_A_SCENARIOS,
+    aggregate_suite_d_metrics,
+    assert_ped_cohort_parity,
+    build_suite_a_scenarios,
+)
 from nextgen.policy import resolve_artifact_path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STAGE5_RESULTS_REL = "outputs/nextgen/eval/stage5_benchmark_results.json"
 STAGE5_MD_REL = "outputs/nextgen/eval/STAGE5_RESULTS.md"
+V21_RESULTS_REL = "outputs/nextgen/eval_v21/v21_benchmark_results.json"
+V21_MD_REL = "outputs/nextgen/eval_v21/V21_RESULTS.md"
+V21_DBN_SHA256 = "0b76ee07e3291790bc644504780c0cb2344a209603e3ee17a1d266286d5dcfb0"
+V21_POL_SHA256 = "eb4599b837d38480d05b05eab13dbd76cdb9e9556671feea414d6c85abc9b09b"
 
 
 # =============================================================================
@@ -169,6 +182,36 @@ def test_cliffs_delta_and_compare_reference_against_arms() -> None:
     assert family["baseline_b"]["p_value_raw"] == 1.0
     assert family["baseline_b"]["p_value_holm"] == 1.0
     assert family["baseline_b"]["significant_holm_05"] is False
+
+
+def test_exact_wilcoxon_n30_and_n10_preserves_full_precision_no_zero_truncation() -> None:
+    """Guard S1: exact discrete Wilcoxon p-values at n=30 (2*2^-30) must never truncate to 0.0."""
+    n30_ref = [float(i) * 0.1 for i in range(1, 31)]
+    n30_arms = {
+        "neural_dbn_meu": n30_ref,
+        **{f"comp_{k}": [v + 10.0 + k + 0.07 * idx for idx, v in enumerate(n30_ref)] for k in range(5)},
+    }
+    fam30 = compare_reference_against_arms("neural_dbn_meu", n30_arms, lower_is_better=True, n_boot=500)
+    expected_raw = 2.0 * (2.0 ** -30)
+    expected_holm = 5.0 * expected_raw
+    for comp in fam30.values():
+        assert comp["wilcoxon_method"] == "exact"
+        assert comp["p_value_raw"] > 0.0
+        assert comp["p_value_raw"] == pytest.approx(expected_raw, rel=1e-12)
+        assert comp["p_value_holm"] > 0.0
+        assert comp["p_value_holm"] == pytest.approx(expected_holm, rel=1e-12)
+
+    # Also verify exact n=10 Holm scaling (8 * 2 * 2^-10 == 0.015625 exactly, zero 8th-decimal drift)
+    n10_ref = [float(i) * 0.1 for i in range(1, 11)]
+    n10_arms = {
+        "neural_dbn_meu": n10_ref,
+        **{f"comp_{k}": [v + 20.0 + k + 0.13 * idx for idx, v in enumerate(n10_ref)] for k in range(8)},
+    }
+    fam10 = compare_reference_against_arms("neural_dbn_meu", n10_arms, lower_is_better=True, n_boot=500)
+    for comp in fam10.values():
+        assert comp["wilcoxon_method"] == "exact"
+        assert comp["p_value_raw"] == pytest.approx(2.0 * (2.0 ** -10), rel=1e-12)
+        assert comp["p_value_holm"] == pytest.approx(8.0 * 2.0 * (2.0 ** -10), rel=1e-12)
 
 
 # =============================================================================
@@ -437,3 +480,298 @@ def test_stage5_benchmark_artifacts_parity_completeness_and_trace_hashes() -> No
             assert b["summary_by_arm"][sig_arm]["total_collision_pairs"] == 0, (
                 f"Signal baseline {sig_arm} collided on {bid}!"
             )
+
+
+# =============================================================================
+# 5. V2.1 Suite D Unit Tests & End-to-End V2.1 Benchmark Artifact Verification
+# =============================================================================
+
+
+def test_v21_suite_a_builder_and_suite_d_ped_parity_and_aggregation() -> None:
+    scenarios = build_suite_a_scenarios(n_seeds_3x3=10, n_seeds_hd=10, n_seeds_4x4=10, max_time_s=420.0)
+    assert scenarios == V21_SUITE_A_SCENARIOS
+    assert [len(sc.seeds) for sc in scenarios] == [10, 10, 10]
+    assert all(sc.max_time_s == 420.0 for sc in scenarios)
+    assert scenarios[0].seeds == tuple(range(5000, 5010))
+    assert scenarios[1].seeds == tuple(range(5010, 5020))
+    assert scenarios[2].seeds == tuple(range(6000, 6010))
+    for sc in scenarios:
+        for s in sc.seeds:
+            assert validate_zero_shot_test_spec(sc.topology_name, s).split == "zero_shot_test"
+
+    psha_0 = "1" * 64
+    psha_1 = "2" * 64
+    good_ped = {
+        "neural_dbn_meu": [
+            {"episode_key": "d:seed=5000", "ped_cohort_sha256": psha_0},
+            {"episode_key": "d:seed=5001", "ped_cohort_sha256": psha_1},
+        ],
+        "signal_matched_fixed_ped": [
+            {"episode_key": "d:seed=5000", "ped_cohort_sha256": psha_0},
+            {"episode_key": "d:seed=5001", "ped_cohort_sha256": psha_1},
+        ],
+    }
+    pmap = assert_ped_cohort_parity(good_ped, expected_keys=["d:seed=5000", "d:seed=5001"])
+    assert pmap == {"d:seed=5000": psha_0, "d:seed=5001": psha_1}
+
+    bad_ped = {
+        "neural_dbn_meu": good_ped["neural_dbn_meu"],
+        "signal_matched_fixed_ped": [
+            {"episode_key": "d:seed=5000", "ped_cohort_sha256": psha_0},
+            {"episode_key": "d:seed=5001", "ped_cohort_sha256": "9" * 64},
+        ],
+    }
+    with pytest.raises(ValueError, match="Pedestrian cohort SHA-256 mismatch"):
+        assert_ped_cohort_parity(bad_ped, expected_keys=["d:seed=5000", "d:seed=5001"])
+
+    d_eps = [
+        {
+            "n_total": 52,
+            "n_completed": 52,
+            "collision_pairs": 0,
+            "collision_events": 0,
+            "min_obb_clearance_m": 0.72,
+            "mean_delay_all_s": 3.5,
+            "p95_delay_all_s": 10.0,
+            "mean_depart_delay_s": 0.0,
+            "completion_rate": 1.0,
+            "throughput_veh_per_hr": 1500.0,
+            "nonstop_rate": 0.90,
+            "mean_upstream_mod_dist_m": 62.0,
+            "max_kinematic_violation": 1.8e-12,
+            "nan_detected": False,
+            "teleport_count": 0,
+            "ped_total": 100,
+            "ped_completed": 100,
+            "ped_completion_rate": 1.0,
+            "ped_mean_wait_s": 0.55,
+            "ped_p95_wait_s": 1.10,
+            "ped_mean_crossing_delay_s": 0.60,
+            "ped_collision_pairs": 0,
+            "ped_collision_events": 0,
+            "min_ped_clearance_m": 0.65,
+        },
+        {
+            "n_total": 58,
+            "n_completed": 58,
+            "collision_pairs": 1,
+            "collision_events": 4,
+            "min_obb_clearance_m": -0.35,
+            "mean_delay_all_s": 4.5,
+            "p95_delay_all_s": 12.0,
+            "mean_depart_delay_s": 0.1,
+            "completion_rate": 1.0,
+            "throughput_veh_per_hr": 1450.0,
+            "nonstop_rate": 0.86,
+            "mean_upstream_mod_dist_m": 60.0,
+            "max_kinematic_violation": 1.8e-12,
+            "nan_detected": False,
+            "teleport_count": 0,
+            "ped_total": 104,
+            "ped_completed": 104,
+            "ped_completion_rate": 1.0,
+            "ped_mean_wait_s": 0.65,
+            "ped_p95_wait_s": 1.30,
+            "ped_mean_crossing_delay_s": 0.70,
+            "ped_collision_pairs": 2,
+            "ped_collision_events": 8,
+            "min_ped_clearance_m": -0.40,
+        },
+    ]
+    d_agg = aggregate_suite_d_metrics(d_eps)
+    assert d_agg["total_pedestrians"] == 204
+    assert d_agg["total_ped_collision_pairs"] == 2
+    assert d_agg["total_combined_collision_pairs"] == 3
+    assert d_agg["zero_ped_collision_episodes"] == 1
+    assert d_agg["zero_any_collision_episodes"] == 1
+    assert d_agg["min_ped_clearance_m"] == pytest.approx(-0.40)
+    assert d_agg["ped_mean_wait_s"] == pytest.approx(0.60)
+    assert d_agg["ped_p95_wait_s"] == pytest.approx(1.20)
+
+
+def _verify_trace_file_sha256(traces_dir: Path, tmeta: dict) -> dict:
+    tpath = traces_dir / tmeta["file_name"]
+    assert tpath.exists(), f"Missing pre-registered trace file: {tpath}"
+    assert file_sha256(tpath) == tmeta["file_sha256"]
+    t_obj = json.loads(tpath.read_text(encoding="utf-8"))
+    assert t_obj["trace_sha256"] == tmeta["trace_sha256"]
+    assert t_obj["frames_sha256"] == tmeta["frames_sha256"]
+    frames_bytes = json.dumps(t_obj["frames"], separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    assert hashlib.sha256(frames_bytes).hexdigest() == tmeta["frames_sha256"]
+    bundle = {k: v for k, v in t_obj.items() if k not in ("frames_sha256", "trace_sha256")}
+    bundle_bytes = json.dumps(bundle, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("utf-8")
+    assert hashlib.sha256(bundle_bytes).hexdigest() == tmeta["trace_sha256"]
+    return t_obj
+
+
+def test_v21_benchmark_artifacts_parity_completeness_and_trace_hashes() -> None:
+    """Verify full V2.1 `v21_benchmark_results.json`, `V21_RESULTS.md`, Suite D, and all 6 trace SHA-256s."""
+    json_p = resolve_artifact_path(V21_RESULTS_REL)
+    md_p = resolve_artifact_path(V21_MD_REL)
+    assert json_p.exists(), f"Missing V2.1 benchmark JSON: {json_p}"
+    assert md_p.exists(), f"Missing V2.1 Markdown report: {md_p}"
+    md_text = md_p.read_text(encoding="utf-8")
+    assert len(md_text) > 1000
+    assert "v2.0 (Stage 3/4) vs v2.1 Side-by-Side Comparison" in md_text
+
+    data = json.loads(json_p.read_text(encoding="utf-8"))
+    json.dumps(data, allow_nan=False)
+
+    assert data["benchmark_version"] == "v21_zero_shot_v1"
+    assert data["splits_disjoint_verified"] is True
+    assert data["execution_config"]["unified_max_time_s"] == pytest.approx(420.0)
+    assert data["models"]["dbn_checkpoint_sha256"] == V21_DBN_SHA256
+    assert data["models"]["policy_checkpoint_sha256"] == V21_POL_SHA256
+
+    # --- Suite A Verification (Full n=10 on ALL 3 Topologies, max_time_s=420.0) ---
+    suite_a = data["suite_a"]
+    scenarios = suite_a["scenarios"]
+    for sc in V21_SUITE_A_SCENARIOS:
+        assert sc.scenario_id in scenarios, f"Missing V2.1 Suite A scenario {sc.scenario_id}"
+        sc_data = scenarios[sc.scenario_id]
+        assert sc_data["split"] == "zero_shot_test"
+        assert sc_data["cohort_parity_verified"] is True
+        assert sc_data["seeds"] == list(sc.seeds)
+        assert sc_data["arms"] == list(sc.arms)
+        assert sc_data["max_time_s"] == pytest.approx(420.0)
+
+        exp_keys = [f"{sc.scenario_id}:seed={s}" for s in sc.seeds]
+        assert_arm_cohort_parity(sc_data["episodes_by_arm"], expected_keys=exp_keys)
+
+        for arm in sc.arms:
+            agg = sc_data["summary_by_arm"][arm]
+            assert agg["n_episodes"] == 10
+            assert agg["any_nan"] is False
+            assert agg["total_teleports"] == 0
+            for ep in sc_data["episodes_by_arm"][arm]:
+                assert ep["max_v_violation_mps"] <= 1e-5
+                assert ep["max_a_violation_mps2"] <= 1e-5
+                assert ep["max_friction_violation_mps2"] <= 1e-5
+            if arm != "ablation_shuffled_parents":
+                assert agg["max_kinematic_violation"] <= 1e-4
+
+        p_delay = sc_data["paired_stats_vs_neural_dbn_meu"]["mean_delay_all_s"]
+        assert set(p_delay.keys()) == {a for a in sc.arms if a != "neural_dbn_meu"}
+        for comp in p_delay.values():
+            assert 0.0 <= comp["p_value_raw"] <= comp["p_value_holm"] <= 1.0
+            assert comp["ci95_mean_delta"][0] <= comp["ci95_mean_delta"][1]
+
+    assert suite_a["pooled_primary_20_all_9_arms"]["n_episodes"] == 20
+    assert suite_a["pooled_all_30_main_6_arms"]["n_episodes"] == 30
+    assert "0.00e+00" not in md_text, "Exact finite-sample Wilcoxon p-values must never render as 0.00e+00!"
+    for comp in suite_a["pooled_all_30_main_6_arms"]["paired_stats_vs_neural_dbn_meu"]["mean_delay_all_s"].values():
+        assert comp["p_value_raw"] == pytest.approx(2.0 * (2.0 ** -30), rel=1e-12)
+        assert comp["p_value_holm"] == pytest.approx(5.0 * 2.0 * (2.0 ** -30), rel=1e-12)
+
+    # --- Suite B Verification (Zero-Shot DBN Calibration I-D3, incl. On-Policy Time-Bin NLL) ---
+    suite_b = data["suite_b"]
+    assert suite_b["topology_name"] == SUITE_B_TOPOLOGY
+    assert suite_b["seeds"] == list(SUITE_B_SEEDS)
+    expected_b_arms = {
+        "neural_dbn_full",
+        "neural_dbn_empty_edges",
+        "neural_dbn_shuffled_parents",
+        "unlearned_prior_dbn",
+        "neural_dbn_uniform_cpd",
+    }
+    assert set(suite_b["behavioral_rollout_arms"].keys()) == expected_b_arms
+    assert set(suite_b["on_policy_meu_arms"].keys()) == expected_b_arms
+    assert all(suite_b["behavioral_id3_gates"].values()), (
+        f"V2.1 Suite B behavioral I-D3 gates failed: {suite_b['behavioral_id3_gates']}"
+    )
+    assert all(suite_b["on_policy_id3_gates"].values()), (
+        f"V2.1 Suite B on-policy I-D3 gates failed: {suite_b['on_policy_id3_gates']}"
+    )
+    assert suite_b["on_policy_id3_gates"]["beats_empty_edges_time_bin_nll"] is True
+
+    # --- Suite C Verification (Real-World Municipal Flows I-R3, 4 Cities x 5 Windows) ---
+    suite_c = data["suite_c"]
+    bmarks = suite_c["benchmarks"]
+    assert set(bmarks.keys()) == set(REALWORLD_BENCHMARK_IDS)
+    for bid in REALWORLD_BENCHMARK_IDS:
+        b = bmarks[bid]
+        assert b["windows_disjoint_verified"] is True
+        assert b["cohort_parity_verified"] is True
+        assert len(b["windows_metadata"]) == 5
+        assert len({w["cohort_sha256"] for w in b["windows_metadata"]}) == 5
+        exp_keys_c = [f"{bid}:W{i}" for i in range(5)]
+        assert_arm_cohort_parity(b["episodes_by_arm"], expected_keys=exp_keys_c)
+        for arm in REALWORLD_4_ARMS:
+            agg_c = b["summary_by_arm"][arm]
+            assert agg_c["n_episodes"] == 5
+            assert agg_c["any_nan"] is False
+            assert agg_c["total_teleports"] == 0
+            for ep in b["episodes_by_arm"][arm]:
+                assert ep["max_v_violation_mps"] <= 1e-5
+                assert ep["max_a_violation_mps2"] <= 1e-5
+                assert ep["max_friction_violation_mps2"] <= 1e-5
+                assert ep["max_time_s"] == pytest.approx(420.0)
+            assert agg_c["max_kinematic_violation"] <= 1e-4
+        for sig_arm in ("signal_matched_maxpressure", "signal_matched_fixed", "signal_human_realistic"):
+            assert b["summary_by_arm"][sig_arm]["total_collision_pairs"] == 0
+
+    # --- Suite D Verification (Phase 2 Zero-Shot Pedestrians, n=10, 6 Arms, max_time_s=420.0) ---
+    suite_d = data["suite_d"]
+    assert suite_d["topology_name"] == SUITE_D_TOPOLOGY
+    assert suite_d["seeds"] == list(SUITE_D_SEEDS)
+    assert suite_d["arms"] == list(SUITE_D_6_ARMS)
+    assert suite_d["duration_s"] == pytest.approx(75.0)
+    assert suite_d["max_time_s"] == pytest.approx(420.0)
+    assert suite_d["cohort_parity_verified"] is True
+    assert suite_d["ped_cohort_parity_verified"] is True
+
+    exp_keys_d = [f"{suite_d['scenario_id']}:seed={s}" for s in SUITE_D_SEEDS]
+    assert_arm_cohort_parity(suite_d["episodes_by_arm"], expected_keys=exp_keys_d)
+    assert_ped_cohort_parity(suite_d["episodes_by_arm"], expected_keys=exp_keys_d)
+
+    for arm in SUITE_D_6_ARMS:
+        agg_d = suite_d["summary_by_arm"][arm]
+        assert agg_d["n_episodes"] == 10
+        assert agg_d["any_nan"] is False
+        assert agg_d["total_teleports"] == 0
+        assert agg_d["max_kinematic_violation"] <= 1e-4
+
+    for sig_ped in ("signal_matched_maxpressure_ped", "signal_matched_fixed_ped", "signal_human_realistic_ped"):
+        assert suite_d["summary_by_arm"][sig_ped]["total_collision_pairs"] == 0
+        assert suite_d["summary_by_arm"][sig_ped]["total_ped_collision_pairs"] == 0
+
+    for metric_k in ("mean_delay_all_s", "ped_mean_wait_s", "collision_pairs", "ped_collision_pairs"):
+        block = suite_d["paired_stats_vs_neural_dbn_meu"][metric_k]
+        assert set(block.keys()) == {a for a in SUITE_D_6_ARMS if a != "neural_dbn_meu"}
+        for comp in block.values():
+            assert 0.0 <= comp["p_value_raw"] <= comp["p_value_holm"] <= 1.0
+
+    # Verify standalone phase2_v21_n10_results.json & fig4_phase2_pedestrian_comparison_v21.png
+    arts_d = suite_d["artifacts"]
+    p2_json_p = json_p.parent / "phase2_v21_n10_results.json"
+    fig4_p = json_p.parent / "fig4_phase2_pedestrian_comparison_v21.png"
+    assert p2_json_p.exists() and file_sha256(p2_json_p) == arts_d["phase2_json_sha256"]
+    assert fig4_p.exists() and file_sha256(fig4_p) == arts_d["fig4_sha256"]
+    assert fig4_p.stat().st_size > 20_000
+
+    # --- All 6 Pre-Registered Raw Traces Verification (Bit-for-Bit SHA-256 Binding) ---
+    traces = data["traces"]
+    expected_trace_keys = set(PREREGISTERED_TRACE_ARMS) | {
+        "phase2_neural_dbn_meu",
+        "realworld_berlin_doerpfeldstr_W0_neural_dbn_meu",
+    }
+    assert set(traces.keys()) == expected_trace_keys
+    traces_dir = json_p.parent / "traces"
+
+    p1_cohorts: set[str] = set()
+    for arm in PREREGISTERED_TRACE_ARMS:
+        tmeta = traces[arm]
+        assert tmeta["scenario_id"] == PREREGISTERED_TRACE_SCENARIO
+        assert tmeta["seed"] == PREREGISTERED_TRACE_SEED
+        t_obj = _verify_trace_file_sha256(traces_dir, tmeta)
+        p1_cohorts.add(t_obj["cohort_sha256"])
+    assert len(p1_cohorts) == 1, "Pre-registered Phase 1 seed=5000 traces must share identical cohort_sha256!"
+
+    p2_trace_obj = _verify_trace_file_sha256(traces_dir, traces["phase2_neural_dbn_meu"])
+    assert p2_trace_obj["seed"] == PREREGISTERED_TRACE_SEED
+    assert "ped_cohort_sha256" in p2_trace_obj
+
+    rw_trace_obj = _verify_trace_file_sha256(traces_dir, traces["realworld_berlin_doerpfeldstr_W0_neural_dbn_meu"])
+    assert traces["realworld_berlin_doerpfeldstr_W0_neural_dbn_meu"]["benchmark_id"] == "berlin_doerpfeldstr"
+    assert traces["realworld_berlin_doerpfeldstr_W0_neural_dbn_meu"]["window_index"] == 0
+    assert rw_trace_obj["cohort_sha256"] == bmarks["berlin_doerpfeldstr"]["windows_metadata"][0]["cohort_sha256"]
