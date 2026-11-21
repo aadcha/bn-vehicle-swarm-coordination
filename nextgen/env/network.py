@@ -822,12 +822,13 @@ def build_grid_network(
     block_lengths_x: float | Sequence[float] = 120.0,
     block_lengths_y: float | Sequence[float] = 120.0,
     *,
+    lanes_per_direction: int = 1,
     lane_width: float = 3.5,
     speed_limit: float | tuple[float, float] | Mapping[Any, float] | Callable[[str, int], float] = 13.89,
     name: str | None = None,
     fringe_length: float = 90.0,
-    junction_half_size: float = 9.0,
-    signal_style: SignalStyle = "split",
+    junction_half_size: float | None = None,
+    signal_style: SignalStyle | None = None,
     green_s: float = 14.0,
     yellow_s: float = 3.0,
     all_red_s: float = 1.0,
@@ -836,19 +837,38 @@ def build_grid_network(
 ) -> RoadNetwork:
     """Build a clean right-hand-traffic procedural `rows x cols` urban grid network.
 
-    Supports arbitrary `1x1`, `2x2`, `2x3`, `3x3`, `4x4`, asymmetric block lengths,
-    and mixed speed limits. Opposing lanes are strictly separated by `lane_width`
-    (`3.5 m > 1.85 m` vehicle width), while turns and cross-traffic follow smooth cubic
-    Bezier arcs with exact precomputed unshrunk 2D swept-OBB conflict zones.
+    Supports arbitrary `1x1`, `1x2`, `2x2`, `2x3`, `3x3`, `4x4`, `lanes_per_direction >= 1`,
+    asymmetric block lengths, and mixed speed limits. Parallel and opposing lanes are
+    strictly separated by `lane_width` (`3.5 m > 1.85 m` vehicle width), while turns and
+    cross-traffic follow smooth cubic Bezier arcs with exact precomputed unshrunk 2D
+    swept-OBB conflict zones. For `lanes_per_direction >= 2`, lane index `0` is the
+    rightmost (curb) lane (`S`/`R`), lane index `lanes_per_direction - 1` is the leftmost
+    (inner) lane (`S`/`L`), and any middle lanes carry straight (`S`) movements.
     Generates valid coordinated NEMA fixed-time signal plans (`3.0 s` yellow + `1.0 s`
-    all-red clearance) and 4 crosswalk slots per intersection.
+    all-red clearance) and 4 full-roadway crosswalk slots per intersection.
     """
+    n_lanes = int(lanes_per_direction)
     if rows < 1 or cols < 1:
         raise ValueError(f"Grid requires rows >= 1 and cols >= 1, got ({rows}, {cols}).")
+    if n_lanes < 1:
+        raise ValueError(f"lanes_per_direction must be >= 1, got {lanes_per_direction}.")
     if lane_width <= vehicle_width_m + 0.2:
         raise ValueError(f"lane_width {lane_width}m must exceed vehicle_width {vehicle_width_m}m.")
-    if junction_half_size < lane_width + 2.0:
-        raise ValueError(f"junction_half_size {junction_half_size}m too small for lane_width {lane_width}m.")
+
+    eff_j_half = (
+        float(junction_half_size)
+        if junction_half_size is not None
+        else (9.0 if n_lanes == 1 else float(n_lanes) * float(lane_width) + 5.0)
+    )
+    min_j_half = float(n_lanes) * float(lane_width) + 2.0
+    if eff_j_half < min_j_half:
+        raise ValueError(
+            f"junction_half_size {eff_j_half}m too small for {n_lanes} lane(s)/dir x lane_width {lane_width}m "
+            f"(minimum {min_j_half:.2f}m)."
+        )
+    eff_signal_style: SignalStyle = (
+        signal_style if signal_style is not None else ("split" if n_lanes == 1 else "nema_protected")
+    )
 
     bx = _resolve_block_lengths(block_lengths_x, cols - 1)
     by = _resolve_block_lengths(block_lengths_y, rows - 1)
@@ -883,7 +903,7 @@ def build_grid_network(
         is_real_inter[f"N_{c}"] = False
 
     half_lw = 0.5 * float(lane_width)
-    j_setback = float(junction_half_size)
+    j_setback = float(eff_j_half)
 
     lanes: dict[str, ApproachLane] = {}
     entry_lane_ids: list[str] = []
@@ -902,29 +922,33 @@ def build_grid_network(
         if s1 - s0 < 5.0:
             raise ValueError(f"Road segment {u}->{v} too short ({s1 - s0:.2f}m) after junction setback.")
 
-        p0 = (ux + s0 * tx + half_lw * rx, uy + s0 * ty + half_lw * ry)
-        p1 = (ux + s1 * tx + half_lw * rx, uy + s1 * ty + half_lw * ry)
         edge_id = f"{u}_to_{v}"
-        lane_id = f"{edge_id}_0"
         is_ent = not is_real_inter[u]
         is_ext = not is_real_inter[v]
-        path = PolylinePath.from_points([p0, p1], resample_ds=0.5, smooth=False)
-        lanes[lane_id] = ApproachLane(
-            lane_id=lane_id,
-            edge_id=edge_id,
-            from_junction=u,
-            to_junction=v,
-            lane_index=0,
-            width_m=float(lane_width),
-            speed_limit_mps=float(spd),
-            path=path,
-            is_entry=is_ent,
-            is_exit=is_ext,
-        )
-        if is_ent:
-            entry_lane_ids.append(lane_id)
-        if is_ext:
-            exit_lane_ids.append(lane_id)
+        for lane_idx in range(n_lanes):
+            # lane_idx=0 is rightmost/curb lane; lane_idx=n_lanes-1 is leftmost/inner lane.
+            # When n_lanes==1, lat_off == half_lw identically (bit-for-bit backward compatible).
+            lat_off = half_lw if n_lanes == 1 else (float(n_lanes) - 0.5 - float(lane_idx)) * float(lane_width)
+            p0 = (ux + s0 * tx + lat_off * rx, uy + s0 * ty + lat_off * ry)
+            p1 = (ux + s1 * tx + lat_off * rx, uy + s1 * ty + lat_off * ry)
+            lane_id = f"{edge_id}_{lane_idx}"
+            path = PolylinePath.from_points([p0, p1], resample_ds=0.5, smooth=False)
+            lanes[lane_id] = ApproachLane(
+                lane_id=lane_id,
+                edge_id=edge_id,
+                from_junction=u,
+                to_junction=v,
+                lane_index=lane_idx,
+                width_m=float(lane_width),
+                speed_limit_mps=float(spd),
+                path=path,
+                is_entry=is_ent,
+                is_exit=is_ext,
+            )
+            if is_ent:
+                entry_lane_ids.append(lane_id)
+            if is_ext:
+                exit_lane_ids.append(lane_id)
 
     # Horizontal bidirectional links (row by row)
     for r in range(rows):
@@ -990,6 +1014,19 @@ def build_grid_network(
                 turn = _classify_turn(t0, t1)
                 if turn == "U":
                     continue
+                if n_lanes >= 2:
+                    # Multi-lane lane-discipline movements:
+                    # - Straight: lane-preserving (no mid-box lane weave)
+                    # - Right turn: rightmost/outer lane (0) -> rightmost/outer lane (0)
+                    # - Left turn: leftmost/inner lane (n_lanes-1) -> leftmost/inner lane (n_lanes-1)
+                    if turn == "S" and in_l.lane_index != out_l.lane_index:
+                        continue
+                    if turn == "R" and not (in_l.lane_index == 0 and out_l.lane_index == 0):
+                        continue
+                    if turn == "L" and not (
+                        in_l.lane_index == n_lanes - 1 and out_l.lane_index == n_lanes - 1
+                    ):
+                        continue
                 bez_pts = cubic_bezier_polyline(p0, t0, p1, t1, n_samples=41)
                 mov_path = PolylinePath.from_points(bez_pts, resample_ds=0.20, smooth=False)
                 mid = f"{in_l.lane_id}->{out_l.lane_id}"
@@ -1022,17 +1059,17 @@ def build_grid_network(
             nid,
             j_movs,
             conflicts,
-            style=signal_style,
+            style=eff_signal_style,
             green_s=green_s,
             yellow_s=yellow_s,
             all_red_s=all_red_s,
             offset_s=travel_offset,
         )
 
-        # 4 standard crosswalks positioned right inside stop-lines (ready for Phase 2)
+        # 4 standard crosswalks positioned right inside stop-lines spanning the full roadway width
         jx, jy = xy
         cw_off = j_setback - 1.5
-        cw_half_span = float(lane_width) + 0.5
+        cw_half_span = float(lane_width) + 0.5 if n_lanes == 1 else float(n_lanes) * float(lane_width) + 0.5
         crosswalks = (
             Crosswalk(f"{nid}_cw_W", nid, (jx - cw_off, jy - cw_half_span), (jx - cw_off, jy + cw_half_span), 3.0),
             Crosswalk(f"{nid}_cw_E", nid, (jx + cw_off, jy - cw_half_span), (jx + cw_off, jy + cw_half_span), 3.0),
