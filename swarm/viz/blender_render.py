@@ -36,6 +36,9 @@ CameraPreset = Literal[
     "intersection_overhead_angle",
     "street_chase_weave",
     "city_hero_orbit",
+    "cinematic_approach_weave",
+    "city_corridor_overview",
+    "split_screen_twin",
 ]
 
 TimeOfDayPreset = Literal[
@@ -50,6 +53,9 @@ VALID_RENDER_CAMERAS: tuple[str, ...] = (
     "intersection_overhead_angle",
     "street_chase_weave",
     "city_hero_orbit",
+    "cinematic_approach_weave",
+    "city_corridor_overview",
+    "split_screen_twin",
 )
 
 VALID_TIME_OF_DAY: tuple[str, ...] = (
@@ -590,25 +596,27 @@ def _ribbon_quad_strip(
 # ==============================================================================
 
 _AV_PAINT_PALETTE: tuple[tuple[float, float, float], ...] = (
-    (0.640, 0.655, 0.680),  # Glacier Pearl White
-    (0.020, 0.024, 0.032),  # Obsidian Black Metallic
-    (0.310, 0.330, 0.365),  # Iridium Liquid Silver
-    (0.025, 0.068, 0.175),  # Deep Midnight Sapphire
-    (0.105, 0.120, 0.145),  # Mineral Graphite Grey
-    (0.055, 0.125, 0.210),  # Sierra Slate Blue Metallic
-    (0.245, 0.026, 0.032),  # Carmine Red Metallic
-    (0.285, 0.270, 0.240),  # Warm Titanium Quartz
-    (0.028, 0.085, 0.062),  # Emerald Pine Metallic
+    (0.720, 0.735, 0.760),  # Glacier Pearl White
+    (0.022, 0.026, 0.036),  # Obsidian Black Metallic
+    (0.390, 0.415, 0.455),  # Iridium Liquid Silver
+    (0.028, 0.098, 0.275),  # Deep Electric Sapphire
+    (0.135, 0.155, 0.185),  # Mineral Graphite Metallic
+    (0.068, 0.185, 0.305),  # Coastal Slate Blue Metallic
+    (0.355, 0.030, 0.036),  # Carmine Ruby Metallic
+    (0.370, 0.335, 0.270),  # Warm Champagne Quartz
+    (0.032, 0.145, 0.095),  # Emerald Pine Metallic
+    (0.310, 0.115, 0.048),  # Sunset Copper Bronze
 )
 
 _HUMAN_PAINT_PALETTE: tuple[tuple[float, float, float], ...] = (
-    (0.585, 0.595, 0.610),  # Alpine White
-    (0.026, 0.029, 0.035),  # Jet Black Metallic
-    (0.275, 0.028, 0.030),  # Crimson Burgundy Metallic
-    (0.032, 0.075, 0.165),  # Atlantic Navy
-    (0.185, 0.195, 0.212),  # Dolomite Silver Grey
-    (0.320, 0.288, 0.235),  # Champagne Sandstone
-    (0.032, 0.098, 0.058),  # British Racing Green
+    (0.675, 0.688, 0.705),  # Alpine Pearl White
+    (0.028, 0.032, 0.040),  # Jet Black Metallic
+    (0.365, 0.032, 0.034),  # Crimson Burgundy Metallic
+    (0.038, 0.105, 0.245),  # Atlantic Navy Metallic
+    (0.265, 0.280, 0.305),  # Dolomite Liquid Silver
+    (0.415, 0.365, 0.285),  # Champagne Sandstone
+    (0.036, 0.148, 0.088),  # British Racing Green
+    (0.295, 0.110, 0.045),  # Burnt Terracotta Metallic
 )
 
 
@@ -686,9 +694,9 @@ def _run_inside_blender(
     # 2. Build physically-based procedural PBR material library
     mats = _build_material_library(bpy, is_wet=is_wet, time_of_day=config.time_of_day)
 
-    # 3. Configure physical Nishita sky, sharp 0.53 deg sun shadow lamp, and FOG_GLOW glare
+    # 3. Configure physical Nishita sky, golden-hour directional sun, mist aerial perspective, and FOG_GLOW glare
     _setup_world_sky_and_sun(bpy, scene, config.time_of_day, is_wet=is_wet)
-    _setup_compositor(bpy, scene)
+    _setup_compositor(bpy, scene, time_of_day=config.time_of_day)
 
     root_col = scene.collection
     col_city = bpy.data.collections.new("CityEnvironment")
@@ -931,8 +939,11 @@ def _configure_cycles_metal(scene: Any, config: BlenderRenderConfig) -> dict[str
     scene.view_settings.look = "AgX - Medium High Contrast"
     if config.time_of_day == "dusk_twilight":
         scene.view_settings.exposure = 0.42
+    elif config.time_of_day == "crisp_daylight":
+        scene.view_settings.exposure = 0.08
     else:
-        scene.view_settings.exposure = 0.16
+        # Balanced golden-hour exposure: gleaming highlights + rich luminous shadow detail
+        scene.view_settings.exposure = 0.05
 
     # Subtle Cycles motion blur (0.28 shutter) for cinematic temporal smoothness
     scene.render.use_motion_blur = bool(config.motion_blur)
@@ -951,12 +962,16 @@ def _configure_cycles_metal(scene: Any, config: BlenderRenderConfig) -> dict[str
     if hasattr(cycles, "denoising_prefilter"):
         cycles.denoising_prefilter = "ACCURATE"
 
-    cycles.max_bounces = int(config.max_bounces)
-    cycles.diffuse_bounces = min(3, int(config.max_bounces))
-    cycles.glossy_bounces = min(4, int(config.max_bounces))
-    cycles.transmission_bounces = min(6, int(config.max_bounces))
-    cycles.transparent_max_bounces = 6
+    cycles.max_bounces = max(6, int(config.max_bounces))
+    cycles.diffuse_bounces = min(4, int(cycles.max_bounces))
+    cycles.glossy_bounces = min(4, int(cycles.max_bounces))
+    cycles.transmission_bounces = min(6, int(cycles.max_bounces))
+    cycles.transparent_max_bounces = 8
     cycles.sample_clamp_indirect = 10.0
+
+    # Enable zero-overhead Cycles Mist Pass for subtle golden-hour atmospheric aerial perspective
+    if scene.view_layers:
+        scene.view_layers[0].use_pass_mist = True
 
     active_devices: list[str] = []
     backend_used = "CPU"
@@ -1154,29 +1169,29 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
         links.new(mul_wm.outputs["Value"], wear_mix.inputs[2])
 
         ramp_col = nodes.new("ShaderNodeValToRGB")
-        ramp_col.color_ramp.elements[0].position = 0.28
-        ramp_col.color_ramp.elements[0].color = (0.015, 0.016, 0.019, 1.0)
+        ramp_col.color_ramp.elements[0].position = 0.24
+        ramp_col.color_ramp.elements[0].color = (0.022, 0.024, 0.028, 1.0)
         mid_asp = ramp_col.color_ramp.elements.new(0.52)
-        mid_asp.color = (0.046, 0.048, 0.053, 1.0)
-        ramp_col.color_ramp.elements[2].position = 0.76
-        ramp_col.color_ramp.elements[2].color = (0.118, 0.120, 0.128, 1.0)
+        mid_asp.color = (0.056, 0.058, 0.064, 1.0)
+        ramp_col.color_ramp.elements[2].position = 0.78
+        ramp_col.color_ramp.elements[2].color = (0.125, 0.128, 0.136, 1.0)
         links.new(wear_mix.outputs["Value"], ramp_col.inputs["Fac"])
         links.new(ramp_col.outputs["Color"], bsdf_a.inputs["Base Color"])
 
         ramp_rough = nodes.new("ShaderNodeValToRGB")
-        ramp_rough.color_ramp.elements[0].position = 0.28
+        ramp_rough.color_ramp.elements[0].position = 0.26
         ramp_rough.color_ramp.elements[0].color = (0.34, 0.34, 0.34, 1.0)
         mid_rgh = ramp_rough.color_ramp.elements.new(0.54)
-        mid_rgh.color = (0.60, 0.60, 0.60, 1.0)
-        ramp_rough.color_ramp.elements[2].position = 0.78
-        ramp_rough.color_ramp.elements[2].color = (0.86, 0.86, 0.86, 1.0)
+        mid_rgh.color = (0.56, 0.56, 0.56, 1.0)
+        ramp_rough.color_ramp.elements[2].position = 0.80
+        ramp_rough.color_ramp.elements[2].color = (0.80, 0.80, 0.80, 1.0)
         links.new(puddle_blend.outputs["Value"], ramp_rough.inputs["Fac"])
         links.new(ramp_rough.outputs["Color"], bsdf_a.inputs["Roughness"])
-        _set_input(bsdf_a, "Specular IOR Level", 0.42)
+        _set_input(bsdf_a, "Specular IOR Level", 0.48)
 
         bump_a = nodes.new("ShaderNodeBump")
-        _set_input(bump_a, "Strength", 0.78)
-        _set_input(bump_a, "Distance", 0.032)
+        _set_input(bump_a, "Strength", 0.72)
+        _set_input(bump_a, "Distance", 0.028)
         links.new(mix_grit.outputs["Value"], bump_a.inputs["Height"])
         links.new(bump_a.outputs["Normal"], bsdf_a.inputs["Normal"])
 
@@ -1195,13 +1210,13 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
     grad_w.color_ramp.elements[0].position = 0.0
     grad_w.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
     mid_el = grad_w.color_ramp.elements.new(0.31)
-    mid_el.color = (0.30, 0.30, 0.30, 1.0)
+    mid_el.color = (0.40, 0.40, 0.40, 1.0)
     grad_w.color_ramp.elements[2].position = 0.62
     grad_w.color_ramp.elements[2].color = (0.0, 0.0, 0.0, 1.0)
     nt_w.links.new(sep_w.outputs["X"], grad_w.inputs["Fac"])
-    _set_input(b_w, "Base Color", (0.014, 0.015, 0.018, 1.0))
-    _set_input(b_w, "Roughness", 0.36 if not is_wet else 0.12)
-    _set_input(b_w, "Specular IOR Level", 0.44)
+    _set_input(b_w, "Base Color", (0.015, 0.016, 0.020, 1.0))
+    _set_input(b_w, "Roughness", 0.28 if not is_wet else 0.10)
+    _set_input(b_w, "Specular IOR Level", 0.52)
     nt_w.links.new(grad_w.outputs["Color"], b_w.inputs["Alpha"])
     mats["tire_wear"] = m_wear
 
@@ -1244,11 +1259,11 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
     _set_input(b_mh, "Roughness", 0.44 if not is_wet else 0.22)
     mats["manhole_iron"] = m_manhole
 
-    # 3. Weathered Thermoplastic Road Markings (organic asphalt bleed-through + tire-scuff wear breakup!)
+    # 3. High-Contrast Weathered Thermoplastic Road Markings (crisp crosswalks, arrows, centerlines)
     for key, col_lo, col_hi in (
-        ("paint_white", (0.24, 0.25, 0.26, 1.0), (0.84, 0.85, 0.82, 1.0)),
-        ("paint_yellow", (0.28, 0.18, 0.03, 1.0), (0.86, 0.56, 0.04, 1.0)),
-        ("paint_tactile_ada", (0.68, 0.46, 0.04, 1.0), (0.86, 0.60, 0.05, 1.0)),
+        ("paint_white", (0.50, 0.51, 0.52, 1.0), (0.93, 0.93, 0.91, 1.0)),
+        ("paint_yellow", (0.54, 0.34, 0.04, 1.0), (0.93, 0.62, 0.05, 1.0)),
+        ("paint_tactile_ada", (0.72, 0.48, 0.04, 1.0), (0.90, 0.64, 0.06, 1.0)),
     ):
         mp = bpy.data.materials.new(f"Mat_{key}")
         mp.use_nodes = True
@@ -1444,11 +1459,11 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
         links_mw.new(bmp_mw.outputs["Normal"], b_mw.inputs["Normal"])
         mats[f"wall_{st_name}"] = mw
 
-    # 5b. Recessed Architectural Window Glazing Shader (Reflective Low-E Float Glass + Subtle Horizontal Interior Depth!)
+    # 5b. Recessed Architectural Window Glazing Shader (Crisp Specular Float Glass + Organic Room Glow, Zero Shutter Stripes!)
     for gl_key, tint_col, met_gl in (
-        ("window_glass_cool", (0.015, 0.028, 0.045, 1.0), 0.18),
-        ("window_glass_bronze", (0.032, 0.026, 0.019, 1.0), 0.22),
-        ("storefront_glass", (0.022, 0.032, 0.038, 1.0), 0.12),
+        ("window_glass_cool", (0.012, 0.024, 0.042, 1.0), 0.24),
+        ("window_glass_bronze", (0.030, 0.024, 0.016, 1.0), 0.28),
+        ("storefront_glass", (0.018, 0.028, 0.036, 1.0), 0.16),
     ):
         mg = bpy.data.materials.new(f"Mat_{gl_key}")
         mg.use_nodes = True
@@ -1457,55 +1472,63 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
         tc_gl = nt_gl.nodes.new("ShaderNodeTexCoord")
         uv_gl = nt_gl.nodes.new("ShaderNodeUVMap")
 
-        # Subtle UV-aligned horizontal office/retail ceiling plenum strips modulated by soft room noise (zero Voronoi shards!)
-        wv_flr = nt_gl.nodes.new("ShaderNodeTexWave")
-        wv_flr.wave_type = "BANDS"
-        wv_flr.bands_direction = "Y"
-        _set_input(wv_flr, "Scale", 1.15)
-        nt_gl.links.new(uv_gl.outputs["UV"], wv_flr.inputs["Vector"])
+        # Per-room architectural interior variation (large bay cells, zero horizontal Venetian-blind banding!)
+        brk_rm = nt_gl.nodes.new("ShaderNodeTexBrick")
+        brk_rm.offset = 0.0
+        _set_input(brk_rm, "Scale", 1.0)
+        _set_input(brk_rm, "Brick Width", 2.85)
+        _set_input(brk_rm, "Row Height", 3.65)
+        _set_input(brk_rm, "Mortar Size", 0.035)
+        _set_input(brk_rm, "Mortar Smooth", 0.08)
+        _set_input(brk_rm, "Color1", (0.08, 0.08, 0.08, 1.0))
+        _set_input(brk_rm, "Color2", (0.95, 0.95, 0.95, 1.0))
+        _set_input(brk_rm, "Mortar", (0.02, 0.02, 0.02, 1.0))
+        _set_input(brk_rm, "Bias", -0.25 if gl_key != "storefront_glass" else 0.15)
+        nt_gl.links.new(uv_gl.outputs["UV"], brk_rm.inputs["Vector"])
 
         ns_rm = nt_gl.nodes.new("ShaderNodeTexNoise")
-        _set_input(ns_rm, "Scale", 0.18)
+        _set_input(ns_rm, "Scale", 0.22)
         _set_input(ns_rm, "Detail", 3.0)
         nt_gl.links.new(tc_gl.outputs["Object"], ns_rm.inputs["Vector"])
 
         mul_rm = nt_gl.nodes.new("ShaderNodeMath")
         mul_rm.operation = "MULTIPLY"
-        nt_gl.links.new(wv_flr.outputs["Fac"], mul_rm.inputs[0])
+        nt_gl.links.new(brk_rm.outputs["Color"], mul_rm.inputs[0])
         nt_gl.links.new(ns_rm.outputs["Fac"], mul_rm.inputs[1])
 
         rmp_int = nt_gl.nodes.new("ShaderNodeValToRGB")
-        rmp_int.color_ramp.elements[0].position = 0.32
+        rmp_int.color_ramp.elements[0].position = 0.34
         rmp_int.color_ramp.elements[0].color = tint_col
-        rmp_int.color_ramp.elements[1].position = 0.78
+        rmp_int.color_ramp.elements[1].position = 0.72
         if gl_key == "storefront_glass":
-            warm_room = (0.86, 0.56, 0.26, 1.0)
+            warm_room = (0.76, 0.48, 0.22, 1.0)
         else:
-            warm_room = (0.22, 0.16, 0.10, 1.0) if not is_dusk else (0.72, 0.50, 0.25, 1.0)
+            warm_room = (0.28, 0.21, 0.13, 1.0) if not is_dusk else (0.78, 0.54, 0.26, 1.0)
         rmp_int.color_ramp.elements[1].color = warm_room
         nt_gl.links.new(mul_rm.outputs["Value"], rmp_int.inputs["Fac"])
         nt_gl.links.new(rmp_int.outputs["Color"], b_wg.inputs["Base Color"])
 
         _set_input(b_wg, "Metallic", met_gl)
-        _set_input(b_wg, "Roughness", 0.018)
+        _set_input(b_wg, "Roughness", 0.015)
         _set_input(b_wg, "IOR", 1.52)
+        _set_input(b_wg, "Specular IOR Level", 0.65)
         _set_input(b_wg, "Coat Weight", 1.0)
-        _set_input(b_wg, "Coat Roughness", 0.008)
+        _set_input(b_wg, "Coat Roughness", 0.006)
         if is_dusk:
-            _set_input(b_wg, "Emission Strength", 0.55)
+            _set_input(b_wg, "Emission Strength", 0.65)
             nt_gl.links.new(rmp_int.outputs["Color"], b_wg.inputs["Emission Color"])
         else:
-            _set_input(b_wg, "Emission Strength", 0.09 if gl_key != "storefront_glass" else 0.42)
+            _set_input(b_wg, "Emission Strength", 0.14 if gl_key != "storefront_glass" else 0.58)
             nt_gl.links.new(rmp_int.outputs["Color"], b_wg.inputs["Emission Color"])
 
-        # Real float-glass slight thermal panel bow (~0.15 deg micro-waviness across skyscraper glass panes!)
+        # Subtle real float-glass panel thermal wave (~0.1 deg realistic building sky reflection ripple)
         ns_bow = nt_gl.nodes.new("ShaderNodeTexNoise")
-        _set_input(ns_bow, "Scale", 0.42)
+        _set_input(ns_bow, "Scale", 0.35)
         _set_input(ns_bow, "Detail", 2.0)
         nt_gl.links.new(tc_gl.outputs["Object"], ns_bow.inputs["Vector"])
         bmp_bow = nt_gl.nodes.new("ShaderNodeBump")
-        _set_input(bmp_bow, "Strength", 0.018)
-        _set_input(bmp_bow, "Distance", 0.015)
+        _set_input(bmp_bow, "Strength", 0.014)
+        _set_input(bmp_bow, "Distance", 0.012)
         nt_gl.links.new(ns_bow.outputs["Fac"], bmp_bow.inputs["Height"])
         nt_gl.links.new(bmp_bow.outputs["Normal"], b_wg.inputs["Normal"])
         mats[gl_key] = mg
@@ -1698,26 +1721,35 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
 
     ramp_l = nt_l.nodes.new("ShaderNodeValToRGB")
     ramp_l.color_ramp.elements[0].position = 0.14
-    ramp_l.color_ramp.elements[0].color = (0.016, 0.048, 0.014, 1.0)
-    mid_lf = ramp_l.color_ramp.elements.new(0.55)
-    mid_lf.color = (0.042, 0.105, 0.025, 1.0)
-    ramp_l.color_ramp.elements[2].position = 0.88
-    ramp_l.color_ramp.elements[2].color = (0.092, 0.158, 0.032, 1.0)
+    ramp_l.color_ramp.elements[0].color = (0.018, 0.062, 0.016, 1.0)
+    mid_lf = ramp_l.color_ramp.elements.new(0.52)
+    mid_lf.color = (0.056, 0.142, 0.028, 1.0)
+    ramp_l.color_ramp.elements[2].position = 0.86
+    ramp_l.color_ramp.elements[2].color = (0.145, 0.210, 0.036, 1.0)
     nt_l.links.new(leaf_mix.outputs["Value"], ramp_l.inputs["Fac"])
     nt_l.links.new(ramp_l.outputs["Color"], b_lf.inputs["Base Color"])
 
     bmp_l = nt_l.nodes.new("ShaderNodeBump")
-    _set_input(bmp_l, "Strength", 0.48)
-    _set_input(bmp_l, "Distance", 0.016)
+    _set_input(bmp_l, "Strength", 0.52)
+    _set_input(bmp_l, "Distance", 0.018)
     nt_l.links.new(vor_l.outputs["Distance"], bmp_l.inputs["Height"])
     nt_l.links.new(bmp_l.outputs["Normal"], b_lf.inputs["Normal"])
-    _set_input(b_lf, "Roughness", 0.62 if not is_wet else 0.36)
-    _set_input(b_lf, "Specular IOR Level", 0.25)
-    _set_input(b_lf, "Subsurface Weight", 0.36)
-    _set_input(b_lf, "Subsurface Scale", 0.05)
-    _set_input(b_lf, "Subsurface Radius", (0.78, 1.0, 0.28))
-    _set_input(b_lf, "Sheen Weight", 0.20)
+    _set_input(b_lf, "Roughness", 0.58 if not is_wet else 0.34)
+    _set_input(b_lf, "Specular IOR Level", 0.28)
+    _set_input(b_lf, "Subsurface Weight", 0.42)
+    _set_input(b_lf, "Subsurface Scale", 0.055)
+    _set_input(b_lf, "Subsurface Radius", (0.82, 1.0, 0.28))
+    _set_input(b_lf, "Sheen Weight", 0.22)
     mats["foliage"] = m_leaf
+
+    # Warm Teak Park Bench Slats
+    m_bench_wood = bpy.data.materials.new("Mat_ParkBenchTeak")
+    m_bench_wood.use_nodes = True
+    b_bw = m_bench_wood.node_tree.nodes.get("Principled BSDF")
+    _set_input(b_bw, "Base Color", (0.28, 0.14, 0.06, 1.0))
+    _set_input(b_bw, "Roughness", 0.64)
+    _set_input(b_bw, "Specular IOR Level", 0.30)
+    mats["bench_wood"] = m_bench_wood
 
     m_pole = bpy.data.materials.new("Mat_DarkSteel")
     m_pole.use_nodes = True
@@ -1739,9 +1771,9 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
     m_lamp_led = bpy.data.materials.new("Mat_StreetlampLED")
     m_lamp_led.use_nodes = True
     b_ll = m_lamp_led.node_tree.nodes.get("Principled BSDF")
-    _set_input(b_ll, "Base Color", (1.0, 0.92, 0.78, 1.0))
-    _set_input(b_ll, "Emission Color", (1.0, 0.88, 0.68, 1.0))
-    _set_input(b_ll, "Emission Strength", 18.0 if is_dusk else 2.5)
+    _set_input(b_ll, "Base Color", (1.0, 0.90, 0.72, 1.0))
+    _set_input(b_ll, "Emission Color", (1.0, 0.84, 0.56, 1.0))
+    _set_input(b_ll, "Emission Strength", 22.0 if is_dusk else 8.5)
     mats["lamp_led"] = m_lamp_led
 
     # 7. Dual-Layer Metallic Flake Automotive Clearcoat Paint + Refractive Glass + Interior Cabin
@@ -1752,35 +1784,35 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
     oi_cp = nt_cp.nodes.new("ShaderNodeObjectInfo")
     tc_cp = nt_cp.nodes.new("ShaderNodeTexCoord")
     vor_flk = nt_cp.nodes.new("ShaderNodeTexVoronoi")
-    _set_input(vor_flk, "Scale", 520.0)
+    _set_input(vor_flk, "Scale", 560.0)
     _set_input(vor_flk, "Randomness", 1.0)
     nt_cp.links.new(tc_cp.outputs["Object"], vor_flk.inputs["Vector"])
     bmp_flk = nt_cp.nodes.new("ShaderNodeBump")
-    _set_input(bmp_flk, "Strength", 0.035)
+    _set_input(bmp_flk, "Strength", 0.042)
     _set_input(bmp_flk, "Distance", 0.002)
     nt_cp.links.new(vor_flk.outputs["Distance"], bmp_flk.inputs["Height"])
     nt_cp.links.new(bmp_flk.outputs["Normal"], b_cp.inputs["Normal"])
     nt_cp.links.new(oi_cp.outputs["Color"], b_cp.inputs["Base Color"])
-    _set_input(b_cp, "Metallic", 0.66)
-    _set_input(b_cp, "Roughness", 0.24)
-    _set_input(b_cp, "Specular IOR Level", 0.50)
-    _set_input(b_cp, "Coat Weight", 1.0)
-    _set_input(b_cp, "Coat Roughness", 0.025)
-    _set_input(b_cp, "Coat IOR", 1.50)
+    _set_input(b_cp, "Metallic", 0.72)
+    _set_input(b_cp, "Roughness", 0.20)
+    _set_input(b_cp, "Specular IOR Level", 0.55)
+    _set_input(b_cp, "Coat Weight", 0.88)
+    _set_input(b_cp, "Coat Roughness", 0.018)
+    _set_input(b_cp, "Coat IOR", 1.52)
     mats["car_paint"] = m_car_paint
 
     # Refractive/Reflective Dark Smoked Automotive Windshield & Side Safety Glass
     m_glass = bpy.data.materials.new("Mat_AutomotiveGlass")
     m_glass.use_nodes = True
     b_gl = m_glass.node_tree.nodes.get("Principled BSDF")
-    _set_input(b_gl, "Base Color", (0.006, 0.009, 0.014, 1.0))
-    _set_input(b_gl, "Metallic", 0.05)
-    _set_input(b_gl, "Roughness", 0.014)
-    _set_input(b_gl, "Specular IOR Level", 0.55)
+    _set_input(b_gl, "Base Color", (0.008, 0.014, 0.022, 1.0))
+    _set_input(b_gl, "Metallic", 0.10)
+    _set_input(b_gl, "Roughness", 0.012)
+    _set_input(b_gl, "Specular IOR Level", 0.64)
     _set_input(b_gl, "IOR", 1.52)
     _set_input(b_gl, "Transmission Weight", 0.0)
-    _set_input(b_gl, "Coat Weight", 0.72)
-    _set_input(b_gl, "Coat Roughness", 0.008)
+    _set_input(b_gl, "Coat Weight", 0.90)
+    _set_input(b_gl, "Coat Roughness", 0.006)
     mats["cabin_glass"] = m_glass
 
     # Interior Automotive Cabin Upholstery (Deep Charcoal Dashboard + Seats visible subtly through glass)
@@ -1837,26 +1869,26 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
     m_head = bpy.data.materials.new("Mat_HeadlightLED")
     m_head.use_nodes = True
     b_hd = m_head.node_tree.nodes.get("Principled BSDF")
-    _set_input(b_hd, "Base Color", (1.0, 0.98, 0.94, 1.0))
-    _set_input(b_hd, "Emission Color", (1.0, 0.96, 0.88, 1.0))
-    _set_input(b_hd, "Emission Strength", 22.0 if is_dusk else 9.5)
+    _set_input(b_hd, "Base Color", (0.96, 0.99, 1.0, 1.0))
+    _set_input(b_hd, "Emission Color", (0.94, 0.98, 1.0, 1.0))
+    _set_input(b_hd, "Emission Strength", 28.0 if is_dusk else 18.0)
     mats["headlight"] = m_head
 
-    # Dynamic Rear Brake Light (proportional to deceleration!)
+    # Dynamic Rear Ruby Brake Light (distinct cruising tail strip + blazing flare on braking!)
     m_brake = bpy.data.materials.new("Mat_DynamicBrakeLight")
     m_brake.use_nodes = True
     nt_br = m_brake.node_tree
     b_br = nt_br.nodes.get("Principled BSDF")
-    _set_input(b_br, "Base Color", (0.32, 0.012, 0.015, 1.0))
-    _set_input(b_br, "Roughness", 0.10)
+    _set_input(b_br, "Base Color", (0.42, 0.010, 0.012, 1.0))
+    _set_input(b_br, "Roughness", 0.08)
     _set_input(b_br, "Coat Weight", 1.0)
-    _set_input(b_br, "Emission Color", (1.0, 0.022, 0.012, 1.0))
+    _set_input(b_br, "Emission Color", (1.0, 0.018, 0.008, 1.0))
     oi_br = nt_br.nodes.new("ShaderNodeObjectInfo")
     sep_br = nt_br.nodes.new("ShaderNodeSeparateColor")
     mul_br = nt_br.nodes.new("ShaderNodeMath")
     mul_br.operation = "MULTIPLY_ADD"
-    mul_br.inputs[1].default_value = 32.0
-    mul_br.inputs[2].default_value = 6.5 if is_dusk else 2.2  # Subtle tail running strip; bright flare on braking!
+    mul_br.inputs[1].default_value = 44.0
+    mul_br.inputs[2].default_value = 6.5 if is_dusk else 2.4
     nt_br.links.new(oi_br.outputs["Color"], sep_br.inputs["Color"])
     nt_br.links.new(sep_br.outputs["Red"], mul_br.inputs[0])
     nt_br.links.new(mul_br.outputs["Value"], b_br.inputs["Emission Strength"])
@@ -1866,14 +1898,14 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
     m_blink.use_nodes = True
     nt_bl = m_blink.node_tree
     b_bl = nt_bl.nodes.get("Principled BSDF")
-    _set_input(b_bl, "Base Color", (0.45, 0.18, 0.01, 1.0))
-    _set_input(b_bl, "Roughness", 0.14)
-    _set_input(b_bl, "Emission Color", (1.0, 0.38, 0.01, 1.0))
+    _set_input(b_bl, "Base Color", (0.55, 0.22, 0.01, 1.0))
+    _set_input(b_bl, "Roughness", 0.12)
+    _set_input(b_bl, "Emission Color", (1.0, 0.42, 0.008, 1.0))
     oi_bl = nt_bl.nodes.new("ShaderNodeObjectInfo")
     sep_bl = nt_bl.nodes.new("ShaderNodeSeparateColor")
     mul_bl = nt_bl.nodes.new("ShaderNodeMath")
     mul_bl.operation = "MULTIPLY"
-    mul_bl.inputs[1].default_value = 26.0
+    mul_bl.inputs[1].default_value = 38.0
     nt_bl.links.new(oi_bl.outputs["Color"], sep_bl.inputs["Color"])
     nt_bl.links.new(sep_bl.outputs["Red"], mul_bl.inputs[0])
     nt_bl.links.new(mul_bl.outputs["Value"], b_bl.inputs["Emission Strength"])
@@ -1959,6 +1991,28 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
     _set_input(b_ps, "Subsurface Weight", 0.25)
     mats["ped_skin"] = m_ped_skin
 
+    m_ped_pack = bpy.data.materials.new("Mat_PedestrianBackpack")
+    m_ped_pack.use_nodes = True
+    b_pk = m_ped_pack.node_tree.nodes.get("Principled BSDF")
+    _set_input(b_pk, "Base Color", (0.045, 0.055, 0.075, 1.0))
+    _set_input(b_pk, "Roughness", 0.72)
+    _set_input(b_pk, "Sheen Weight", 0.22)
+    mats["ped_backpack"] = m_ped_pack
+
+    m_ped_hair = bpy.data.materials.new("Mat_PedestrianHair")
+    m_ped_hair.use_nodes = True
+    b_ph = m_ped_hair.node_tree.nodes.get("Principled BSDF")
+    _set_input(b_ph, "Base Color", (0.032, 0.024, 0.018, 1.0))
+    _set_input(b_ph, "Roughness", 0.56)
+    mats["ped_hair"] = m_ped_hair
+
+    m_ped_shoe = bpy.data.materials.new("Mat_PedestrianShoe")
+    m_ped_shoe.use_nodes = True
+    b_sh = m_ped_shoe.node_tree.nodes.get("Principled BSDF")
+    _set_input(b_sh, "Base Color", (0.025, 0.026, 0.030, 1.0))
+    _set_input(b_sh, "Roughness", 0.45)
+    mats["ped_shoe"] = m_ped_shoe
+
     m_cone = bpy.data.materials.new("Mat_SafetyCone")
     m_cone.use_nodes = True
     b_cn = m_cone.node_tree.nodes.get("Principled BSDF")
@@ -1966,22 +2020,53 @@ def _build_material_library(bpy: Any, *, is_wet: bool, time_of_day: str) -> dict
     _set_input(b_cn, "Roughness", 0.38)
     mats["cone"] = m_cone
 
+    # Sleek Translucent Holographic Fresnel-Glowing DBN Precedence Arc Shader
+    # ObjectInfo.Color = semantic RGB (electric cyan / warm coral-gold / ice-blue); Alpha = omega weight in [0.15..1.0]
     m_dbn = bpy.data.materials.new("Mat_DBN_CausalArc")
     m_dbn.use_nodes = True
     nt_db = m_dbn.node_tree
-    b_db = nt_db.nodes.get("Principled BSDF")
+    nt_db.nodes.clear()
+    out_db = nt_db.nodes.new("ShaderNodeOutputMaterial")
     oi_db = nt_db.nodes.new("ShaderNodeObjectInfo")
-    nt_db.links.new(oi_db.outputs["Color"], b_db.inputs["Base Color"])
-    nt_db.links.new(oi_db.outputs["Color"], b_db.inputs["Emission Color"])
-    _set_input(b_db, "Emission Strength", 5.8)
-    _set_input(b_db, "Alpha", 0.62)
+    lw_db = nt_db.nodes.new("ShaderNodeLayerWeight")
+    _set_input(lw_db, "Blend", 0.38)
+    tr_db = nt_db.nodes.new("ShaderNodeBsdfTransparent")
+    em_db = nt_db.nodes.new("ShaderNodeEmission")
+    mix_db = nt_db.nodes.new("ShaderNodeMixShader")
+
+    # Emission strength scales smoothly with omega (ObjectInfo.Alpha) while preserving rich AgX neon chroma!
+    em_str = nt_db.nodes.new("ShaderNodeMath")
+    em_str.operation = "MULTIPLY_ADD"
+    em_str.inputs[1].default_value = 3.0
+    em_str.inputs[2].default_value = 1.3
+    nt_db.links.new(oi_db.outputs["Alpha"], em_str.inputs[0])
+    nt_db.links.new(oi_db.outputs["Color"], em_db.inputs["Color"])
+    nt_db.links.new(em_str.outputs["Value"], em_db.inputs["Strength"])
+
+    # Translucent core + crisp glowing holographic silhouette edges, modulated by omega
+    edge_boost = nt_db.nodes.new("ShaderNodeMath")
+    edge_boost.operation = "MULTIPLY_ADD"
+    edge_boost.inputs[1].default_value = 0.55
+    edge_boost.inputs[2].default_value = 0.36
+    nt_db.links.new(lw_db.outputs["Facing"], edge_boost.inputs[0])
+
+    opac_mul = nt_db.nodes.new("ShaderNodeMath")
+    opac_mul.operation = "MULTIPLY"
+    opac_mul.use_clamp = True
+    nt_db.links.new(edge_boost.outputs["Value"], opac_mul.inputs[0])
+    nt_db.links.new(oi_db.outputs["Alpha"], opac_mul.inputs[1])
+
+    nt_db.links.new(opac_mul.outputs["Value"], mix_db.inputs["Fac"])
+    nt_db.links.new(tr_db.outputs["BSDF"], mix_db.inputs[1])
+    nt_db.links.new(em_db.outputs["Emission"], mix_db.inputs[2])
+    nt_db.links.new(mix_db.outputs["Shader"], out_db.inputs["Surface"])
     mats["dbn_arc"] = m_dbn
 
     return mats
 
 
 def _setup_world_sky_and_sun(bpy: Any, scene: Any, time_of_day: str, *, is_wet: bool) -> None:
-    """Configure physical Nishita atmospheric sky + sharp 0.53 deg directional Cycles sun lamp."""
+    """Configure physical Nishita atmospheric sky + golden-hour raking directional sun + mist depth."""
     world = bpy.data.worlds.new("UrbanAtmosphere")
     scene.world = world
     world.use_nodes = True
@@ -1997,49 +2082,55 @@ def _setup_world_sky_and_sun(bpy: Any, scene: Any, time_of_day: str, *, is_wet: 
     sky.sun_disc = False
 
     if time_of_day == "crisp_daylight":
-        elev_deg = 48.0
-        azim_deg = 136.0
-        sky_strength = 0.34 if not is_wet else 0.26
-        sun_energy = 5.4 if not is_wet else 3.2
-        sun_col = (1.0, 0.97, 0.93)
+        elev_deg = 46.0
+        azim_deg = 152.0
+        sky_strength = 0.52 if not is_wet else 0.38
+        sun_energy = 5.0 if not is_wet else 3.2
+        sun_col = (1.0, 0.97, 0.92)
         sky.dust_density = 0.85
     elif time_of_day == "dusk_twilight":
         elev_deg = 7.5
         azim_deg = 246.0
-        sky_strength = 0.22
-        sun_energy = 1.95
-        sun_col = (1.0, 0.62, 0.34)
-        sky.dust_density = 1.5
-    else:  # golden_afternoon — rich late-afternoon golden-hour sun (~25.5 deg) + crisp cool sky fill!
-        elev_deg = 25.5
-        azim_deg = 224.0
-        sky_strength = 0.29 if not is_wet else 0.24
-        sun_energy = 5.8 if not is_wet else 3.3
-        sun_col = (1.0, 0.86, 0.68)
-        sky.dust_density = 1.15
+        sky_strength = 0.30
+        sun_energy = 2.0
+        sun_col = (1.0, 0.60, 0.32)
+        sky.dust_density = 1.55
+    else:  # golden_afternoon — warm low-angle golden hour (21 deg) raking down streets + luminous sky fill!
+        elev_deg = 21.0
+        azim_deg = 198.0
+        sky_strength = 0.54 if not is_wet else 0.40
+        sun_energy = 5.4 if not is_wet else 3.2
+        sun_col = (1.0, 0.84, 0.62)
+        sky.dust_density = 1.25
 
     sky.sun_elevation = math.radians(elev_deg)
     sky.sun_rotation = math.radians(azim_deg)
-    sky.air_density = 1.05
-    sky.ozone_density = 1.25
+    sky.air_density = 1.12
+    sky.ozone_density = 1.35
     _set_input(bg, "Strength", sky_strength)
 
     links.new(sky.outputs["Color"], bg.inputs["Color"])
     links.new(bg.outputs["Background"], out_w.inputs["Surface"])
 
+    # Configure physical atmospheric Mist Pass depth range for aerial perspective
+    if hasattr(world, "mist_settings"):
+        world.mist_settings.start = 82.0
+        world.mist_settings.depth = 420.0
+        world.mist_settings.falloff = "QUADRATIC"
+
     sun_data = bpy.data.lights.new(name="SunKeyLight", type="SUN")
     sun_data.energy = sun_energy
     sun_data.color = sun_col
-    # Physical solar angular diameter (~0.53 deg) for crisp architectural & under-chassis contact shadows!
-    sun_data.angle = math.radians(0.53 if not is_wet else 1.55)
+    # Physical solar angular diameter (~0.65 deg) for crisp architectural & pedestrian contact shadows!
+    sun_data.angle = math.radians(0.65 if not is_wet else 1.55)
     sun_obj = bpy.data.objects.new(name="SunKeyLight", object_data=sun_data)
     scene.collection.objects.link(sun_obj)
     sun_obj.location = (0.0, 0.0, 100.0)
     sun_obj.rotation_euler = (math.radians(90.0 - elev_deg), 0.0, -math.radians(azim_deg))
 
 
-def _setup_compositor(bpy: Any, scene: Any) -> None:
-    """Configure subtle optical bloom (FOG_GLOW) using Blender 4.5 compositor socket inputs."""
+def _setup_compositor(bpy: Any, scene: Any, *, time_of_day: str = "golden_afternoon") -> None:
+    """Configure subtle atmospheric aerial perspective (Mist pass) + cinema optical bloom (FOG_GLOW)."""
     scene.use_nodes = True
     nt = scene.node_tree
     nodes = nt.nodes
@@ -2047,17 +2138,41 @@ def _setup_compositor(bpy: Any, scene: Any) -> None:
     nodes.clear()
 
     rl = nodes.new("CompositorNodeRLayers")
+    img_socket = rl.outputs["Image"]
+
+    # Delicate zero-noise atmospheric haze over distant skyline buildings via Cycles Mist pass
+    if "Mist" in rl.outputs:
+        mist_scale = nodes.new("CompositorNodeMath")
+        mist_scale.operation = "MULTIPLY"
+        if time_of_day == "dusk_twilight":
+            mist_scale.inputs[1].default_value = 0.16
+            haze_rgba = (0.18, 0.22, 0.34, 1.0)
+        elif time_of_day == "crisp_daylight":
+            mist_scale.inputs[1].default_value = 0.09
+            haze_rgba = (0.64, 0.74, 0.88, 1.0)
+        else:
+            mist_scale.inputs[1].default_value = 0.12
+            haze_rgba = (0.78, 0.68, 0.56, 1.0)
+
+        mist_mix = nodes.new("CompositorNodeMixRGB")
+        mist_mix.blend_type = "MIX"
+        mist_mix.inputs[2].default_value = haze_rgba
+        links.new(rl.outputs["Mist"], mist_scale.inputs[0])
+        links.new(mist_scale.outputs["Value"], mist_mix.inputs["Fac"])
+        links.new(img_socket, mist_mix.inputs[1])
+        img_socket = mist_mix.outputs["Image"]
+
     glare = nodes.new("CompositorNodeGlare")
     glare.glare_type = "FOG_GLOW"
     if hasattr(glare, "quality"):
         glare.quality = "HIGH"
-    _set_input(glare, "Threshold", 2.2)
-    _set_input(glare, "Smoothness", 0.25)
-    _set_input(glare, "Strength", 0.18)
-    _set_input(glare, "Size", 0.42)
+    _set_input(glare, "Threshold", 2.0)
+    _set_input(glare, "Smoothness", 0.28)
+    _set_input(glare, "Strength", 0.22)
+    _set_input(glare, "Size", 0.45)
 
     comp = nodes.new("CompositorNodeComposite")
-    links.new(rl.outputs["Image"], glare.inputs["Image"])
+    links.new(img_socket, glare.inputs["Image"])
     links.new(glare.outputs["Image"], comp.inputs["Image"])
 
 
@@ -2326,8 +2441,8 @@ def _build_continuous_urban_blocks(
     from mathutils.geometry import tessellate_polygon
 
     ox, oy = origin_xy
-    half_ext = 218.0
-    cell = 0.50
+    half_ext = 265.0
+    cell = 0.60
     xs = np.arange(-half_ext, half_ext + cell, cell, dtype=np.float32)
     ys = np.arange(-half_ext, half_ext + cell, cell, dtype=np.float32)
     nx, ny = int(xs.size), int(ys.size)
@@ -2597,10 +2712,12 @@ def _build_continuous_urban_blocks(
             ada_f.append((b_idx, b_idx + 1, b_idx + 2, b_idx + 3))
     _create_mesh_object(bpy, "ADACurbRamps", ada_v, ada_f, col_city, mats["paint_tactile_ada"])
 
-    # 5. Landscaped OSM Green Parks & Courtyards
+    # 5. Landscaped Urban Green Parks with Raised Granite Planter Curbs!
     if parks:
         pk_v: list[tuple[float, float, float]] = []
         pk_f: list[tuple[int, int, int]] = []
+        pk_curb_v: list[tuple[float, float, float]] = []
+        pk_curb_f: list[tuple[int, int, int, int]] = []
         for pk in parks:
             fp_pk = pk.get("footprint") or ()
             shifted_pk = [(float(p[0]) - ox, float(p[1]) - oy) for p in fp_pk]
@@ -2608,10 +2725,39 @@ def _build_continuous_urban_blocks(
             if tris_pk:
                 b_p = len(pk_v)
                 for x_p, y_p in pts_pk:
-                    pk_v.append((x_p, y_p, 0.150))
+                    pk_v.append((x_p, y_p, 0.24))
                 for t0, t1, t2 in tris_pk:
                     pk_f.append((b_p + t0, b_p + t1, b_p + t2))
+
+                # Raised 0.34m granite planter wall rim around every pocket park
+                if len(pts_pk) >= 3:
+                    in_pk = _inset_ccw_polygon_2d(pts_pk, 0.34)
+                    m_pk = len(pts_pk)
+                    bc = len(pk_curb_v)
+                    for k_p in range(m_pk):
+                        ox_k, oy_k = pts_pk[k_p]
+                        ix_k, iy_k = in_pk[k_p]
+                        pk_curb_v.append((ox_k, oy_k, 0.135))
+                        pk_curb_v.append((ox_k, oy_k, 0.34))
+                        pk_curb_v.append((ix_k, iy_k, 0.34))
+                        pk_curb_v.append((ix_k, iy_k, 0.22))
+                    for k_p in range(m_pk):
+                        kn_p = (k_p + 1) % m_pk
+                        a0, a1, a2, a3 = bc + 4 * k_p, bc + 4 * k_p + 1, bc + 4 * k_p + 2, bc + 4 * k_p + 3
+                        b0, b1, b2, b3 = bc + 4 * kn_p, bc + 4 * kn_p + 1, bc + 4 * kn_p + 2, bc + 4 * kn_p + 3
+                        pk_curb_f.append((a0, b0, b1, a1))
+                        pk_curb_f.append((a1, b1, b2, a2))
+                        pk_curb_f.append((a2, b2, b3, a3))
         _create_mesh_object(bpy, "UrbanGreenParks", pk_v, pk_f, col_city, mats["park_grass"])
+        pk_curb_obj = _create_mesh_object(
+            bpy, "UrbanParkPlanterCurbs", pk_curb_v, pk_curb_f, col_city, mats["curb"], smooth=True
+        )
+        if pk_curb_obj is not None:
+            bev_pk = pk_curb_obj.modifiers.new(name="ParkCurbBevel", type="BEVEL")
+            bev_pk.width = 0.024
+            bev_pk.segments = 2
+            bev_pk.limit_method = "ANGLE"
+            bev_pk.angle_limit = math.radians(38.0)
 
 
 def _build_city_environment(
@@ -2703,7 +2849,7 @@ def _build_city_environment(
     def _add_wheel_ruts(pts_xy: Sequence[Sequence[float]], z_rut: float) -> None:
         if len(pts_xy) < 2:
             return
-        if math.hypot(float(pts_xy[0][0]) - ox, float(pts_xy[0][1]) - oy) > 195.0:
+        if math.hypot(float(pts_xy[0][0]) - ox, float(pts_xy[0][1]) - oy) > 275.0:
             return
         for lat_off in (-0.78, +0.78):
             rut_pts = _offset_2d_raw(pts_xy, lat_off)
@@ -2893,6 +3039,45 @@ def _build_city_environment(
             if len(sb_pts) >= 2:
                 _add_paint(white_verts, white_faces, sb_pts, 0.44, 0.011)
 
+    # Painted Lane Directional Arrows (straight / left / right / combo) upstream of intersections
+    def _add_arrow_quad(
+        cx_a: float,
+        cy_a: float,
+        ca_a: float,
+        sa_a: float,
+        pts_local: Sequence[tuple[float, float]],
+        z_a: float = 0.0108,
+    ) -> None:
+        b_i = len(white_verts)
+        for lx_p, ly_p in pts_local:
+            wx = cx_a + lx_p * ca_a - ly_p * sa_a - ox
+            wy = cy_a + lx_p * sa_a + ly_p * ca_a - oy
+            white_verts.append((wx, wy, z_a))
+        white_faces.append(tuple(range(b_i, b_i + len(pts_local))))
+
+    for arr in city_data.get("lane_arrows") or ():
+        axy = arr.get("xy") or ()
+        if len(axy) < 2:
+            continue
+        ax_w, ay_w = float(axy[0]), float(axy[1])
+        if math.hypot(ax_w - ox, ay_w - oy) > 310.0:
+            continue
+        ayaw = float(arr.get("yaw_rad", 0.0))
+        ca_a, sa_a = math.cos(ayaw), math.sin(ayaw)
+        turns = set(arr.get("turns") or ("S",))
+        # Clean MUTCD straight shaft (x=-1.55 to +0.55)
+        _add_arrow_quad(ax_w, ay_w, ca_a, sa_a, [(-1.55, -0.13), (0.58, -0.13), (0.58, 0.13), (-1.55, 0.13)])
+        if "S" in turns or turns == {"S", "L", "R"}:
+            # Crisp symmetrical straight arrowhead
+            _add_arrow_quad(ax_w, ay_w, ca_a, sa_a, [(0.54, -0.42), (1.62, 0.0), (0.54, 0.42)])
+        # Draw clean perpendicular turn branches only on dedicated or 2-way turn lanes (keep shared 3-way lanes clean!)
+        if "L" in turns and turns != {"S", "L", "R"}:
+            _add_arrow_quad(ax_w, ay_w, ca_a, sa_a, [(-0.22, 0.10), (0.04, 0.10), (0.04, 0.62), (-0.22, 0.62)])
+            _add_arrow_quad(ax_w, ay_w, ca_a, sa_a, [(-0.42, 0.56), (0.24, 0.56), (-0.09, 1.02)])
+        if "R" in turns and turns != {"S", "L", "R"}:
+            _add_arrow_quad(ax_w, ay_w, ca_a, sa_a, [(-0.22, -0.10), (0.04, -0.10), (0.04, -0.62), (-0.22, -0.62)])
+            _add_arrow_quad(ax_w, ay_w, ca_a, sa_a, [(0.24, -0.56), (-0.42, -0.56), (-0.09, -1.02)])
+
     white_obj = _create_mesh_object(
         bpy, "RoadMarkingsWhite", white_verts, white_faces, col_city, mats["paint_white"]
     )
@@ -2943,7 +3128,7 @@ def _build_city_environment(
         mats=mats,
     )
 
-    # 6. Botanical Multi-Tier Street Trees, Tree-Pit Grates, Streetlamps, Bollards, & Hydrants
+    # 6. Botanical Multi-Tier Street Trees, Tree-Pit Grates, Streetlamps, Bollards, Hydrants, Benches & Shrubs
     _spawn_trees_and_lamps(
         bpy=bpy,
         bmesh=bmesh,
@@ -2951,6 +3136,8 @@ def _build_city_environment(
         lamps=list(city_data.get("streetlamps") or ()),
         bollards=list(city_data.get("bollards") or ()),
         hydrants=list(city_data.get("hydrants") or ()),
+        benches=list(city_data.get("benches") or ()),
+        shrubs=list(city_data.get("shrubs") or ()),
         origin_xy=origin_xy,
         time_of_day=time_of_day,
         col_props=col_props,
@@ -3499,7 +3686,7 @@ def _build_osm_buildings(
             cx_b = sum(p[0] for p in pts2d) / float(len(pts2d))
             cy_b = sum(p[1] for p in pts2d) / float(len(pts2d))
             dist_focus = math.hypot(cx_b, cy_b)
-            is_hero_lod = dist_focus <= 225.0
+            is_hero_lod = dist_focus <= 295.0
 
             h_m = max(4.2, float(bldg.get("height_m", 11.0)))
             parapet_h = max(0.55, float(bldg.get("parapet_height_m", 0.72)))
@@ -3817,6 +4004,8 @@ def _spawn_trees_and_lamps(
     time_of_day: str,
     col_props: Any,
     mats: Mapping[str, Any],
+    benches: Sequence[Mapping[str, Any]] = (),
+    shrubs: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     from mathutils import Matrix
 
@@ -3947,13 +4136,14 @@ def _spawn_trees_and_lamps(
         for idx_t, tr in enumerate(trees):
             tx = float(tr["xy"][0]) - ox
             ty = float(tr["xy"][1]) - oy
-            if math.hypot(tx, ty) > 320.0:
+            if math.hypot(tx, ty) > 420.0:
                 continue
             h_scale = float(tr.get("height_m", 7.2)) / 6.0
             r_scale = float(tr.get("canopy_radius_m", 2.6)) / 2.25
             seed = float(tr.get("seed", 0.5))
+            z_base_t = float(tr.get("z_base_m", 0.145))
             t_obj = bpy.data.objects.new(f"StreetTree_{idx_t}", tree_meshes[idx_t % len(tree_meshes)])
-            t_obj.location = (tx, ty, 0.145)
+            t_obj.location = (tx, ty, z_base_t)
             t_obj.scale = (r_scale * (0.94 + 0.12 * seed), r_scale * (1.04 - 0.09 * seed), h_scale)
             t_obj.rotation_euler = (0.0, 0.0, seed * 2.0 * math.pi + 1.3 * idx_t)
             col_props.objects.link(t_obj)
@@ -3981,10 +4171,11 @@ def _spawn_trees_and_lamps(
         lamp_mesh.materials.append(mats["lamp_led"])
 
         is_dusk = time_of_day == "dusk_twilight"
+        is_golden = time_of_day == "golden_afternoon"
         for idx_l, lp in enumerate(lamps):
             lx = float(lp["xy"][0]) - ox
             ly = float(lp["xy"][1]) - oy
-            if math.hypot(lx, ly) > 320.0:
+            if math.hypot(lx, ly) > 420.0:
                 continue
             yaw = float(lp.get("yaw_ccw_rad", 0.0))
             l_obj = bpy.data.objects.new(f"Streetlamp_{idx_l}", lamp_mesh)
@@ -3992,11 +4183,11 @@ def _spawn_trees_and_lamps(
             l_obj.rotation_euler = (0.0, 0.0, yaw)
             col_props.objects.link(l_obj)
 
-            if is_dusk and (lx * lx + ly * ly) <= 85.0 * 85.0:
+            if (is_dusk or is_golden) and (lx * lx + ly * ly) <= 95.0 * 95.0:
                 pt_light = bpy.data.lights.new(f"LampPool_{idx_l}", type="POINT")
-                pt_light.energy = 240.0
-                pt_light.color = (1.0, 0.82, 0.56)
-                pt_light.shadow_soft_size = 0.35
+                pt_light.energy = 260.0 if is_dusk else 95.0
+                pt_light.color = (1.0, 0.80, 0.50)
+                pt_light.shadow_soft_size = 0.45
                 pt_obj = bpy.data.objects.new(f"LampPool_{idx_l}", pt_light)
                 pt_obj.location = (lx + 1.38 * math.cos(yaw), ly + 1.38 * math.sin(yaw), 6.02)
                 col_props.objects.link(pt_obj)
@@ -4043,10 +4234,59 @@ def _spawn_trees_and_lamps(
         hy_mesh.materials.append(mats["rim"])
         for idx_h, hy in enumerate(hydrants):
             hx_p, hy_p = float(hy["xy"][0]) - ox, float(hy["xy"][1]) - oy
-            if math.hypot(hx_p, hy_p) <= 185.0:
+            if math.hypot(hx_p, hy_p) <= 220.0:
                 h_obj = bpy.data.objects.new(f"FireHydrant_{idx_h}", hy_mesh)
                 h_obj.location = (hx_p, hy_p, 0.145)
                 col_props.objects.link(h_obj)
+
+    # 4. Modern Teak-and-Steel Urban Park Benches & Ornamental Shrubs
+    if benches:
+        bm_bn = bmesh.new()
+        # Cast-steel side frames (mat 0) + warm teak seat & backrest slats (mat 1)
+        for sx_b in (-0.72, +0.72):
+            _bmesh_add_box(bm_bn, sx_b, 0.0, 0.0, 0.08, 0.56, 0.44, mat_idx=0)
+            _bmesh_add_box(bm_bn, sx_b, -0.24, 0.44, 0.06, 0.06, 0.42, mat_idx=0)
+        _bmesh_add_box(bm_bn, 0.0, 0.02, 0.43, 1.72, 0.46, 0.055, mat_idx=1)
+        _bmesh_add_box(bm_bn, 0.0, -0.22, 0.64, 1.72, 0.055, 0.24, mat_idx=1)
+        bn_mesh = bpy.data.meshes.new("SharedParkBenchMesh")
+        bm_bn.to_mesh(bn_mesh)
+        bm_bn.free()
+        bn_mesh.materials.append(mats["dark_steel"])
+        bn_mesh.materials.append(mats.get("bench_wood", mats["bark"]))
+        for idx_bn, bn in enumerate(benches):
+            bx_p, by_p = float(bn["xy"][0]) - ox, float(bn["xy"][1]) - oy
+            if math.hypot(bx_p, by_p) <= 260.0:
+                bn_obj = bpy.data.objects.new(f"ParkBench_{idx_bn}", bn_mesh)
+                bn_obj.location = (bx_p, by_p, float(bn.get("z_base_m", 0.145)))
+                bn_obj.rotation_euler = (0.0, 0.0, float(bn.get("yaw_rad", 0.0)))
+                col_props.objects.link(bn_obj)
+
+    if shrubs:
+        bm_sh = bmesh.new()
+        for cl_i in range(5):
+            ang_c = cl_i * (2.0 * math.pi / 5.0)
+            r_c = 0.24 if cl_i > 0 else 0.0
+            m_sh = (
+                Matrix.Translation((r_c * math.cos(ang_c), r_c * math.sin(ang_c), 0.36 + 0.08 * (cl_i % 2)))
+                @ Matrix.Diagonal((0.42, 0.38, 0.34, 1.0))
+            )
+            bmesh.ops.create_icosphere(bm_sh, subdivisions=2, radius=1.0, matrix=m_sh)
+        for f_sh in bm_sh.faces:
+            f_sh.material_index = 0
+            f_sh.smooth = True
+        sh_mesh = bpy.data.meshes.new("SharedParkShrubMesh")
+        bm_sh.to_mesh(sh_mesh)
+        bm_sh.free()
+        sh_mesh.materials.append(mats["foliage"])
+        for idx_sh, sh in enumerate(shrubs):
+            sx_p, sy_p = float(sh["xy"][0]) - ox, float(sh["xy"][1]) - oy
+            if math.hypot(sx_p, sy_p) <= 280.0:
+                sc = float(sh.get("radius_m", 0.85)) / 0.68
+                sh_obj = bpy.data.objects.new(f"ParkShrub_{idx_sh}", sh_mesh)
+                sh_obj.location = (sx_p, sy_p, float(sh.get("z_base_m", 0.23)))
+                sh_obj.scale = (sc, sc * (0.92 + 0.16 * (idx_sh % 2)), sc * 0.82)
+                sh_obj.rotation_euler = (0.0, 0.0, 1.15 * idx_sh)
+                col_props.objects.link(sh_obj)
 
 
 def _build_traffic_cone_mesh(bpy: Any, bmesh: Any, mats: Mapping[str, Any]) -> Any:
@@ -4590,23 +4830,23 @@ def _build_vehicle_chassis_meshes(
                 smooth=True,
             )
 
-    # Crisp Wrap-Around LED DRL + Projector Headlamps & Lower Intake Grille (strictly inside [-L/2, +L/2])
+    # Crisp Wrap-Around Glowing LED DRL + Projector Headlamps & Lower Intake Grille (strictly inside [-L/2, +L/2])
     u_front_skin = abs(float(stations[-1][0]))
     u_rear_skin = abs(float(stations[0][0]))
     x_front_skin = u_front_skin * length_m
-    lx_front = min(0.022, max(0.010, 0.5 * length_m - x_front_skin - 0.003))
+    lx_front = min(0.024, max(0.012, 0.5 * length_m - x_front_skin - 0.002))
     x_nose = x_front_skin + 0.5 * lx_front
     z_hl = 0.31 * height_m - wheel_radius_m
     for sgn in (-1.0, 1.0):
         # Dark headlamp housing bezel
         _bmesh_add_box(
-            bm, x_nose - 0.002, sgn * (0.30 * width_m), z_hl - 0.008,
-            lx_front * 0.9, 0.21 * width_m, 0.058 * height_m, mat_idx=2
+            bm, x_nose - 0.002, sgn * (0.31 * width_m), z_hl - 0.006,
+            lx_front * 0.9, 0.24 * width_m, 0.072 * height_m, mat_idx=2
         )
-        # Slim crisp white LED DRL signature strip + projector core
+        # Bold crisp cool-white LED DRL signature bar + projector core (legible from drone height!)
         _bmesh_add_box(
-            bm, x_nose, sgn * (0.30 * width_m), z_hl + 0.012,
-            lx_front, 0.19 * width_m, 0.022 * height_m, mat_idx=3
+            bm, x_nose + 0.002, sgn * (0.31 * width_m), z_hl + 0.014,
+            lx_front * 1.05, 0.22 * width_m, 0.040 * height_m, mat_idx=3
         )
     # Recessed lower aerodynamic intake grille
     _bmesh_add_box(
@@ -4699,30 +4939,38 @@ def _build_vehicle_chassis_meshes(
     body_mesh.materials.append(mats["cabin_interior"])
     body_mesh.materials.append(mats["av_pod_fairing"])
 
-    # Dynamic Rear Brake Lightbar + Sculpted Corner Tail Clusters (strictly >= -L/2)
+    # Dynamic Rear Ruby Brake Lightbar + Sculpted Tail Clusters + High-Mount CHMSL 3rd Brake Light (strictly >= -L/2)
     bm_br = bmesh.new()
     x_rear_skin = -u_rear_skin * length_m
-    lx_rear = min(0.022, max(0.010, 0.5 * length_m - abs(x_rear_skin) - 0.003))
+    lx_rear = min(0.024, max(0.012, 0.5 * length_m - abs(x_rear_skin) - 0.002))
     x_tail = x_rear_skin - 0.5 * lx_rear
-    z_tail = 0.42 * height_m - wheel_radius_m
-    _bmesh_add_box(bm_br, x_tail, 0.0, z_tail + 0.018, lx_rear, 0.66 * width_m, 0.018, mat_idx=0)
+    z_tail = 0.43 * height_m - wheel_radius_m
+    _bmesh_add_box(bm_br, x_tail - 0.001, 0.0, z_tail + 0.022, lx_rear, 0.72 * width_m, 0.028, mat_idx=0)
     for sgn in (-1.0, 1.0):
         _bmesh_add_box(
-            bm_br, x_tail, sgn * (0.29 * width_m), z_tail - 0.008,
-            lx_rear, 0.17 * width_m, 0.042 * height_m, mat_idx=0
+            bm_br, x_tail - 0.001, sgn * (0.30 * width_m), z_tail - 0.006,
+            lx_rear, 0.21 * width_m, 0.058 * height_m, mat_idx=0
+        )
+    # High-mount 3rd brake light strip (CHMSL) on rear roofline so braking reads effortlessly from elevated drone!
+    if archetype in ("compact_ev", "sedan", "suv"):
+        _bmesh_add_box(
+            bm_br, (cab_u_min - 0.01) * length_m, 0.0, z_roof_top - 0.025,
+            0.035, 0.28 * width_m, 0.028, mat_idx=0
         )
     brake_mesh = bpy.data.meshes.new(f"VehBrake_{archetype}_{length_m:.2f}")
     bm_br.to_mesh(brake_mesh)
     bm_br.free()
     brake_mesh.materials.append(mats["brake_light"])
 
-    # Dynamic Left (+Y) & Right (-Y) Amber Turn Blinker Strips
+    # Dynamic Left (+Y) & Right (-Y) Amber Turn Blinker Strips (front corner + rear corner + wing mirror repeater!)
     blinker_meshes: dict[str, Any] = {}
     for side_key, sgn in (("left", 1.0), ("right", -1.0)):
         bm_bl = bmesh.new()
-        y_bl = sgn * (0.34 * width_m)
-        _bmesh_add_box(bm_bl, x_nose, y_bl, z_hl - 0.026, lx_front, 0.10 * width_m, 0.022, mat_idx=0)
-        _bmesh_add_box(bm_bl, x_tail, y_bl, z_tail - 0.038, lx_rear, 0.10 * width_m, 0.022, mat_idx=0)
+        y_bl = sgn * (0.37 * width_m)
+        _bmesh_add_box(bm_bl, x_nose + 0.002, y_bl, z_hl - 0.022, lx_front * 1.1, 0.14 * width_m, 0.036, mat_idx=0)
+        _bmesh_add_box(bm_bl, x_tail - 0.002, y_bl, z_tail - 0.042, lx_rear * 1.1, 0.14 * width_m, 0.036, mat_idx=0)
+        # Wing-mirror amber repeater LED visible from elevated drone angle
+        _bmesh_add_box(bm_bl, x_mir + 0.02, sgn * (0.5 * width_m - 0.032), z_mir + 0.026, 0.09, 0.045, 0.022, mat_idx=0)
         bl_m = bpy.data.meshes.new(f"VehBlinker_{side_key}_{archetype}_{length_m:.2f}")
         bm_bl.to_mesh(bl_m)
         bm_bl.free()
@@ -4999,57 +5247,84 @@ def _spawn_and_animate_pedestrians(
     ox, oy = origin_xy
 
     bm_torso = bmesh.new()
-    # Sculpted rounded jacket torso + neck + spherical head
+    # Sculpted commuter jacket torso (mat 0) + neck + head (mat 1) + backpack (mat 2) + hair cap (mat 3)
     bmesh.ops.create_cone(
         bm_torso,
         cap_ends=True,
-        segments=12,
-        radius1=0.17,
-        radius2=0.19,
-        depth=0.56,
-        matrix=Matrix.Translation((0.0, 0.0, 1.12)) @ Matrix.Diagonal((0.76, 1.12, 1.0, 1.0)),
+        segments=14,
+        radius1=0.205,
+        radius2=0.228,
+        depth=0.60,
+        matrix=Matrix.Translation((0.0, 0.0, 1.14)) @ Matrix.Diagonal((0.80, 1.18, 1.0, 1.0)),
     )
     v_h = len(bm_torso.verts)
     bmesh.ops.create_icosphere(
         bm_torso,
         subdivisions=2,
-        radius=0.112,
-        matrix=Matrix.Translation((0.0, 0.0, 1.55)),
+        radius=0.125,
+        matrix=Matrix.Translation((0.0, 0.0, 1.58)),
+    )
+    v_pk = len(bm_torso.verts)
+    # Sculpted commuter backpack on -X back of torso for crisp 3D depth & readability from drone height!
+    _bmesh_add_box(bm_torso, -0.195, 0.0, 0.96, 0.16, 0.30, 0.42, mat_idx=2, smooth=True)
+    v_hr = len(bm_torso.verts)
+    # Realistic hair cap crown on upper-rear of head
+    bmesh.ops.create_icosphere(
+        bm_torso,
+        subdivisions=2,
+        radius=0.130,
+        matrix=Matrix.Translation((-0.015, 0.0, 1.615)) @ Matrix.Diagonal((1.0, 0.98, 0.78, 1.0)),
     )
     bm_torso.verts.index_update()
     for f in bm_torso.faces:
-        f.material_index = 1 if any(v.index >= v_h for v in f.verts) else 0
+        max_vi = max(v.index for v in f.verts)
+        if max_vi >= v_hr:
+            f.material_index = 3
+        elif max_vi >= v_pk:
+            f.material_index = 2
+        elif max_vi >= v_h:
+            f.material_index = 1
+        else:
+            f.material_index = 0
         f.smooth = True
     torso_mesh = bpy.data.meshes.new("SharedPedTorsoMesh")
     bm_torso.to_mesh(torso_mesh)
     bm_torso.free()
     torso_mesh.materials.append(mats["ped_cloth"])
     torso_mesh.materials.append(mats["ped_skin"])
+    torso_mesh.materials.append(mats.get("ped_backpack", mats["ped_pants"]))
+    torso_mesh.materials.append(mats.get("ped_hair", mats["ped_pants"]))
 
     bm_leg = bmesh.new()
     bmesh.ops.create_cone(
         bm_leg,
         cap_ends=True,
         segments=10,
-        radius1=0.068,
-        radius2=0.082,
-        depth=0.84,
-        matrix=Matrix.Translation((0.0, 0.0, -0.42)),
+        radius1=0.070,
+        radius2=0.086,
+        depth=0.78,
+        matrix=Matrix.Translation((0.0, 0.0, -0.39)),
     )
+    v_sh = len(bm_leg.verts)
+    # Sculpted dark walking shoe at base of leg
+    _bmesh_add_box(bm_leg, 0.045, 0.0, -0.84, 0.22, 0.10, 0.08, mat_idx=1, smooth=True)
+    bm_leg.verts.index_update()
     for f_l in bm_leg.faces:
+        f_l.material_index = 1 if any(v.index >= v_sh for v in f_l.verts) else 0
         f_l.smooth = True
     leg_mesh = bpy.data.meshes.new("SharedPedLegMesh")
     bm_leg.to_mesh(leg_mesh)
     bm_leg.free()
     leg_mesh.materials.append(mats["ped_pants"])
+    leg_mesh.materials.append(mats.get("ped_shoe", mats["ped_pants"]))
 
     bm_arm = bmesh.new()
     bmesh.ops.create_cone(
         bm_arm,
         cap_ends=True,
         segments=10,
-        radius1=0.048,
-        radius2=0.058,
+        radius1=0.050,
+        radius2=0.062,
         depth=0.56,
         matrix=Matrix.Translation((0.0, 0.0, -0.28)),
     )
@@ -5060,13 +5335,16 @@ def _spawn_and_animate_pedestrians(
     bm_arm.free()
     arm_mesh.materials.append(mats["ped_cloth"])
 
+    # Vivid, photographic urban outerwear palette so pedestrians read effortlessly on white crosswalks!
     apparel_palette = (
-        (0.14, 0.28, 0.48),
-        (0.52, 0.16, 0.14),
-        (0.18, 0.36, 0.24),
-        (0.52, 0.42, 0.20),
-        (0.26, 0.24, 0.40),
-        (0.58, 0.56, 0.52),
+        (0.76, 0.10, 0.08),  # Crimson Coral Parka
+        (0.06, 0.28, 0.72),  # Cobalt Blue Jacket
+        (0.82, 0.56, 0.05),  # Mustard Gold Raincoat
+        (0.05, 0.48, 0.44),  # Deep Teal Anorak
+        (0.84, 0.30, 0.04),  # Tangerine Windbreaker
+        (0.08, 0.46, 0.18),  # Emerald Puffer
+        (0.56, 0.08, 0.26),  # Berry Burgundy Coat
+        (0.32, 0.14, 0.62),  # Royal Indigo Jacket
     )
 
     for ped in pedestrians_list:
@@ -5090,32 +5368,33 @@ def _spawn_and_animate_pedestrians(
 
         leg_l = bpy.data.objects.new(f"PedLegL_{pid}", leg_mesh)
         leg_l.rotation_mode = "XYZ"
-        leg_l.location = (0.0, +0.095, 0.84)
+        leg_l.location = (0.0, +0.098, 0.84)
         leg_l.parent = p_root
         col_peds.objects.link(leg_l)
 
         leg_r = bpy.data.objects.new(f"PedLegR_{pid}", leg_mesh)
         leg_r.rotation_mode = "XYZ"
-        leg_r.location = (0.0, -0.095, 0.84)
+        leg_r.location = (0.0, -0.098, 0.84)
         leg_r.parent = p_root
         col_peds.objects.link(leg_r)
 
         arm_l = bpy.data.objects.new(f"PedArmL_{pid}", arm_mesh)
         arm_l.rotation_mode = "XYZ"
         arm_l.color = (c_rgb[0], c_rgb[1], c_rgb[2], 1.0)
-        arm_l.location = (0.0, +0.23, 1.36)
+        arm_l.location = (0.0, +0.24, 1.36)
         arm_l.parent = p_root
         col_peds.objects.link(arm_l)
 
         arm_r = bpy.data.objects.new(f"PedArmR_{pid}", arm_mesh)
         arm_r.rotation_mode = "XYZ"
         arm_r.color = (c_rgb[0], c_rgb[1], c_rgb[2], 1.0)
-        arm_r.location = (0.0, -0.23, 1.36)
+        arm_r.location = (0.0, -0.24, 1.36)
         arm_r.parent = p_root
         col_peds.objects.link(arm_r)
 
         frames_1b, xs, ys, zs, yaws = [], [], [], [], []
         swing_l, swing_r, arm_sw_l, arm_sw_r = [], [], [], []
+        torso_bobs, arm_zs = [], []
         for kf in kfs:
             frames_1b.append(int(kf["frame_idx"]) + 1)
             xs.append(float(kf["x"]) - ox)
@@ -5124,28 +5403,36 @@ def _spawn_and_animate_pedestrians(
             yaws.append(float(kf["yaw"]))
             spd = float(kf.get("speed_mps", 0.0))
             phi = float(kf.get("stride_phase_rad", 0.0))
-            amp = math.radians(25.0) * min(1.0, spd / 1.25)
+            gait_s = min(1.0, spd / 1.15)
+            amp = math.radians(30.0) * gait_s
             sw = amp * math.sin(phi)
             swing_l.append(+sw)
             swing_r.append(-sw)
-            arm_sw_l.append(-0.75 * sw)
-            arm_sw_r.append(+0.75 * sw)
+            arm_sw_l.append(-0.80 * sw)
+            arm_sw_r.append(+0.80 * sw)
+            # Subtle local torso gait bob (keeps PedRoot at exact 0.00000000 m simulated XY!)
+            bob = 0.032 * gait_s * abs(math.sin(phi))
+            torso_bobs.append(bob)
+            arm_zs.append(1.36 + bob)
 
         _bake_fcurve_channel(p_root, "location", 0, frames_1b, xs)
         _bake_fcurve_channel(p_root, "location", 1, frames_1b, ys)
         _bake_fcurve_channel(p_root, "location", 2, frames_1b, zs)
         _bake_fcurve_channel(p_root, "rotation_euler", 2, frames_1b, yaws)
 
+        _bake_fcurve_channel(t_obj, "location", 2, frames_1b, torso_bobs)
         _bake_fcurve_channel(leg_l, "rotation_euler", 1, frames_1b, swing_l)
         _bake_fcurve_channel(leg_r, "rotation_euler", 1, frames_1b, swing_r)
         _bake_fcurve_channel(arm_l, "rotation_euler", 1, frames_1b, arm_sw_l)
         _bake_fcurve_channel(arm_r, "rotation_euler", 1, frames_1b, arm_sw_r)
+        _bake_fcurve_channel(arm_l, "location", 2, frames_1b, arm_zs)
+        _bake_fcurve_channel(arm_r, "location", 2, frames_1b, arm_zs)
 
         _bake_visibility_span([t_obj, leg_l, leg_r, arm_l, arm_r], min(frames_1b), max(frames_1b), frame_count)
 
 
 # ==============================================================================
-# Toggleable 3D Bezier Neural DBN Causal Filaments
+# Toggleable 3D Bezier Neural DBN Causal Filaments (Sleek Tapered Holographic Ribbons)
 # ==============================================================================
 
 
@@ -5162,17 +5449,45 @@ def _setup_animated_dbn_arcs(
     if max_arcs == 0:
         return
 
+    # Shared aerodynamic directional taper profile (0.42 at src -> 1.00 mid-arch -> 0.22 pointed tip at dst!)
+    taper_data = bpy.data.curves.new("DBNArcTaperProfile", type="CURVE")
+    taper_data.dimensions = "2D"
+    t_spl = taper_data.splines.new("POLY")
+    taper_pts = (
+        (0.00, 0.42, 0.0, 1.0),
+        (0.18, 0.88, 0.0, 1.0),
+        (0.50, 1.00, 0.0, 1.0),
+        (0.82, 0.72, 0.0, 1.0),
+        (1.00, 0.22, 0.0, 1.0),
+    )
+    t_spl.points.add(len(taper_pts) - 1)
+    for idx_tp, co_tp in enumerate(taper_pts):
+        t_spl.points[idx_tp].co = co_tp
+    taper_obj = bpy.data.objects.new("DBNArcTaperProfile", taper_data)
+    taper_obj.hide_render = True
+    taper_obj.hide_viewport = True
+    col_dbn.objects.link(taper_obj)
+
     curve_pool: list[Any] = []
     for i in range(max_arcs):
         cdata = bpy.data.curves.new(f"DBNArcCurve_{i}", type="CURVE")
         cdata.dimensions = "3D"
-        cdata.bevel_depth = 0.020
-        cdata.bevel_resolution = 3
+        cdata.resolution_u = 20
+        cdata.bevel_depth = 0.042
+        cdata.bevel_resolution = 4
+        cdata.taper_object = taper_obj
+        if hasattr(cdata, "use_fill_caps"):
+            cdata.use_fill_caps = True
         cdata.materials.append(mats["dbn_arc"])
         spl = cdata.splines.new("BEZIER")
         spl.bezier_points.add(1)
         cobj = bpy.data.objects.new(f"DBNArc_{i}", cdata)
-        cobj.color = (0.12, 0.80, 0.96, 1.0)
+        cobj.color = (0.00, 0.78, 1.00, 0.85)
+        # Holographic filaments NEVER cast ugly dark shadows onto the asphalt!
+        if hasattr(cobj, "visible_shadow"):
+            cobj.visible_shadow = False
+        if hasattr(cobj, "visible_diffuse"):
+            cobj.visible_diffuse = False
         col_dbn.objects.link(cobj)
         curve_pool.append(cobj)
 
@@ -5203,8 +5518,20 @@ def _setup_animated_dbn_arcs(
             bp1.handle_left = (float(p2[0]) - ox, float(p2[1]) - oy, float(p2[2]))
             bp1.handle_right = bp1.co
 
-            p_conf = float(arc.get("p_conflict", 0.0))
-            cobj.color = (0.12 + 0.86 * p_conf, 0.80 - 0.50 * p_conf, 0.96 - 0.86 * p_conf, 1.0)
+            omega = max(0.0, min(1.0, float(arc.get("omega", 0.75))))
+            etype = str(arc.get("edge_type", "CONFLICT")).upper()
+            if etype == "PEDESTRIAN":
+                # Warm coral-gold for pedestrian-root yielding edge
+                cobj.color = (1.00, 0.30, 0.04, 0.42 + 0.58 * omega)
+                cobj.data.bevel_depth = 0.028 + 0.044 * omega
+            elif etype == "FOLLOW":
+                # Subtle delicate ice-blue for same-lane follow
+                cobj.color = (0.24, 0.56, 0.94, 0.16 + 0.30 * omega)
+                cobj.data.bevel_depth = 0.014 + 0.018 * omega
+            else:
+                # Vivid electric cyan for vehicle-to-vehicle crossing/merging precedence
+                cobj.color = (0.00, 0.78, 1.00, 0.38 + 0.62 * omega)
+                cobj.data.bevel_depth = 0.024 + 0.042 * omega
 
     bpy.app.handlers.frame_change_pre.clear()
     bpy.app.handlers.frame_change_pre.append(_update_dbn_on_frame)
@@ -5259,6 +5586,64 @@ def _ensure_camera_clear_of_buildings(
     return cx, cy, cz
 
 
+def _compute_smooth_arc_z_lift(
+    cam_pts: Sequence[tuple[float, float, float]],
+    tgt_pts: Sequence[tuple[float, float, float]],
+    buildings: Sequence[Mapping[str, Any]],
+    origin_xy: tuple[float, float],
+    *,
+    lower_margin_deg: float = 9.0,
+    clearance_m: float = 3.0,
+    max_lift_m: float = 14.0,
+) -> float:
+    """Compute a uniform smooth vertical lift so NO building occludes the center or near-lower frustum."""
+    if not cam_pts or not buildings:
+        return 0.0
+    ox, oy = origin_xy
+    n_pts = len(cam_pts)
+    sample_idxs = sorted({int(round(k * (n_pts - 1) / 8.0)) for k in range(9)}) if n_pts > 9 else list(range(n_pts))
+
+    # Pre-convert building footprints & bounding boxes once
+    b_entries: list[tuple[float, float, float, float, float, list[tuple[float, float]]]] = []
+    for b in buildings:
+        fp_raw = b.get("footprint") or ()
+        if len(fp_raw) < 3:
+            continue
+        fp = [(float(p[0]) - ox, float(p[1]) - oy) for p in fp_raw]
+        h_top = float(b.get("height_m", 10.0)) + float(b.get("parapet_height_m", 0.7)) + clearance_m
+        xs_b = [p[0] for p in fp]
+        ys_b = [p[1] for p in fp]
+        b_entries.append((min(xs_b), max(xs_b), min(ys_b), max(ys_b), h_top, fp))
+
+    req_lift = 0.0
+    tan_lo = math.tan(math.radians(lower_margin_deg))
+    for idx in sample_idxs:
+        cx, cy, cz = cam_pts[idx]
+        tx, ty, tz = tgt_pts[idx]
+        horiz = max(1e-3, math.hypot(tx - cx, ty - cy))
+        min_rx, max_rx = min(cx, tx) - 1.5, max(cx, tx) + 1.5
+        min_ry, max_ry = min(cy, ty) - 1.5, max(cy, ty) + 1.5
+        for bx0, bx1, by0, by1, h_top, fp in b_entries:
+            if bx1 < min_rx or bx0 > max_rx or by1 < min_ry or by0 > max_ry:
+                continue
+            for u in (0.0, 0.12, 0.24, 0.36, 0.48, 0.62, 0.76):
+                rx = cx + u * (tx - cx)
+                ry = cy + u * (ty - cy)
+                if not (bx0 <= rx <= bx1 and by0 <= ry <= by1):
+                    continue
+                if not _point_in_poly_2d(rx, ry, fp):
+                    continue
+                rz_center = cz + u * (tz - cz)
+                # Also guard near-foreground lower frustum against rooftop intrusion (u <= 0.48)
+                dz_frustum = (u * horiz * tan_lo) if u <= 0.48 else 0.0
+                rz_eff = rz_center - dz_frustum
+                if rz_eff < h_top:
+                    # Lifting camera by dZ lifts ray at parameter u by (1 - u) * dZ
+                    denom = max(0.25, 1.0 - u)
+                    req_lift = max(req_lift, (h_top - rz_eff) / denom)
+    return min(max_lift_m, max(0.0, req_lift))
+
+
 def _setup_camera_rig(
     *,
     bpy: Any,
@@ -5280,6 +5665,8 @@ def _setup_camera_rig(
     aerial_rad = float(hero.get("aerial_standoff_m", 54.0))
     aerial_z = float(hero.get("aerial_height_m", 42.0))
     buildings = list((package.get("scene") or {}).get("buildings") or ())
+    fps_val = max(1, int(package.get("fps", 24)))
+    clip_dur_s = float(frame_count) / float(fps_val)
 
     focus_empty = bpy.data.objects.new("CameraFocusTarget", None)
     focus_empty.location = (fx, fy, 0.85)
@@ -5289,7 +5676,7 @@ def _setup_camera_rig(
     cam_data.clip_start = 0.25
     cam_data.clip_end = 2800.0
     if config.vertical_fov_lock_16_9:
-        # Match exact vertical FOV of 16:9 36mm sensor (height = 20.25mm) on 960x1080 split-screen half-frames!
+        # Match exact vertical FOV of 16:9 36mm sensor (height = 20.25mm) on 960x1080 / 640x720 split-screen half-frames!
         cam_data.sensor_fit = "VERTICAL"
         cam_data.sensor_height = 20.25
     else:
@@ -5330,7 +5717,123 @@ def _setup_camera_rig(
             for kf in chosen_veh.get("frames") or ():
                 chase_map[int(kf["frame_idx"]) + 1] = kf
 
-    if preset == "intersection_aerial_study":
+    if preset == "cinematic_approach_weave":
+        # Lower, immersive 32-38 deg hero weaving preset showing 50-65m upstream corridor + full intersection box
+        # with silky-smooth slow ~20 deg orbital/crane glide over 24-30 s!
+        cam_data.lens = 24.0 if config.vertical_fov_lock_16_9 else 30.0
+        if config.use_dof:
+            cam_data.dof.aperture_fstop = max(9.0, float(config.fstop))
+        app_tgt_raw = hero.get("approach_target_xy") or [fx + ox, fy + oy]
+        tx0 = float(app_tgt_raw[0]) - ox
+        ty0 = float(app_tgt_raw[1]) - oy
+        app_az = float(hero.get("approach_azimuth_rad", aerial_az))
+        app_rad = float(hero.get("approach_standoff_m", 50.0))
+        app_z = float(hero.get("approach_height_m", 35.0))
+        raw_sweep = float(hero.get("orbit_sweep_deg", 20.0))
+        # Scale sweep gracefully on short test clips while preserving full ~20 deg glide on 24-30 s showcase clips
+        eff_sweep_deg = raw_sweep if clip_dur_s >= 18.0 else max(9.0, raw_sweep * (clip_dur_s / 24.0))
+        sweep_rad = math.radians(eff_sweep_deg)
+
+        raw_cam_pts: list[tuple[float, float, float]] = []
+        raw_tgt_pts: list[tuple[float, float, float]] = []
+        for i, _ in enumerate(frames_1b):
+            u = i / float(max(1, frame_count - 1))
+            u_sm = u * u * (3.0 - 2.0 * u)
+            az_i = app_az + (-0.5 * sweep_rad + sweep_rad * u_sm)
+            rad_i = app_rad - 2.2 * math.sin(math.pi * u)
+            z_i = app_z - 1.1 * math.sin(math.pi * u)
+            # Subtle target breath gently favoring upstream approach -> junction core
+            blend_t = 0.25 * math.sin(math.pi * u)
+            tx_i = tx0 + blend_t * (fx - tx0)
+            ty_i = ty0 + blend_t * (fy - ty0)
+            raw_cam_pts.append((tx_i + rad_i * math.cos(az_i), ty_i + rad_i * math.sin(az_i), z_i))
+            raw_tgt_pts.append((tx_i, ty_i, 1.05))
+
+        dz_lift = _compute_smooth_arc_z_lift(
+            raw_cam_pts, raw_tgt_pts, buildings, origin_xy, lower_margin_deg=8.0, clearance_m=2.8, max_lift_m=10.0
+        )
+        for (cx_i, cy_i, cz_i), (tx_i, ty_i, tz_i) in zip(raw_cam_pts, raw_tgt_pts, strict=True):
+            cam_xs.append(cx_i)
+            cam_ys.append(cy_i)
+            cam_zs.append(cz_i + dz_lift)
+            tgt_xs.append(tx_i)
+            tgt_ys.append(ty_i)
+            tgt_zs.append(tz_i)
+
+    elif preset == "city_corridor_overview":
+        # Wide architectural drone shot spanning 2-3+ adjacent intersections simultaneously with smooth slow pan/drift!
+        cam_data.lens = 24.0
+        if config.use_dof:
+            cam_data.dof.aperture_fstop = max(11.0, float(config.fstop))
+        cor_start = hero.get("corridor_pan_start_xy") or hero.get("corridor_center_xy") or [fx + ox, fy + oy]
+        cor_end = hero.get("corridor_pan_end_xy") or hero.get("corridor_center_xy") or [fx + ox, fy + oy]
+        sx_t, sy_t = float(cor_start[0]) - ox, float(cor_start[1]) - oy
+        ex_t, ey_t = float(cor_end[0]) - ox, float(cor_end[1]) - oy
+        cor_az = float(hero.get("corridor_azimuth_rad", aerial_az))
+        cor_rad = float(hero.get("corridor_standoff_m", 118.0))
+        cor_z = float(hero.get("corridor_height_m", 84.0))
+        raw_sweep = float(hero.get("corridor_sweep_deg", 10.0))
+        eff_sweep = math.radians(raw_sweep if clip_dur_s >= 18.0 else max(5.0, raw_sweep * (clip_dur_s / 24.0)))
+
+        raw_cam_pts = []
+        raw_tgt_pts = []
+        for i, _ in enumerate(frames_1b):
+            u = i / float(max(1, frame_count - 1))
+            u_sm = u * u * (3.0 - 2.0 * u)
+            tx_i = sx_t + u_sm * (ex_t - sx_t)
+            ty_i = sy_t + u_sm * (ey_t - sy_t)
+            az_i = cor_az + (-0.5 * eff_sweep + eff_sweep * u_sm)
+            rad_i = cor_rad - 3.5 * math.sin(math.pi * u)
+            z_i = cor_z - 1.8 * math.sin(math.pi * u)
+            raw_cam_pts.append((tx_i + rad_i * math.cos(az_i), ty_i + rad_i * math.sin(az_i), z_i))
+            raw_tgt_pts.append((tx_i, ty_i, 1.2))
+
+        dz_lift = _compute_smooth_arc_z_lift(
+            raw_cam_pts, raw_tgt_pts, buildings, origin_xy, lower_margin_deg=7.5, clearance_m=3.5, max_lift_m=14.0
+        )
+        for (cx_i, cy_i, cz_i), (tx_i, ty_i, tz_i) in zip(raw_cam_pts, raw_tgt_pts, strict=True):
+            cam_xs.append(cx_i)
+            cam_ys.append(cy_i)
+            cam_zs.append(cz_i + dz_lift)
+            tgt_xs.append(tx_i)
+            tgt_ys.append(ty_i)
+            tgt_zs.append(tz_i)
+
+    elif preset == "split_screen_twin":
+        # Lower, punchier 34-38 deg locked synchronized hero angle looking diagonally down the busiest queued arterial!
+        cam_data.lens = 23.5 if config.vertical_fov_lock_16_9 else 30.0
+        if config.use_dof:
+            cam_data.dof.aperture_fstop = max(9.0, float(config.fstop))
+        sp_tgt = hero.get("split_target_xy") or hero.get("approach_target_xy") or [fx + ox, fy + oy]
+        tx_s = float(sp_tgt[0]) - ox
+        ty_s = float(sp_tgt[1]) - oy
+        sp_az = float(hero.get("split_azimuth_rad", aerial_az))
+        sp_rad = float(hero.get("split_standoff_m", 48.0))
+        sp_z = float(hero.get("split_height_m", 35.0))
+        # Ultra-gentle locked synchronized drift (1.6 deg identical on Left & Right twins!)
+        lock_arc_rad = math.radians(1.6)
+
+        raw_cam_pts = []
+        raw_tgt_pts = []
+        for i, _ in enumerate(frames_1b):
+            u = i / float(max(1, frame_count - 1))
+            u_sm = u * u * (3.0 - 2.0 * u)
+            az_i = sp_az + (-0.5 * lock_arc_rad + lock_arc_rad * u_sm)
+            raw_cam_pts.append((tx_s + sp_rad * math.cos(az_i), ty_s + sp_rad * math.sin(az_i), sp_z))
+            raw_tgt_pts.append((tx_s, ty_s, 1.0))
+
+        dz_lift = _compute_smooth_arc_z_lift(
+            raw_cam_pts, raw_tgt_pts, buildings, origin_xy, lower_margin_deg=7.5, clearance_m=2.8, max_lift_m=9.0
+        )
+        for (cx_i, cy_i, cz_i), (tx_i, ty_i, tz_i) in zip(raw_cam_pts, raw_tgt_pts, strict=True):
+            cam_xs.append(cx_i)
+            cam_ys.append(cy_i)
+            cam_zs.append(cz_i + dz_lift)
+            tgt_xs.append(tx_i)
+            tgt_ys.append(ty_i)
+            tgt_zs.append(tz_i)
+
+    elif preset == "intersection_aerial_study":
         # Primary v0.4 Cinema Drone Rig: 32mm on 16:9 full-frame (~25% wider to reveal 55-80m of all 4 approaches
         # and 10-20 simultaneous cars!); 22.5mm on 960x1080 portrait split-screen halves!
         cam_data.lens = 22.5 if config.vertical_fov_lock_16_9 else 32.0
