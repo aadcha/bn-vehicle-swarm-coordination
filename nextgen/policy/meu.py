@@ -144,7 +144,7 @@ def jerk_stopping_distance(
 
 
 _MOV_VCAP_CACHE: dict[
-    tuple[str, float, int, float, float, float, float, float],
+    tuple[str, int, float, float, float, int, float, float, float, float, float, float, float, float, float],
     tuple[np.ndarray, np.ndarray],
 ] = {}
 
@@ -158,22 +158,31 @@ def _movement_static_vcap_profile(
     lat_mu_fraction: float = 0.80,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cached exact 1D static curve speed ceiling along `mov.path.s` (pure map geometry)."""
+    abs_k = np.abs(mov.path.kappa)
+    k_max = float(np.max(abs_k)) if abs_k.size > 0 else 0.0
+    k_sum = float(np.sum(abs_k)) if abs_k.size > 0 else 0.0
     key = (
         mov.movement_id,
+        id(mov.path),
+        round(float(mov.speed_limit_mps), 4),
+        round(float(lat_mu_fraction), 4),
         round(float(mov.path.total_length), 4),
         int(mov.path.s.shape[0]),
         round(float(mov.path.xy[0, 0]), 2),
+        round(float(mov.path.xy[0, 1]), 2),
+        round(float(mov.path.xy[-1, 0]), 2),
         round(float(mov.path.xy[-1, 1]), 2),
-        round(float(v_max), 2),
-        round(float(a_curve_brk), 2),
-        round(float(mu_lat), 2),
+        round(k_max, 5),
+        round(k_sum, 5),
+        round(float(v_max), 3),
+        round(float(a_curve_brk), 3),
+        round(float(mu_lat), 3),
     )
     cached = _MOV_VCAP_CACHE.get(key)
     if cached is not None:
         return cached
 
     s_grid = mov.path.s
-    abs_k = np.abs(mov.path.kappa)
     n = int(s_grid.shape[0])
     if n >= 5:
         k_env = abs_k.copy()

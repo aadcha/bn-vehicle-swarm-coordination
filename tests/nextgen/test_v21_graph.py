@@ -747,6 +747,33 @@ def test_meu_causal_in_zone_parent_delay_cannot_unenter_conflict() -> None:
     assert float(p_risk[1]) > 0.90, f"In-zone delayed parent risk collapsed to {p_risk[1]:.3f}!"
 
 
+def test_meu_vcap_cache_key_isolated_across_speed_limits_and_geometry() -> None:
+    """G1 regression: _MOV_VCAP_CACHE must never return stale ceilings across speed_limit/lat_mu/geometry."""
+    from nextgen.policy.meu import _movement_static_vcap_profile
+
+    net_fast = build_grid_network(1, 1, speed_limit=13.89, name="cache_fast")
+    mov_fast = next(m for m in net_fast.movements.values() if m.turn == "L")
+    _, vc_fast = _movement_static_vcap_profile(mov_fast, v_max=13.89, a_curve_brk=3.0, mu_lat=0.65)
+    assert float(vc_fast.max()) > 6.0
+
+    # Same movement_id & path object, lower speed_limit_mps -> MUST NOT hit stale 13.89 ceiling!
+    mov_slow = replace(mov_fast, speed_limit_mps=5.0)
+    _, vc_slow = _movement_static_vcap_profile(mov_slow, v_max=13.89, a_curve_brk=3.0, mu_lat=0.65)
+    assert float(vc_slow.max()) <= 5.0 + 1e-9
+
+    # Same movement, stricter lat_mu_fraction -> MUST NOT hit stale 0.80 ceiling!
+    _, vc_tight = _movement_static_vcap_profile(
+        mov_fast, v_max=13.89, a_curve_brk=3.0, mu_lat=0.65, lat_mu_fraction=0.40
+    )
+    assert float(vc_tight.min()) < float(vc_fast.min()) - 1.0
+
+    # Same movement_id, different network geometry/curvature -> distinct profile!
+    net_tight = build_grid_network(1, 1, speed_limit=13.89, junction_half_size=6.0, name="cache_tight")
+    mov_tight = net_tight.movements[mov_fast.movement_id]
+    _, vc_geom = _movement_static_vcap_profile(mov_tight, v_max=13.89, a_curve_brk=3.0, mu_lat=0.65)
+    assert float(vc_geom.min()) < float(vc_fast.min()) - 0.5
+
+
 # =============================================================================
 # 4. End-to-End Regressions: Phase 2 Extreme s=2015 & ingolstadt7:W0 Jerk Fix
 # =============================================================================
