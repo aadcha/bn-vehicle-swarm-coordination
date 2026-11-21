@@ -13,7 +13,7 @@ Guarantees:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -40,18 +40,33 @@ from nextgen.dbn.graph import (
     CandidateGraph,
     EDGE_TYPE_CONFLICT,
     EDGE_TYPE_FOLLOW,
+    EDGE_TYPE_PEDESTRIAN,
+    NODE_TYPE_VEHICLE,
     N_TIME_BINS,
     R_COMM_DEFAULT_M,
     TIME_BIN_EDGES_S,
+    analytical_free_eta,
     compute_movement_free_eta_to_s,
     extract_candidate_graph,
     movement_conflict_ref_s,
+    project_vehicle_to_junction,
 )
 from nextgen.env.demand import generate_random_demand
 from nextgen.env.network import RoadNetwork
+from nextgen.env.pedestrians import (
+    PedMode,
+    generate_pedestrian_demand,
+    get_crosswalk_conflict_table,
+)
 from nextgen.env.simulator import TrafficSimulator, VehicleV2VState
 
-BehaviorPolicyName = Literal["gap_weave", "cautious_yield", "noisy_modulate"]
+BehaviorPolicyName = Literal[
+    "gap_weave",
+    "cautious_yield",
+    "noisy_modulate",
+    "neural_dbn_meu",
+    "neural_dbn_pure",
+]
 
 
 # =============================================================================
@@ -212,6 +227,70 @@ class _CausalRolloutPolicy:
                 if a_best < st_i.a_max - 1e-6:
                     conflict_accels[st_i.id] = a_best
 
+        # Optional causal crosswalk-pedestrian yielding when pedestrians are active in sim
+        ped_v2x = sim.get_pedestrian_v2x_states()
+        if ped_v2x:
+            cw_table = get_crosswalk_conflict_table(self.network)
+            peds_by_junc: dict[str, list[Any]] = {}
+            for ped in ped_v2x.values():
+                peds_by_junc.setdefault(ped.junction_id, []).append(ped)
+
+            for vid, st in states.items():
+                if st.current_junction is None or st.upcoming_movement_id is None:
+                    continue
+                j_peds = peds_by_junc.get(st.current_junction)
+                if not j_peds or not math.isfinite(st.dist_to_junction) or st.dist_to_junction > 75.0:
+                    continue
+                mov = self.network.movements.get(st.upcoming_movement_id)
+                if mov is None:
+                    continue
+                a_ped_best = conflict_accels.get(vid, st.a_max)
+                for ped in j_peds:
+                    cc = cw_table.conflict_between(mov.movement_id, ped.crosswalk_id)
+                    if cc is None:
+                        continue
+                    if ped.direction == 1:
+                        u_enter, u_exit = cc.u_enter_ped, cc.u_exit_ped
+                    else:
+                        u_enter = cc.crosswalk_len - cc.u_exit_ped
+                        u_exit = cc.crosswalk_len - cc.u_enter_ped
+                    u_enter_pad = max(0.0, u_enter - 0.5)
+                    u_exit_pad = min(cc.crosswalk_len, u_exit + 0.5)
+                    if ped.state == "crossing" and float(ped.u_along_crosswalk) >= u_exit_pad:
+                        continue
+                    d_phys_enter = float(st.dist_to_junction) + float(cc.s_enter_veh)
+                    d_enter = d_phys_enter - 0.8
+                    d_exit = float(st.dist_to_junction) + float(cc.s_exit_veh) + 0.8
+                    if d_exit <= -0.25:
+                        continue
+                    if ped.state != "crossing" and (d_phys_enter <= 0.25 or (st.in_junction and cc.is_exit_crosswalk)):
+                        continue
+
+                    u_cur = max(0.0, float(ped.u_along_crosswalk))
+                    v_w = max(0.8, float(ped.v_walk))
+                    ti_p = float(ped.est_time_to_step_off_s) + (u_enter_pad - u_cur) / v_w
+                    to_p = max(ti_p + 0.3, float(ped.est_time_to_step_off_s) + (u_exit_pad - u_cur) / v_w)
+
+                    v_app = max(0.5, min(float(st.v_max), float(st.speed_limit)))
+                    ti_v = (
+                        analytical_free_eta(d_enter, st.v, v_app, st.a_max)
+                        if cc.s_enter_veh - 0.8 <= 0.0
+                        else compute_movement_free_eta_to_s(st, mov, min(mov.length_m, max(0.0, cc.s_enter_veh - 0.8)))
+                    )
+                    to_v = max(ti_v + 0.25, ti_v + (d_exit - d_enter) / max(1.5, st.v))
+                    if ti_v < to_p + 0.65 and to_v > ti_p - 0.45 and d_enter > 0.2:
+                        t_clear = max(0.45, to_p + 0.55)
+                        v_des = min(st.v_max, max(0.0, (d_enter - 0.7) / t_clear))
+                        tau_tr = max(0.55, min(2.0, 0.45 * t_clear))
+                        a_mod = (v_des - st.v) / tau_tr
+                        if d_enter < 14.0 and to_p > 0.25:
+                            a_stop = -(st.v * st.v) / (2.0 * max(0.4, d_enter - 0.5))
+                            a_mod = min(a_mod, a_stop)
+                        if a_mod < a_ped_best:
+                            a_ped_best = a_mod
+                if a_ped_best < st.a_max - 1e-6:
+                    conflict_accels[vid] = a_ped_best
+
         cmds: dict[str, float] = {}
         for vid, st in states.items():
             v0 = max(1.0, min(float(st.v_max), float(st.speed_limit)) * self._cruise_factor(vid))
@@ -315,6 +394,8 @@ class EpisodeRecord:
     sim_metrics: dict[str, Any]
     # List of timesteps, each timestep is a tuple of JunctionStepSamples (sorted by junction_id)
     timesteps: tuple[tuple[JunctionStepSample, ...], ...]
+    ped_rate_per_junction_s: float = 0.0
+    ped_cohort_sha256: str = ""
 
     def to_tensor_dict(self) -> dict[str, Any]:
         return {
@@ -325,6 +406,8 @@ class EpisodeRecord:
             "policy_name": self.policy_name,
             "cohort_sha256": self.cohort_sha256,
             "dt_ctrl": float(self.dt_ctrl),
+            "ped_rate_per_junction_s": float(self.ped_rate_per_junction_s),
+            "ped_cohort_sha256": str(self.ped_cohort_sha256),
             "sim_metrics": {
                 k: (float(v) if isinstance(v, (np.floating, float)) else (int(v) if isinstance(v, (np.integer, int)) else v))
                 for k, v in self.sim_metrics.items()
@@ -347,6 +430,8 @@ class EpisodeRecord:
                 tuple(JunctionStepSample.from_tensor_dict(s) for s in step_list)
                 for step_list in d["timesteps"]
             ),
+            ped_rate_per_junction_s=float(d.get("ped_rate_per_junction_s", 0.0)),
+            ped_cohort_sha256=str(d.get("ped_cohort_sha256", "")),
         )
 
 
@@ -382,9 +467,15 @@ def generate_episode(
     dt_ctrl: float = 0.10,
     r_comm_m: float = R_COMM_DEFAULT_M,
     network_cache: dict[str, RoadNetwork] | None = None,
+    ped_rate_per_junction_s: float = 0.0,
+    ped_mode: PedMode = "lightless_curb_assertive",
+    controller: Callable[[TrafficSimulator], Mapping[str, float]] | None = None,
 ) -> EpisodeRecord:
     """Simulate one unbiased causal rollout and extract strictly retrospective DBN targets.
 
+    Supports both offline behavioral policies (`gap_weave`, `cautious_yield`, `noisy_modulate`)
+    and on-policy closed-loop DBN rollouts (`neural_dbn_meu`, `neural_dbn_pure`), plus optional
+    crosswalk pedestrians (`ped_rate_per_junction_s > 0.0`).
     Raises `ValueError` immediately if `(topology_name, seed, split)` violates I-R2.
     """
     spec = validate_topology_and_seed_for_split(topology_name, seed, split)
@@ -402,6 +493,17 @@ def generate_episode(
         duration_s=float(duration_s),
         arrival_rate_veh_per_s=float(arrival_rate_veh_per_s),
     )
+    ped_rate = max(0.0, float(ped_rate_per_junction_s))
+    ped_cohort = (
+        generate_pedestrian_demand(
+            network,
+            seed=int(seed),
+            duration_s=float(duration_s),
+            arrival_rate_per_junction_s=ped_rate,
+        )
+        if ped_rate > 0.0
+        else None
+    )
     sim = TrafficSimulator(
         network,
         demand,
@@ -409,8 +511,58 @@ def generate_episode(
         dt_phys=0.02,
         signal_mode="none",
         r_comm_m=float(r_comm_m),
+        pedestrian_cohort=ped_cohort,
+        ped_mode=ped_mode,
     )
-    policy = _CausalRolloutPolicy(network, policy_name, seed=int(seed))
+
+    if controller is not None:
+        if hasattr(controller, "reset"):
+            controller.reset(network)  # type: ignore[attr-defined]
+        policy: Callable[[TrafficSimulator], Mapping[str, float]] = controller
+    elif policy_name in ("gap_weave", "cautious_yield", "noisy_modulate"):
+        policy = _CausalRolloutPolicy(network, policy_name, seed=int(seed))
+    elif policy_name in ("neural_dbn_meu", "neural_dbn_pure"):
+        from nextgen.policy.coordinator import EmergentDBNCoordinator, resolve_artifact_path
+        from nextgen.policy.meu import MEUConfig
+        from nextgen.train.train_dbn import load_trained_dbn
+        from nextgen.train.train_policy import load_trained_policy
+
+        dbn_m, _ = load_trained_dbn(
+            resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3.pt"),
+            resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3_meta.json"),
+            verify_sha256=True,
+            device="cpu",
+        )
+        pol_m, _ = load_trained_policy(
+            resolve_artifact_path("outputs/nextgen/models/weaving_policy_stage4.pt"),
+            resolve_artifact_path("outputs/nextgen/models/weaving_policy_stage4_meta.json"),
+            verify_sha256=True,
+            device="cpu",
+        )
+        coord_mode = "meu" if policy_name == "neural_dbn_meu" else "pure"
+        coord = EmergentDBNCoordinator(
+            dbn_m,
+            pol_m,
+            mode=coord_mode,
+            ablation="none",
+            r_comm_m=float(r_comm_m),
+            meu_config=MEUConfig(lambda_coll=100.0, gamma_dev=0.08),
+            deterministic=True,
+            device="cpu",
+        )
+        coord.reset(network)
+        policy = coord
+    else:
+        raise ValueError(f"Unknown rollout policy {policy_name!r}.")
+
+    build_ped_graph_fn = None
+    cw_table = None
+    if ped_cohort is not None:
+        from nextgen.policy.coordinator import _build_junction_candidate_graph_with_ped_v2x
+
+        build_ped_graph_fn = _build_junction_candidate_graph_with_ped_v2x
+        cw_table = get_crosswalk_conflict_table(network)
+
     horizon = float(max_time_s) if max_time_s is not None else (float(duration_s) + 25.0)
 
     # Pass 1: Strictly causal rollout recording ONLY causal CandidateGraphs + raw kinematics
@@ -420,21 +572,49 @@ def generate_episode(
     veh_traj: dict[str, list[tuple[int, float, float, float, float, float, str | None, float]]] = {}
     # Per-(vid, mov_id) progression: list of (step_idx, t_k, s_in_mov = -dist_to_junction)
     mov_prog: dict[tuple[str, str], list[tuple[int, float, float]]] = {}
+    # Per-pedestrian realized crosswalk crossing windows for retrospective EDGE_TYPE_PEDESTRIAN labels
+    ped_cw_id: dict[str, str] = {}
+    ped_cross_times: dict[str, list[float]] = {}
+    ped_active_times: dict[str, list[float]] = {}
 
     step_idx = 0
     while not sim.is_done and sim.t < horizon - 1e-9:
         t_cur = float(sim.t)
         v2v = sim.get_v2v_states()
+        ped_v2x = sim.get_pedestrian_v2x_states() if ped_cohort is not None else {}
+
+        if ped_v2x:
+            for pid, ped in ped_v2x.items():
+                ped_cw_id[pid] = ped.crosswalk_id
+                ped_active_times.setdefault(pid, []).append(t_cur)
+                if ped.state == "crossing":
+                    ped_cross_times.setdefault(pid, []).append(t_cur)
+
         if v2v:
             hoods = sim.get_intersection_neighborhoods(r_comm_m=r_comm_m, include_exiting=False, v2v_states=v2v)
+            ped_by_junc: dict[str, list[Any]] = {}
+            if ped_v2x:
+                for ped in ped_v2x.values():
+                    jid_p = ped.junction_id
+                    if jid_p in hoods:
+                        jxy = network.junctions[jid_p].xy
+                        if math.hypot(float(ped.x) - jxy[0], float(ped.y) - jxy[1]) <= r_comm_m + 1e-9:
+                            ped_by_junc.setdefault(jid_p, []).append(ped)
+
             step_cands: dict[str, CandidateGraph] = {}
             step_vmap: dict[str, dict[str, VehicleV2VState]] = {}
             for jid in sorted(hoods.keys()):
                 vehs = hoods[jid]
                 if not vehs:
                     continue
-                step_cands[jid] = extract_candidate_graph(jid, vehs, network, r_comm_m=r_comm_m)
-                step_vmap[jid] = {st.id: st for st in vehs}
+                j_peds = ped_by_junc.get(jid)
+                if j_peds and build_ped_graph_fn is not None:
+                    cand_j, _ = build_ped_graph_fn(jid, vehs, j_peds, network, r_comm_m=r_comm_m)
+                else:
+                    cand_j = extract_candidate_graph(jid, vehs, network, r_comm_m=r_comm_m)
+                step_cands[jid] = cand_j
+                # Project each vehicle onto `jid` so multi-junction labels align with `cand_j`
+                step_vmap[jid] = {st.id: (project_vehicle_to_junction(st, jid) or st) for st in vehs}
             if step_cands:
                 raw_steps.append((step_idx, t_cur, step_cands, step_vmap))
 
@@ -461,10 +641,18 @@ def generate_episode(
                         float(st.dist_to_junction),
                     )
                 )
+                seen_movs: set[str] = set()
                 if st.upcoming_movement_id is not None and math.isfinite(st.dist_to_junction):
+                    seen_movs.add(st.upcoming_movement_id)
                     mov_prog.setdefault((vid, st.upcoming_movement_id), []).append(
                         (step_idx, t_cur, -float(st.dist_to_junction))
                     )
+                for ref in st.upcoming_junctions:
+                    if ref.movement_id not in seen_movs and math.isfinite(ref.dist_to_junction):
+                        seen_movs.add(ref.movement_id)
+                        mov_prog.setdefault((vid, ref.movement_id), []).append(
+                            (step_idx, t_cur, -float(ref.dist_to_junction))
+                        )
 
         cmds = policy(sim)
         sim.step(cmds)
@@ -520,6 +708,8 @@ def generate_episode(
             y_yield_mask = np.zeros((n,), dtype=bool)
 
             for i, vid in enumerate(cand.node_ids):
+                if int(cand.node_types[i]) != NODE_TYPE_VEHICLE:
+                    continue
                 traj = veh_traj.get(vid)
                 pos = veh_step_pos.get((vid, s_idx))
                 st = vmap.get(vid)
@@ -597,6 +787,28 @@ def generate_episode(
                 vid_v = cand.node_ids[v]
                 stu = vmap.get(uid)
                 stv = vmap.get(vid_v)
+
+                if etype == EDGE_TYPE_PEDESTRIAN:
+                    if stv is None or cw_table is None:
+                        continue
+                    mv = stv.upcoming_movement_id
+                    cw_id = ped_cw_id.get(uid)
+                    if mv is None or cw_id is None:
+                        continue
+                    cc = cw_table.conflict_between(mv, cw_id)
+                    if cc is None:
+                        continue
+                    tv = _get_cross_time(vid_v, mv, float(cc.s_enter_veh))
+                    p_ts = ped_cross_times.get(uid) or ped_active_times.get(uid)
+                    if tv is not None and p_ts:
+                        t_p0 = p_ts[0]
+                        t_p1 = p_ts[-1]
+                        if max(tv, t_p1) >= t_cur - 0.1:
+                            gap_s = max(0.0, t_p0 - tv, tv - t_p1)
+                            y_inter[e] = 1.0 if gap_s <= 3.5 else 0.0
+                            y_inter_mask[e] = True
+                    continue
+
                 if stu is None or stv is None:
                     continue
 
@@ -652,6 +864,8 @@ def generate_episode(
         dt_ctrl=float(dt_ctrl),
         sim_metrics=sim_metrics,
         timesteps=tuple(episode_timesteps),
+        ped_rate_per_junction_s=ped_rate,
+        ped_cohort_sha256=ped_cohort.ped_cohort_sha256 if ped_cohort is not None else "",
     )
 
 

@@ -29,6 +29,7 @@ class TopologySpec:
     speed_limit: float | tuple[float, float]
     seed_min: int
     seed_max: int  # inclusive
+    lanes_per_direction: int = 1
 
     @property
     def num_junctions(self) -> int:
@@ -47,6 +48,7 @@ class TopologySpec:
             self.block_lengths_y,
             self.fringe_length,
             self.speed_limit,
+            self.lanes_per_direction,
         )
 
     def build_network(self) -> RoadNetwork:
@@ -55,6 +57,7 @@ class TopologySpec:
             cols=self.cols,
             block_lengths_x=self.block_lengths_x if self.cols > 1 else 100.0,
             block_lengths_y=self.block_lengths_y if self.rows > 1 else 100.0,
+            lanes_per_direction=self.lanes_per_direction,
             fringe_length=self.fringe_length,
             speed_limit=self.speed_limit,
             name=self.name,
@@ -102,6 +105,32 @@ TRAIN_TOPOLOGIES: tuple[TopologySpec, ...] = (
         seed_min=1000,
         seed_max=1999,
     ),
+    TopologySpec(
+        name="train_arterial_2lane",
+        split="train",
+        rows=1,
+        cols=2,
+        block_lengths_x=(40.0,),
+        block_lengths_y=(),
+        fringe_length=90.0,
+        speed_limit=13.89,
+        seed_min=1000,
+        seed_max=1999,
+        lanes_per_direction=2,
+    ),
+    TopologySpec(
+        name="train_grid2x2_short",
+        split="train",
+        rows=2,
+        cols=2,
+        block_lengths_x=(40.0,),
+        block_lengths_y=(60.0,),
+        fringe_length=90.0,
+        speed_limit=(11.11, 13.89),
+        seed_min=1000,
+        seed_max=1999,
+        lanes_per_direction=1,
+    ),
 )
 
 VAL_TOPOLOGIES: tuple[TopologySpec, ...] = (
@@ -128,6 +157,19 @@ VAL_TOPOLOGIES: tuple[TopologySpec, ...] = (
         speed_limit=13.89,
         seed_min=2000,
         seed_max=2099,
+    ),
+    TopologySpec(
+        name="val_arterial_2lane_50",
+        split="val",
+        rows=1,
+        cols=2,
+        block_lengths_x=(50.0,),
+        block_lengths_y=(),
+        fringe_length=90.0,
+        speed_limit=12.50,
+        seed_min=2000,
+        seed_max=2099,
+        lanes_per_direction=2,
     ),
 )
 

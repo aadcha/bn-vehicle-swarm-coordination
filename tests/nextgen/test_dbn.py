@@ -36,12 +36,13 @@ from nextgen.dbn import (
     orient_candidate_graph,
 )
 from nextgen.env import TrafficSimulator, build_grid_network, generate_random_demand
+from nextgen.policy.coordinator import resolve_artifact_path
 from nextgen.train import evaluate_dbn_model, load_trained_dbn
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CKPT_PATH = REPO_ROOT / "outputs" / "nextgen" / "models" / "dbn_updater_stage3.pt"
-META_PATH = REPO_ROOT / "outputs" / "nextgen" / "models" / "dbn_updater_stage3_meta.json"
-MANIFEST_PATH = REPO_ROOT / "outputs" / "nextgen" / "datasets" / "manifest.json"
+CKPT_PATH = resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3.pt")
+META_PATH = resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3_meta.json")
+MANIFEST_PATH = resolve_artifact_path("outputs/nextgen/datasets/manifest.json")
 
 
 # =============================================================================
@@ -424,8 +425,14 @@ def test_split_disjointness_and_ir2_guards() -> None:
     train_names = {s.name for s in SPLIT_TOPOLOGIES["train"]}
     val_names = {s.name for s in SPLIT_TOPOLOGIES["val"]}
     test_names = {s.name for s in SPLIT_TOPOLOGIES["zero_shot_test"]}
-    assert train_names == {"train_grid1x1", "train_grid2x2", "train_grid2x3_asym"}
-    assert val_names == {"val_grid2x2_125", "val_grid2x3_115"}
+    assert train_names == {
+        "train_grid1x1",
+        "train_grid2x2",
+        "train_grid2x3_asym",
+        "train_arterial_2lane",
+        "train_grid2x2_short",
+    }
+    assert val_names == {"val_grid2x2_125", "val_grid2x3_115", "val_arterial_2lane_50"}
     assert test_names == {"unseen_grid3x3_asym", "unseen_grid4x4_city"}
     assert not (train_names & val_names)
     assert not (train_names & test_names)
@@ -509,9 +516,7 @@ def test_trained_checkpoint_and_val_calibration_gate(tmp_path: Path) -> None:
     # 2. Load held-out VAL episodes verified by manifest SHA-256 (disjoint from train!)
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     val_info = manifest["splits"]["val"]
-    val_path = Path(val_info["file"])
-    if not val_path.is_absolute():
-        val_path = REPO_ROOT / val_path
+    val_path = resolve_artifact_path(val_info["file"])
     val_eps = load_episode_dataset(val_path, expected_sha256=val_info["sha256"])
     assert len(val_eps) >= 2
     assert all(ep.split == "val" for ep in val_eps)
