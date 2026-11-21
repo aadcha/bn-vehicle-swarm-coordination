@@ -360,12 +360,18 @@ class RouteGeometry:
             seg_limits[mask] = np.minimum(seg_limits[mask], seg.speed_limit_mps)
 
         abs_k = np.abs(self.path.kappa)
-        # Cell-envelope curvature max over immediate adjacent knots guarantees continuous
-        # v_cap(s)^2 * |kappa(s)| <= lat_mu_fraction * mu_lat * g even between grid knots
-        if n >= 3:
-            k_env = np.maximum(abs_k, np.maximum(np.roll(abs_k, 1), np.roll(abs_k, -1)))
-            k_env[0] = max(abs_k[0], abs_k[1])
-            k_env[-1] = max(abs_k[-1], abs_k[-2])
+        # 5-point (+/-2 knot) cell-envelope curvature max guarantees smooth continuous
+        # v_cap(s)^2 * |kappa(s)| <= lat_mu_fraction * mu_lat * g across sharp OSM vertices
+        if n >= 5:
+            k_env = abs_k.copy()
+            k_env[1:] = np.maximum(k_env[1:], abs_k[:-1])
+            k_env[:-1] = np.maximum(k_env[:-1], abs_k[1:])
+            k_env[2:] = np.maximum(k_env[2:], abs_k[:-2])
+            k_env[:-2] = np.maximum(k_env[:-2], abs_k[2:])
+        elif n >= 3:
+            k_env = abs_k.copy()
+            k_env[1:] = np.maximum(k_env[1:], abs_k[:-1])
+            k_env[:-1] = np.maximum(k_env[:-1], abs_k[1:])
         else:
             k_env = abs_k
         v_curve = np.where(
@@ -489,11 +495,27 @@ class RoadNetwork:
             self.bounds = (0.0, 0.0, 0.0, 0.0)
 
         self._route_cache: dict[tuple[str, ...], RouteGeometry] = {}
+        self._conflict_junctions: tuple[Junction, ...] = tuple(
+            j for j in self.junctions.values() if j.is_intersection or len(j.conflicts) > 0
+        )
+        self._conflict_junction_ids: frozenset[str] = frozenset(
+            j.junction_id for j in self._conflict_junctions
+        )
 
     @property
     def intersections(self) -> list[Junction]:
         """All real intersections (excluding fringe dead-end boundary nodes)."""
         return [j for j in self.junctions.values() if j.is_intersection]
+
+    @property
+    def conflict_junctions(self) -> list[Junction]:
+        """All junctions that are real intersections OR have geometric conflict zones (e.g. Y-merges)."""
+        return list(self._conflict_junctions)
+
+    @property
+    def conflict_junction_ids(self) -> frozenset[str]:
+        """O(1) set of junction IDs in `conflict_junctions`."""
+        return self._conflict_junction_ids
 
     @property
     def max_speed_limit_mps(self) -> float:

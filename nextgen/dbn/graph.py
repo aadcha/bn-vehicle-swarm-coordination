@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Any
 
@@ -647,6 +647,61 @@ class DirectedDBNGraph:
         }
 
 
+def project_vehicle_to_junction(
+    st: VehicleV2VState,
+    junction_id: str,
+) -> VehicleV2VState | None:
+    """Project a causal `VehicleV2VState` onto a specific upcoming conflict `junction_id`.
+
+    - When `st.current_junction == junction_id`, returns `st` verbatim (preserving 100%
+      backward compatibility with single-junction callers and `replace(st, ...)` tests).
+    - Otherwise searches `st.upcoming_junctions` for `junction_id` and returns a projected
+      view carrying exact per-junction `(movement_id, dist_to_junction, in_junction, free_eta)`.
+    """
+    if st.current_junction == junction_id:
+        return st
+    for ref in st.upcoming_junctions:
+        if ref.junction_id == junction_id:
+            return replace(
+                st,
+                current_junction=ref.junction_id,
+                upcoming_movement_id=ref.movement_id,
+                dist_to_junction=ref.dist_to_junction,
+                in_junction=ref.in_junction,
+                turn_intent=ref.turn_intent,
+                free_eta=ref.free_eta,
+            )
+    return None
+
+
+def vehicle_physical_stopping_distance(
+    v_mps: float,
+    a_mps2: float,
+    a_min_mps2: float,
+    *,
+    dt_ctrl: float = 0.10,
+    j_max_mps3: float = 4.0,
+) -> float:
+    """Exact causal stopping distance from `(v, a)` with jerk ramp to `a_min` + 1 control step."""
+    v_pos = max(0.0, float(v_mps))
+    if v_pos <= 1e-6:
+        return 0.0
+    a_m = min(-0.5, float(a_min_mps2))
+    jm = max(0.5, float(j_max_mps3))
+    a_init = max(a_m, float(a_mps2))
+
+    t_r = (a_init - a_m) / jm
+    disc = max(0.0, a_init * a_init + 2.0 * jm * v_pos)
+    t_zero = (a_init + math.sqrt(disc)) / jm
+    if t_zero <= t_r:
+        d_brk = max(0.0, v_pos * t_zero + 0.5 * a_init * (t_zero * t_zero) - (jm / 6.0) * (t_zero ** 3))
+    else:
+        v_after = max(0.0, v_pos + 0.5 * (a_init + a_m) * t_r)
+        d_ramp = v_pos * t_r + (a_init / 3.0 + a_m / 6.0) * (t_r * t_r)
+        d_brk = max(0.0, d_ramp + (v_after * v_after) / (2.0 * abs(a_m)))
+    return d_brk + v_pos * max(0.0, float(dt_ctrl))
+
+
 # =============================================================================
 # Candidate Graph Extractor & Lane-Monotone DAG Orienter
 # =============================================================================
@@ -663,6 +718,8 @@ def extract_candidate_graph(
     """Build local per-intersection causal candidate interaction graph strictly within `r_comm_m`.
 
     Pure V2V kinematics & static map conflict geometry — ZERO future info and ZERO legacy event hacks.
+    Supports multi-junction `upcoming_junctions` within `r_comm_m` and physical point-of-no-return
+    committed-vehicle priority consistency.
     """
     if junction_id not in network.junctions:
         raise ValueError(f"Unknown junction_id {junction_id!r} for network {network.name!r}.")
@@ -670,14 +727,21 @@ def extract_candidate_graph(
     jx, jy = junc.xy
     radius = float(r_comm_m)
 
-    # Filter vehicles strictly to this junction neighborhood within R_comm
-    vehs: list[VehicleV2VState] = []
-    for st in vehicle_states:
-        if st.current_junction != junction_id:
+    # Filter & project vehicles strictly to this junction neighborhood within R_comm
+    vehs_pairs: list[tuple[VehicleV2VState, VehicleV2VState]] = []  # (projected, original)
+    seen_vids: set[str] = set()
+    for orig_st in vehicle_states:
+        if orig_st.id in seen_vids:
             continue
-        if math.hypot(float(st.x) - jx, float(st.y) - jy) <= radius + 1e-9:
-            vehs.append(st)
-    vehs.sort(key=lambda s: s.id)
+        proj_st = project_vehicle_to_junction(orig_st, junction_id)
+        if proj_st is None:
+            continue
+        if math.hypot(float(proj_st.x) - jx, float(proj_st.y) - jy) <= radius + 1e-9:
+            vehs_pairs.append((proj_st, orig_st))
+            seen_vids.add(orig_st.id)
+    vehs_pairs.sort(key=lambda pair: pair[0].id)
+    vehs: list[VehicleV2VState] = [p[0] for p in vehs_pairs]
+    orig_vehs: list[VehicleV2VState] = [p[1] for p in vehs_pairs]
 
     # Filter Phase-2-ready pedestrians within R_comm
     peds: list[PedestrianV2VState] = []
@@ -723,6 +787,8 @@ def extract_candidate_graph(
     veh_from_lane: list[str | None] = []
     veh_mov_id: list[str | None] = []
     veh_mov_obj: list[Movement | None] = []
+    veh_is_primary: list[bool] = []
+    vid_to_idx: dict[str, int] = {}
 
     for idx, st in enumerate(vehs):
         mov_id = st.upcoming_movement_id
@@ -731,12 +797,14 @@ def extract_candidate_graph(
         ref_eta = compute_vehicle_reference_eta(st, network)
 
         node_ids.append(st.id)
+        vid_to_idx[st.id] = idx
         node_types[idx] = NODE_TYPE_VEHICLE
         node_feats[idx] = _encode_vehicle_node(st, (jx, jy), ref_eta, radius)
         free_etas[idx] = float(max(-2.0, min(20.0, ref_eta)))
         veh_from_lane.append(from_lid)
         veh_mov_id.append(mov_id)
         veh_mov_obj.append(mov)
+        veh_is_primary.append(orig_vehs[idx].current_junction == junction_id)
 
     for k, ped in enumerate(peds):
         idx = n_veh + k
@@ -760,6 +828,7 @@ def extract_candidate_graph(
     ov_uv: list[np.ndarray] = []
     ov_vu: list[np.ndarray] = []
     follow_pairs_ordered: list[tuple[int, int]] = []
+    follow_pair_set: set[tuple[int, int]] = set()
 
     def _add_pair(
         u: int,
@@ -798,11 +867,47 @@ def extract_candidate_graph(
         ov_uv.append(compute_conflict_overlap_matrix(ti_u, to_u, ti_v, to_v, etype))
         ov_vu.append(compute_conflict_overlap_matrix(ti_v, to_v, ti_u, to_u, etype))
 
+    def _add_follow_pair(lead_i: int, foll_i: int) -> None:
+        if lead_i == foll_i or (lead_i, foll_i) in follow_pair_set:
+            return
+        follow_pair_set.add((lead_i, foll_i))
+        follow_pairs_ordered.append((lead_i, foll_i))
+        st_l = vehs[lead_i]
+        st_f = vehs[foll_i]
+
+        # Reference crossing times at stop-line (s_mov = 0.0) + physical headway envelope
+        tau_l = compute_movement_free_eta_to_s(st_l, veh_mov_obj[lead_i], 0.0)
+        tau_f = compute_movement_free_eta_to_s(st_f, veh_mov_obj[foll_i], 0.0)
+        v_ref = max(3.0, min(float(st_l.v_max), float(st_f.v_max), max(float(st_l.v), float(st_f.v), 4.0)))
+        h_follow = (0.5 * (float(st_l.L) + float(st_f.L)) + 2.5) / v_ref
+        _add_pair(
+            lead_i,
+            foll_i,
+            EDGE_TYPE_FOLLOW,
+            CONFLICT_SUBTYPE_NONE,
+            True,
+            st_l.x,
+            st_l.y,
+            st_l.yaw,
+            st_l.v,
+            st_f.x,
+            st_f.y,
+            st_f.yaw,
+            st_f.v,
+            tau_l,
+            tau_l + h_follow,
+            tau_f,
+            tau_f + h_follow,
+        )
+
     # 1. Same-approach FOLLOW chains (strictly ordered leader -> follower by dist_to_junction)
+    #    Primary vehicles physically on `flid` form exact approach chains; upstream multi-junction
+    #    vehicles link strictly via their causal same-route `leader_id` (avoiding bogus links
+    #    between perpendicular upstream approaches that haven't merged onto `flid` yet).
     by_approach: dict[str, list[int]] = {}
     for idx in range(n_veh):
         flid = veh_from_lane[idx]
-        if flid is not None:
+        if flid is not None and veh_is_primary[idx]:
             by_approach.setdefault(flid, []).append(idx)
 
     for flid in sorted(by_approach.keys()):
@@ -812,44 +917,41 @@ def extract_candidate_graph(
         # Smaller dist_to_junction == further forward == physical leader
         chain.sort(key=lambda idx: (float(vehs[idx].dist_to_junction), vehs[idx].id))
         for k in range(len(chain) - 1):
-            lead_i = chain[k]
-            foll_i = chain[k + 1]
-            st_l = vehs[lead_i]
-            st_f = vehs[foll_i]
-            follow_pairs_ordered.append((lead_i, foll_i))
+            _add_follow_pair(chain[k], chain[k + 1])
 
-            # Reference crossing times at stop-line (s_mov = 0.0) + physical headway envelope
-            tau_l = compute_movement_free_eta_to_s(st_l, veh_mov_obj[lead_i], 0.0)
-            tau_f = compute_movement_free_eta_to_s(st_f, veh_mov_obj[foll_i], 0.0)
-            v_ref = max(3.0, min(float(st_l.v_max), float(st_f.v_max), max(float(st_l.v), float(st_f.v), 4.0)))
-            h_follow = (0.5 * (float(st_l.L) + float(st_f.L)) + 2.5) / v_ref
-            _add_pair(
-                lead_i,
-                foll_i,
-                EDGE_TYPE_FOLLOW,
-                CONFLICT_SUBTYPE_NONE,
-                True,
-                st_l.x,
-                st_l.y,
-                st_l.yaw,
-                st_l.v,
-                st_f.x,
-                st_f.y,
-                st_f.yaw,
-                st_f.v,
-                tau_l,
-                tau_l + h_follow,
-                tau_f,
-                tau_f + h_follow,
-            )
+    # Cross-stub physical same-route leader edges for multi-junction vehicles within R_comm
+    for foll_i in range(n_veh):
+        if veh_is_primary[foll_i]:
+            continue
+        orig_f = orig_vehs[foll_i]
+        lid = orig_f.leader_id
+        if lid is None or not math.isfinite(orig_f.leader_gap_m) or float(orig_f.leader_gap_m) > radius:
+            continue
+        lead_i = vid_to_idx.get(lid)
+        if lead_i is None or lead_i == foll_i:
+            continue
+        if float(vehs[lead_i].dist_to_junction) < float(vehs[foll_i].dist_to_junction) - 1e-6:
+            _add_follow_pair(lead_i, foll_i)
+
+    follow_pairs_ordered.sort(
+        key=lambda p: (
+            float(vehs[p[0]].dist_to_junction),
+            float(vehs[p[1]].dist_to_junction),
+            vehs[p[0]].id,
+            vehs[p[1]].id,
+        )
+    )
 
     # 2. Cross-approach / merging CONFLICT pairs using exact geometric ConflictZone intervals
+    #    with kinematic point-of-no-return priority consistency (Step 2)
     for a in range(n_veh - 1):
         ma_id = veh_mov_id[a]
         if ma_id is None:
             continue
         st_a = vehs[a]
         mov_a = veh_mov_obj[a]
+        len_pad_a = 0.5 * max(0.0, float(st_a.L) - 4.5) + 0.35
+        d_stop_a = vehicle_physical_stopping_distance(st_a.v, st_a.a, st_a.a_min)
         for b in range(a + 1, n_veh):
             # Same-approach vehicles are already strictly ordered in FOLLOW chains
             if veh_from_lane[a] is not None and veh_from_lane[a] == veh_from_lane[b]:
@@ -880,25 +982,43 @@ def extract_candidate_graph(
             else:
                 csub = CONFLICT_SUBTYPE_DIVERGING
 
-            _add_pair(
-                a,
-                b,
-                EDGE_TYPE_CONFLICT,
-                csub,
-                False,
-                st_a.x,
-                st_a.y,
-                st_a.yaw,
-                st_a.v,
-                st_b.x,
-                st_b.y,
-                st_b.yaw,
-                st_b.v,
-                ti_a,
-                to_a,
-                ti_b,
-                to_b,
-            )
+            # Point-of-no-return committed-vehicle consistency:
+            # Never ask a physically unstoppable vehicle to yield to one that can still stop!
+            len_pad_b = 0.5 * max(0.0, float(st_b.L) - 4.5) + 0.35
+            d_enter_a = float(st_a.dist_to_junction) + float(cz.s_enter_a) - len_pad_a
+            d_enter_b = float(st_b.dist_to_junction) + float(cz.s_enter_b) - len_pad_b
+            d_stop_b = vehicle_physical_stopping_distance(st_b.v, st_b.a, st_b.a_min)
+
+            a_in_zone = d_enter_a <= 0.0
+            b_in_zone = d_enter_b <= 0.0
+            a_committed = d_enter_a <= d_stop_a
+            b_committed = d_enter_b <= d_stop_b
+            a_stoppable = d_enter_a > d_stop_a + 0.5
+            b_stoppable = d_enter_b > d_stop_b + 0.5
+
+            # Tier 1: Already physically inside the conflict zone ALWAYS outranks a vehicle outside it.
+            # Tier 2: Past physical stopping distance (point of no return) outranks a stoppable vehicle.
+            if (a_in_zone and not b_in_zone) or (a_committed and b_stoppable):
+                _add_pair(
+                    a, b, EDGE_TYPE_CONFLICT, csub, True,
+                    st_a.x, st_a.y, st_a.yaw, st_a.v,
+                    st_b.x, st_b.y, st_b.yaw, st_b.v,
+                    ti_a, to_a, ti_b, to_b,
+                )
+            elif (b_in_zone and not a_in_zone) or (b_committed and a_stoppable):
+                _add_pair(
+                    b, a, EDGE_TYPE_CONFLICT, csub, True,
+                    st_b.x, st_b.y, st_b.yaw, st_b.v,
+                    st_a.x, st_a.y, st_a.yaw, st_a.v,
+                    ti_b, to_b, ti_a, to_a,
+                )
+            else:
+                _add_pair(
+                    a, b, EDGE_TYPE_CONFLICT, csub, False,
+                    st_a.x, st_a.y, st_a.yaw, st_a.v,
+                    st_b.x, st_b.y, st_b.yaw, st_b.v,
+                    ti_a, to_a, ti_b, to_b,
+                )
 
     # 3. Phase-2-ready PEDESTRIAN -> VEHICLE fixed-root edges
     for k, ped in enumerate(peds):
@@ -977,13 +1097,97 @@ def extract_candidate_graph(
     )
 
 
+def _resolve_fixed_precedence_dag(
+    cand: CandidateGraph,
+) -> tuple[list[int], list[list[int]], set[int]]:
+    """Build guaranteed-acyclic hard precedence DAG combining `FOLLOW` & committed `CONFLICT` pairs.
+
+    Tier 1: physical `FOLLOW` chains (`follow_pairs_ordered`) are added first.
+    Tier 2: committed-vehicle `CONFLICT` edges (`pair_fixed_dir == True`) are added greedily in
+    deterministic permutation-equivariant order (earliest conflict entry `tau_in_u` first); any
+    rare cycle-closing edge (e.g., 3 mutually committed vehicles) is cleanly demoted to continuous
+    priority ordering so `DirectedDBNGraph.assert_is_dag()` holds unconditionally.
+    """
+    n = cand.num_nodes
+    out_adj: list[list[int]] = [[] for _ in range(n)]
+    out_sets: list[set[int]] = [set() for _ in range(n)]
+    indeg = [0] * n
+    demoted_pairs: set[int] = set()
+
+    def _can_reach(start: int, target: int) -> bool:
+        if start == target:
+            return True
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nxt in out_adj[cur]:
+                if nxt == target:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return False
+
+    def _try_add(u: int, v: int) -> bool:
+        if u == v:
+            return False
+        if v in out_sets[u]:
+            return True
+        if _can_reach(v, u):
+            return False
+        out_adj[u].append(v)
+        out_sets[u].add(v)
+        indeg[v] += 1
+        return True
+
+    # Tier 1: physical FOLLOW chains
+    for lead_idx, foll_idx in cand.follow_pairs_ordered:
+        _try_add(int(lead_idx), int(foll_idx))
+
+    # Tier 2: committed-vehicle CONFLICT pairs (sorted permutation-equivariantly by urgency & IDs)
+    p = cand.num_pairs
+    committed_edges: list[tuple[float, str, str, int, int, int]] = []
+    for e in range(p):
+        if int(cand.pair_edge_type[e]) == EDGE_TYPE_CONFLICT and bool(cand.pair_fixed_dir[e]):
+            u = int(cand.pair_u[e])
+            v = int(cand.pair_v[e])
+            committed_edges.append(
+                (float(cand.tau_in_u[e]), cand.node_ids[u], cand.node_ids[v], e, u, v)
+            )
+    if committed_edges:
+        committed_edges.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _, _, _, e, u, v in committed_edges:
+            if not _try_add(u, v):
+                demoted_pairs.add(e)
+
+    # Deterministic Kahn topological order of hard-precedence DAG H
+    ready = sorted([i for i in range(n) if indeg[i] == 0], key=lambda i: cand.node_ids[i])
+    q: deque[int] = deque(ready)
+    topo: list[int] = []
+    while q:
+        u = q.popleft()
+        topo.append(u)
+        newly: list[int] = []
+        for v in out_adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                newly.append(v)
+        if newly:
+            newly.sort(key=lambda i: cand.node_ids[i])
+            q.extend(newly)
+
+    return topo, out_adj, demoted_pairs
+
+
 def enforce_lane_monotone_priority(
     cand: CandidateGraph,
     raw_priority: torch.Tensor,
     *,
     lane_eps: float = PRIORITY_LANE_EPS,
+    _resolved_dag: tuple[list[int], list[list[int]], set[int]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Project raw neural priorities onto the lane-monotone cone (differentiable, autograd-safe).
+    """Project raw neural priorities onto the lane- & committed-monotone cone (autograd-safe).
 
     Returns:
       - `eff_pi_finite`: `[N]` finite differentiable priority tensor (used in pairwise precedence loss).
@@ -994,9 +1198,11 @@ def enforce_lane_monotone_priority(
         empty = raw_priority.new_zeros((0,))
         return empty, empty
 
+    topo, out_adj, _ = _resolved_dag if _resolved_dag is not None else _resolve_fixed_precedence_dag(cand)
     pi_list = [raw_priority[i] for i in range(n)]
-    for lead_idx, foll_idx in cand.follow_pairs_ordered:
-        pi_list[foll_idx] = torch.minimum(pi_list[foll_idx], pi_list[lead_idx] - lane_eps)
+    for u in topo:
+        for v in out_adj[u]:
+            pi_list[v] = torch.minimum(pi_list[v], pi_list[u] - lane_eps)
     eff_pi_finite = torch.stack(pi_list, dim=0)
 
     is_ped = torch.as_tensor(cand.node_types == NODE_TYPE_PEDESTRIAN, device=raw_priority.device)
@@ -1020,7 +1226,9 @@ def orient_candidate_graph(
     Guarantees:
     - `PEDESTRIAN` edges ALWAYS orient pedestrian (`+inf`) -> vehicle.
     - `FOLLOW` edges ALWAYS orient physical leader -> follower (`eff_pi[leader] > eff_pi[follower]`).
-    - `CONFLICT` edges orient strictly along `(eff_pi[j], -id_rank[j]) > (eff_pi[i], -id_rank[i])`.
+    - Accepted committed `CONFLICT` edges ALWAYS orient committed -> stoppable (`eff_pi[a] > eff_pi[b]`),
+      while any rare 3-way committed cycle edge falls back cleanly to continuous priority ordering.
+    - Remaining `CONFLICT` edges orient strictly along `(eff_pi[j], -id_rank[j]) > (eff_pi[i], -id_rank[i])`.
     - Strict DAG acyclicity holds by mathematical construction (every edge strictly decreases a total order).
     """
     if isinstance(raw_priority, np.ndarray):
@@ -1028,7 +1236,11 @@ def orient_candidate_graph(
     else:
         raw_t = raw_priority
 
-    eff_pi_finite, eff_pi_with_inf = enforce_lane_monotone_priority(cand, raw_t, lane_eps=lane_eps)
+    resolved = _resolve_fixed_precedence_dag(cand)
+    _, _, demoted_pairs = resolved
+    eff_pi_finite, eff_pi_with_inf = enforce_lane_monotone_priority(
+        cand, raw_t, lane_eps=lane_eps, _resolved_dag=resolved
+    )
     n = cand.num_nodes
     p = cand.num_pairs
 
@@ -1065,7 +1277,7 @@ def orient_candidate_graph(
     for e in range(p):
         u = int(cand.pair_u[e])
         v = int(cand.pair_v[e])
-        if bool(cand.pair_fixed_dir[e]):
+        if bool(cand.pair_fixed_dir[e]) and e not in demoted_pairs:
             flip = False
         else:
             pu = float(pi_np[u])
@@ -1148,4 +1360,6 @@ __all__ = [
     "movement_conflict_ref_s",
     "movement_curve_speed_mps",
     "orient_candidate_graph",
+    "project_vehicle_to_junction",
+    "vehicle_physical_stopping_distance",
 ]

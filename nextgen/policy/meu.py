@@ -28,7 +28,6 @@ from nextgen.dbn.graph import (
     EDGE_TYPE_FOLLOW,
     EDGE_TYPE_PEDESTRIAN,
     TIME_BIN_EDGES_S,
-    movement_curve_speed_mps,
 )
 from nextgen.env.network import GRAVITY_MPS2, Movement, RoadNetwork
 from nextgen.policy.weaving_policy import ParentBeliefMessage, VehicleDBNContext
@@ -144,6 +143,81 @@ def jerk_stopping_distance(
     return np.where(t_zero <= t_r, np.maximum(0.0, d_during), np.maximum(0.0, d_after))
 
 
+_MOV_VCAP_CACHE: dict[
+    tuple[str, int, float, float, float, int, float, float, float, float, float, float, float, float, float],
+    tuple[np.ndarray, np.ndarray],
+] = {}
+
+
+def _movement_static_vcap_profile(
+    mov: Movement,
+    v_max: float,
+    a_curve_brk: float,
+    mu_lat: float,
+    *,
+    lat_mu_fraction: float = 0.80,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cached exact 1D static curve speed ceiling along `mov.path.s` (pure map geometry)."""
+    abs_k = np.abs(mov.path.kappa)
+    k_max = float(np.max(abs_k)) if abs_k.size > 0 else 0.0
+    k_sum = float(np.sum(abs_k)) if abs_k.size > 0 else 0.0
+    key = (
+        mov.movement_id,
+        id(mov.path),
+        round(float(mov.speed_limit_mps), 4),
+        round(float(lat_mu_fraction), 4),
+        round(float(mov.path.total_length), 4),
+        int(mov.path.s.shape[0]),
+        round(float(mov.path.xy[0, 0]), 2),
+        round(float(mov.path.xy[0, 1]), 2),
+        round(float(mov.path.xy[-1, 0]), 2),
+        round(float(mov.path.xy[-1, 1]), 2),
+        round(k_max, 5),
+        round(k_sum, 5),
+        round(float(v_max), 3),
+        round(float(a_curve_brk), 3),
+        round(float(mu_lat), 3),
+    )
+    cached = _MOV_VCAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    s_grid = mov.path.s
+    n = int(s_grid.shape[0])
+    if n >= 5:
+        k_env = abs_k.copy()
+        k_env[1:] = np.maximum(k_env[1:], abs_k[:-1])
+        k_env[:-1] = np.maximum(k_env[:-1], abs_k[1:])
+        k_env[2:] = np.maximum(k_env[2:], abs_k[:-2])
+        k_env[:-2] = np.maximum(k_env[:-2], abs_k[2:])
+    elif n >= 3:
+        k_env = abs_k.copy()
+        k_env[1:] = np.maximum(k_env[1:], abs_k[:-1])
+        k_env[:-1] = np.maximum(k_env[:-1], abs_k[1:])
+    else:
+        k_env = abs_k
+
+    v_lim = min(float(v_max), float(mov.speed_limit_mps))
+    v_curve = np.where(
+        k_env > 1e-5,
+        np.sqrt((lat_mu_fraction * float(mu_lat) * GRAVITY_MPS2) / np.maximum(k_env, 1e-5)),
+        v_lim,
+    )
+    v_cap = np.maximum(0.5, np.minimum(v_lim, v_curve)).astype(np.float64)
+    a_brk = max(0.5, float(a_curve_brk))
+    for k in range(n - 2, -1, -1):
+        ds = float(s_grid[k + 1] - s_grid[k])
+        v_allow = math.sqrt(v_cap[k + 1] * v_cap[k + 1] + 2.0 * a_brk * ds)
+        if v_allow < v_cap[k]:
+            v_cap[k] = v_allow
+
+    if len(_MOV_VCAP_CACHE) >= 8192:
+        _MOV_VCAP_CACHE.clear()
+    res = (s_grid, v_cap)
+    _MOV_VCAP_CACHE[key] = res
+    return res
+
+
 def _rollout_ego_candidates(
     ctx: VehicleDBNContext,
     network: RoadNetwork,
@@ -161,20 +235,26 @@ def _rollout_ego_candidates(
 
     v_max = max(0.5, float(st.v_max))
     v_approach = max(0.5, min(v_max, float(st.speed_limit)))
-    v_mov = movement_curve_speed_mps(mov, v_max) if mov is not None else v_approach
     if mov is not None and mov.to_lane_id in network.lanes:
         v_exit_lane = max(0.5, min(v_max, float(network.lanes[mov.to_lane_id].speed_limit_mps)))
     else:
         v_exit_lane = v_approach
 
-    d_stop = float(st.dist_to_junction) if math.isfinite(st.dist_to_junction) else float("inf")
-    mov_len = float(mov.length_m) if mov is not None else 0.0
-    has_curve_cap = (mov is not None) and math.isfinite(d_stop) and (v_mov < v_approach - 1e-3)
-
     a_min = float(st.a_min)
     a_max = float(st.a_max)
     jm = float(cfg.j_max_mps3)
     a_curve_brk = max(0.5, min(0.55 * abs(a_min), 0.55 * float(cfg.mu_lat) * GRAVITY_MPS2))
+
+    d_stop = float(st.dist_to_junction) if math.isfinite(st.dist_to_junction) else float("inf")
+    mov_len = float(mov.length_m) if mov is not None else 0.0
+    mov_s: np.ndarray | None = None
+    mov_v_cap: np.ndarray | None = None
+    v_mov_entry = v_approach
+    has_curve_cap = False
+    if mov is not None and math.isfinite(d_stop):
+        mov_s, mov_v_cap = _movement_static_vcap_profile(mov, v_max, a_curve_brk, cfg.mu_lat)
+        v_mov_entry = float(mov_v_cap[0])
+        has_curve_cap = float(mov_v_cap.min()) < v_approach - 1e-3
 
     s_grid = np.empty((m_steps + 1, k_cnt), dtype=np.float64)
     v_grid = np.empty((m_steps + 1, k_cnt), dtype=np.float64)
@@ -194,23 +274,32 @@ def _rollout_ego_candidates(
         a_next = np.clip(a + da, a_min, a_max)
         v_raw = np.maximum(0.0, v + a_next * h)
 
-        if has_curve_cap:
+        if has_curve_cap and mov_s is not None and mov_v_cap is not None:
             d_rem_stop = d_stop - s
-            # Before stop-line: backward curve braking envelope into v_mov
+            s_in_mov = s - d_stop
+            # Before stop-line: backward curve braking envelope into exact entry speed v_cap(0)
             v_env = np.minimum(
                 v_approach,
-                np.sqrt(np.maximum(v_mov * v_mov, v_mov * v_mov + 2.0 * a_curve_brk * np.maximum(0.0, d_rem_stop))),
+                np.sqrt(
+                    np.maximum(
+                        v_mov_entry * v_mov_entry,
+                        v_mov_entry * v_mov_entry + 2.0 * a_curve_brk * np.maximum(0.0, d_rem_stop),
+                    )
+                ),
             )
-            in_mov = (d_rem_stop <= 0.0) & ((s - d_stop) <= mov_len)
-            past_mov = (s - d_stop) > mov_len
-            v_cap = np.where(in_mov, v_mov, np.where(past_mov, v_exit_lane, v_env))
+            in_mov = (d_rem_stop <= 0.0) & (s_in_mov <= mov_len)
+            past_mov = s_in_mov > mov_len
+            v_mov_local = np.interp(np.clip(s_in_mov, 0.0, mov_len), mov_s, mov_v_cap)
+            v_cap = np.where(in_mov, v_mov_local, np.where(past_mov, v_exit_lane, v_env))
         elif mov is not None and math.isfinite(d_stop):
             past_mov = (s - d_stop) > mov_len
             v_cap = np.where(past_mov, v_exit_lane, v_approach)
         else:
             v_cap = v_approach
 
-        v_next = np.minimum(v_raw, v_cap)
+        # Respect physical deceleration & jerk limits (never teleport speed instantaneously down to v_cap)
+        v_phys_lo = np.maximum(0.0, v + np.maximum(a_min, a - jm * h) * h)
+        v_next = np.maximum(v_phys_lo, np.minimum(v_raw, v_cap))
         a_eff = (v_next - v) / h
         s_next = s + 0.5 * (v + v_next) * h
 
@@ -300,10 +389,20 @@ def _conflict_parent_risk(
     else:
         dt_merge = np.zeros((k_cnt,), dtype=np.float64)
 
-    # Parent shifted interval [tau_in_j + Delta, tau_out_j + Delta] overlaps [tau_in_i - dt_merge, tau_out_i]
-    # iff Delta in (L, U) with L = (tau_in_i - dt_merge) - tau_out_j, U = tau_out_i - tau_in_j.
+    # Parent shifted interval overlaps [tau_in_i - dt_merge, tau_out_i]:
+    # - Normally parent occupies [tau_in_j + Delta, tau_out_j + Delta], so Delta in (L, U).
+    # - Causal physics guard: if parent is ALREADY physically inside the conflict zone at t=0
+    #   (tau_in_j <= 0), a positive delay Delta > 0 delays its EXIT (tau_out_j + Delta) and
+    #   cannot retroactively un-enter it into the future (entry remains <= 0 < tau_out_i)!
     lower = (tau_in_i - dt_merge)[:, None] - float(parent.tau_out_j)  # [K, 1]
-    upper = tau_out_i[:, None] - float(parent.tau_in_j)               # [K, 1]
+    if float(parent.tau_in_j) <= 0.0:
+        upper = np.where(
+            tau_out_i[:, None] > 0.0,
+            float("inf"),
+            tau_out_i[:, None] - float(parent.tau_in_j),
+        )
+    else:
+        upper = tau_out_i[:, None] - float(parent.tau_in_j)           # [K, 1]
 
     inter = np.maximum(0.0, np.minimum(_BIN_HI[None, :], upper) - np.maximum(_BIN_LO[None, :], lower))
     p_bin = np.clip(inter / _BIN_WIDTH[None, :], 0.0, 1.0)  # [K, 7]
