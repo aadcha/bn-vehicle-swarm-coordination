@@ -295,6 +295,82 @@ def _downsample_polyline(xy: np.ndarray, step_m: float = 3.0) -> list[list[float
 # =============================================================================
 
 
+def _convex_hull_2d(points: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Compute exact CCW 2D convex hull via Andrew's monotone chain."""
+    pts = sorted({(round(float(x), 4), round(float(y), 4)) for x, y in points})
+    if len(pts) <= 2:
+        return pts
+
+    def _cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _build_multilane_junction_polygon(
+    junc: Any,
+    network: RoadNetwork,
+) -> list[list[float]]:
+    """Build a watertight CCW asphalt polygon enclosing all multi-lane mouths & turning curves of `junc`."""
+    pts: list[tuple[float, float]] = []
+
+    def _add_lane_mouth(lane: Any, is_incoming: bool) -> None:
+        if lane.path.xy.shape[0] < 2:
+            return
+        idx = -1 if is_incoming else 0
+        px, py = float(lane.path.xy[idx, 0]), float(lane.path.xy[idx, 1])
+        yaw = float(lane.path.yaw[idx])
+        tx, ty = math.cos(yaw), math.sin(yaw)
+        rx, ry = ty, -tx
+        hw = 0.5 * float(lane.width_m) + 0.25
+        # Add both exact mouth corners and a 0.35 m overlap into the approach strip
+        back = -0.35 if is_incoming else 0.35
+        for along in (0.0, back):
+            cx = px + along * tx
+            cy = py + along * ty
+            pts.append((cx - hw * rx, cy - hw * ry))
+            pts.append((cx + hw * rx, cy + hw * ry))
+
+    for lid in sorted(junc.incoming_lane_ids):
+        ln = network.lanes.get(lid)
+        if ln is not None:
+            _add_lane_mouth(ln, is_incoming=True)
+    for lid in sorted(junc.outgoing_lane_ids):
+        ln = network.lanes.get(lid)
+        if ln is not None:
+            _add_lane_mouth(ln, is_incoming=False)
+    for mid in sorted(junc.movement_ids):
+        mov = network.movements.get(mid)
+        if mov is None or mov.path.xy.shape[0] < 2:
+            continue
+        from_l = network.lanes.get(mov.from_lane_id)
+        hw = 0.5 * (float(from_l.width_m) if from_l is not None else 3.2) + 0.20
+        n_m = mov.path.xy.shape[0]
+        step = max(1, n_m // 8)
+        for k in range(0, n_m, step):
+            px, py = float(mov.path.xy[k, 0]), float(mov.path.xy[k, 1])
+            yaw = float(mov.path.yaw[k])
+            rx, ry = math.sin(yaw), -math.cos(yaw)
+            pts.append((px - hw * rx, py - hw * ry))
+            pts.append((px + hw * rx, py + hw * ry))
+
+    hull = _convex_hull_2d(pts)
+    if len(hull) < 3:
+        jx, jy = float(junc.xy[0]), float(junc.xy[1])
+        return _build_junction_chamfered_polygon(jx, jy, half_road_w=max(3.5, 0.5 * junc.radius_m), arm_setback=junc.radius_m)
+    return [[round(px, 3), round(py, 3)] for px, py in hull]
+
+
 def _build_junction_chamfered_polygon(
     jx: float,
     jy: float,
@@ -384,11 +460,22 @@ def build_blender_city_scene(
     signals_out: list[dict[str, Any]] = []
     lane_arrows_out: list[dict[str, Any]] = []
 
+    junc_radii: dict[str, float] = {}
     for junc in sorted(network.intersections, key=lambda j: j.junction_id):
         jx, jy = float(junc.xy[0]), float(junc.xy[1])
+        junc_radii[junc.junction_id] = float(junc.radius_m)
         inc_lws = [float(network.lanes[lid].width_m) for lid in junc.incoming_lane_ids if lid in network.lanes]
         lane_w = max(inc_lws) if inc_lws else 3.5
-        poly = _build_junction_chamfered_polygon(jx, jy, half_road_w=lane_w, arm_setback=junc.radius_m)
+        edge_lane_counts: dict[str, int] = {}
+        for lid in (*junc.incoming_lane_ids, *junc.outgoing_lane_ids):
+            ln_c = network.lanes.get(lid)
+            if ln_c is not None:
+                edge_lane_counts[ln_c.edge_id] = edge_lane_counts.get(ln_c.edge_id, 0) + 1
+        max_lanes_per_edge = max(edge_lane_counts.values(), default=1)
+        if max_lanes_per_edge > 1:
+            poly = _build_multilane_junction_polygon(junc, network)
+        else:
+            poly = _build_junction_chamfered_polygon(jx, jy, half_road_w=lane_w, arm_setback=junc.radius_m)
         junctions_out.append(
             {
                 "id": junc.junction_id,
@@ -481,17 +568,18 @@ def build_blender_city_scene(
                 rep_mov = straight_m[0] if straight_m else (cand_movs[0] if cand_movs else None)
                 link_idx = mov_to_idx.get(rep_mov.movement_id, 0) if rep_mov is not None else 0
 
-                # Place pole cleanly on right curb (+rx); mast arm extends left (+Y local) over approach lane
-                pole_x = ex - 1.35 * tx + (0.5 * lw_i + 1.05) * rx
-                pole_y = ey - 1.35 * ty + (0.5 * lw_i + 1.05) * ry
-                signals_out.append(
-                    {
-                        "stop_xy": [round(pole_x, 3), round(pole_y, 3)],
-                        "heading_rad": round(yaw, 5),
-                        "tls_id": junc.junction_id,
-                        "link_index": int(link_idx),
-                    }
-                )
+                # Place pole cleanly on right curb (+rx) of outer lane (lane_index == 0) only so poles never sit inside asphalt
+                if int(lane.lane_index) == 0:
+                    pole_x = ex - 1.35 * tx + (0.5 * lw_i + 1.05) * rx
+                    pole_y = ey - 1.35 * ty + (0.5 * lw_i + 1.05) * ry
+                    signals_out.append(
+                        {
+                            "stop_xy": [round(pole_x, 3), round(pole_y, 3)],
+                            "heading_rad": round(yaw, 5),
+                            "tls_id": junc.junction_id,
+                            "link_index": int(link_idx),
+                        }
+                    )
 
     def _clear_of_roads_and_junctions(px: float, py: float, road_margin: float, junc_margin: float) -> bool:
         for ax, ay, bx, by, hw in road_segments:
@@ -500,7 +588,9 @@ def build_blender_city_scene(
                 return False
         for j_item in junctions_out:
             jx_i, jy_i = float(j_item["coord_xy"][0]), float(j_item["coord_xy"][1])
-            if (px - jx_i) ** 2 + (py - jy_i) ** 2 < junc_margin * junc_margin:
+            j_rad_i = junc_radii.get(str(j_item["id"]), 9.0)
+            eff_jm = junc_margin if j_rad_i <= 12.0 else max(junc_margin, j_rad_i + 4.0)
+            if (px - jx_i) ** 2 + (py - jy_i) ** 2 < eff_jm * eff_jm:
                 return False
             poly_i = j_item["polygon"]
             if _point_in_polygon_2d(px, py, poly_i):
@@ -529,6 +619,8 @@ def build_blender_city_scene(
         return True
 
     for ln in lanes_out:
+        if int(ln.get("lane_index", 0)) != 0:
+            continue
         r_pts = ln["shape"]
         lane_w = float(ln["width_m"])
         seg_len = float(ln["length_m"])
@@ -671,6 +763,8 @@ def build_blender_city_scene(
     placed_props: list[tuple[float, float]] = []
 
     for ln in lanes_out:
+        if int(ln.get("lane_index", 0)) != 0:
+            continue
         r_pts = ln["shape"]
         lane_w = float(ln["width_m"])
         seg_len = float(ln["length_m"])
@@ -778,9 +872,11 @@ def build_blender_city_scene(
     shrubs_out: list[dict[str, Any]] = []
     for j_item in junctions_out:
         jx_p, jy_p = float(j_item["coord_xy"][0]), float(j_item["coord_xy"][1])
+        j_rad_p = junc_radii.get(str(j_item["id"]), 9.0)
+        pk_off = 19.5 if j_rad_p <= 12.0 else (j_rad_p + 14.5)
         for sx_q, sy_q in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
-            pcx = jx_p + sx_q * 19.5
-            pcy = jy_p + sy_q * 19.5
+            pcx = jx_p + sx_q * pk_off
+            pcy = jy_p + sy_q * pk_off
             pw, pd = 14.0, 14.0
             fp_pk = [
                 [round(pcx - 0.5 * pw, 2), round(pcy - 0.5 * pd, 2)],
@@ -1383,6 +1479,9 @@ def select_peak_weaving_window(
 
     for junc in sorted(cand_juncs, key=lambda j: j.junction_id):
         jx, jy = float(junc.xy[0]), float(junc.xy[1])
+        j_rad = float(junc.radius_m)
+        near_r = 54.0 if j_rad <= 12.0 else (j_rad + 44.0)
+        core_r = 24.0 if j_rad <= 12.0 else (j_rad + 14.0)
         per_step_score = np.zeros((len(frames),), dtype=np.float64)
 
         for idx, fr in enumerate(frames):
@@ -1395,9 +1494,9 @@ def select_peak_weaving_window(
                 dx = float(v["x"]) - jx
                 dy = float(v["y"]) - jy
                 d = math.hypot(dx, dy)
-                if d <= 54.0:
+                if d <= near_r:
                     near_v += 1
-                    if d <= 24.0:
+                    if d <= core_r:
                         core_v += 1
                         if float(v.get("v", 0.0)) >= 2.0:
                             moving_core_v += 1
@@ -1478,9 +1577,12 @@ def select_peak_weaving_window(
             y_in = float(ln.path.yaw[-1])
             all_up_azs.append(math.atan2(-math.sin(y_in), -math.cos(y_in)))
 
-    app_standoff = 35.5 if prefer_pedestrians else 45.5
-    app_height = 25.0 if prefer_pedestrians else 32.5  # atan2(24,35.5)=34.0 deg, atan2(31.5,45.5)=34.7 deg (in 32-38 deg!)
-    app_shift = 4.0 if prefer_pedestrians else 9.5
+    j_rad_sel = float(j_sel.radius_m)
+    j_cam_scale = 1.0 if j_rad_sel <= 12.0 else max(1.0, j_rad_sel / 11.5)
+    app_standoff = (35.5 if prefer_pedestrians else 45.5) * j_cam_scale
+    base_app_h = 25.0 if prefer_pedestrians else 32.5  # atan2(24,35.5)=34.0 deg, atan2(31.5,45.5)=34.7 deg (in 32-38 deg!)
+    app_height = base_app_h if j_cam_scale == 1.0 else round(1.05 + (base_app_h - 1.05) * j_cam_scale, 2)
+    app_shift = (4.0 if prefer_pedestrians else 9.5) * (1.0 if j_cam_scale == 1.0 else min(1.35, j_cam_scale))
     app_sweep = 16.0 if prefer_pedestrians else 20.0
     app_az, app_tgt, app_occ = _solve_clear_oblique_corridor_camera(
         (fx, fy),
@@ -2302,10 +2404,14 @@ def export_nextgen_blender_package(
     # Extract live per-frame DBN directed arcs (CONFLICT, PEDESTRIAN, FOLLOW) from coordinator snapshots
     dbn_arcs_by_frame: list[dict[str, Any]] = []
     focus_cx, focus_cy = float(hero_focus["center_xy"][0]), float(hero_focus["center_xy"][1])
+    focus_junc_obj = network.junctions.get(str(hero_focus.get("junction_id", "")))
+    focus_j_rad = float(focus_junc_obj.radius_m) if focus_junc_obj is not None else 9.0
+    default_arc_r = 33.0 if focus_j_rad <= 12.0 else max(33.0, 2.8 * focus_j_rad)
+    max_arc_span = 27.0 if focus_j_rad <= 12.0 else max(27.0, 2.2 * focus_j_rad)
     arc_radius_m = (
         float(config.dbn_arc_radius_m)
         if config.dbn_arc_radius_m is not None
-        else (185.0 if cam_mode == "corridor" else 33.0)
+        else (185.0 if cam_mode == "corridor" else default_arc_r)
     )
     max_arcs_cap = max(int(config.max_dbn_arcs_per_frame), 36 if cam_mode == "corridor" else int(config.max_dbn_arcs_per_frame))
     max_follow_cap = 6 if cam_mode == "corridor" else 3
@@ -2357,7 +2463,7 @@ def export_nextgen_blender_package(
                 ):
                     continue
                 span = math.hypot(p_dst[0] - p_src[0], p_dst[1] - p_src[1])
-                if span > 27.0 or span < 2.2:
+                if span > max_arc_span or span < 2.2:
                     continue
                 if not _sightline_clear_of_buildings((p_src[0], p_src[1]), (p_dst[0], p_dst[1]), buildings):
                     continue

@@ -629,3 +629,24 @@ def test_v21_checkpoint_resolution_and_unified_horizon_defaults() -> None:
     assert pol_ckpt.is_file() and pol_meta is not None and pol_meta.is_file()
 
 
+def test_multilane_city_scene_and_curb_signals() -> None:
+    """Verify multi-lane Blender city scenes build enclosing junction hulls and place signal poles on curb lanes only."""
+    net = build_grid_network(1, 1, lanes_per_direction=2, lane_width=3.2, fringe_length=90.0, name="test_ml_1x1")
+    scene_sig = build_blender_city_scene(net, is_signal_free=False)
+    assert len(scene_sig["junctions"]) == 1
+    poly = scene_sig["junctions"][0]["polygon"]
+    assert len(poly) >= 4
+    xs = [float(p[0]) for p in poly]
+    ys = [float(p[1]) for p in poly]
+    # All incoming lane endpoints must fall within the junction polygon's bounding span
+    junc = net.intersections[0]
+    for lid in junc.incoming_lane_ids:
+        ex, ey = float(net.lanes[lid].path.xy[-1, 0]), float(net.lanes[lid].path.xy[-1, 1])
+        assert min(xs) - 1e-3 <= ex <= max(xs) + 1e-3
+        assert min(ys) - 1e-3 <= ey <= max(ys) + 1e-3
+    # 4 approaches x 2 lanes = 8 stop bars, but only 4 curb-side signal poles (one per outer curb lane!)
+    assert len(scene_sig["stop_bars"]) == 8
+    assert len(scene_sig["signals"]) == 4
+
+
+
