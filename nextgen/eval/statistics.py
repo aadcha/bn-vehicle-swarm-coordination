@@ -334,6 +334,17 @@ def aggregate_episode_metrics(episodes: Sequence[Mapping[str, Any]]) -> dict[str
     throughputs = [_ep_float(ep, "throughput_veh_per_hr") for ep in episodes]
     nonstops = [_ep_float(ep, "nonstop_rate") for ep in episodes]
     up_mods = [_ep_float(ep, "mean_upstream_mod_dist_m") for ep in episodes]
+    curve_brakes = [_ep_int(ep, "curve_auto_brake_steps") for ep in episodes]
+
+    for metric_lbl, vals in (
+        ("mean_delay_all_s", mean_delays),
+        ("p95_delay_all_s", p95_delays),
+        ("completion_rate", comp_rates),
+        ("throughput_veh_per_hr", throughputs),
+        ("nonstop_rate", nonstops),
+    ):
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError(f"aggregate_episode_metrics received non-finite values in {metric_lbl!r}.")
 
     finite_clrs = [
         float(ep["min_obb_clearance_m"])
@@ -387,6 +398,8 @@ def aggregate_episode_metrics(episodes: Sequence[Mapping[str, Any]]) -> dict[str
         "throughput_veh_per_hr": round(float(np.mean(throughputs)), 2),
         "nonstop_rate": round(float(np.mean(nonstops)), 4),
         "mean_upstream_mod_dist_m": round(float(np.mean(up_mods)), 2),
+        "total_curve_auto_brake_steps": int(sum(curve_brakes)),
+        "mean_curve_auto_brake_steps": round(float(np.mean(curve_brakes)), 2),
         "max_kinematic_violation": float(max(kin_viols)) if kin_viols else 0.0,
         "any_nan": any_nan,
         "total_teleports": total_teleports,
