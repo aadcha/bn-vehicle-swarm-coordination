@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import shutil
 import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 os.environ.setdefault("MKL_NUM_THREADS", "4")
@@ -46,6 +49,7 @@ from nextgen.viz.blender_bridge import (
 from nextgen.viz.run_stage7_viz import (
     _extract_named_qa_frames,
     _resolve_checkpoint_and_meta,
+    _to_repo_relative_path,
     render_single_clip_with_hud,
 )
 
@@ -53,12 +57,12 @@ from nextgen.viz.run_stage7_viz import (
 def _format_scenario_label(benchmark_id: str, window_idx: int, n_total: int, dur_s: float) -> str:
     rate_vph = int(round((float(n_total) / max(1.0, float(dur_s))) * 3600.0))
     if benchmark_id == "saltlake2_udot":
-        return f"Salt Lake City 400S (Real UDOT Rush W{window_idx})  ·  {rate_vph:,} veh/h"
+        return f"Salt Lake City 400S (Real UDOT Rush W{window_idx})  ·  {rate_vph:,} veh/h demand"
     if benchmark_id == "cologne8":
-        return f"Cologne 8-Junction Rush (TAPAS W{window_idx})  ·  {rate_vph:,} veh/h"
+        return f"Cologne 8-Junction Rush (TAPAS W{window_idx})  ·  {rate_vph:,} veh/h demand"
     if benchmark_id == "berlin_doerpfeldstr":
-        return f"Berlin-Adlershof Corridor (DLR W{window_idx})  ·  {rate_vph:,} veh/h"
-    return f"{benchmark_id} W{window_idx}  ·  {rate_vph:,} veh/h"
+        return f"Berlin-Adlershof Corridor (DLR W{window_idx})  ·  {rate_vph:,} veh/h demand"
+    return f"{benchmark_id} W{window_idx}  ·  {rate_vph:,} veh/h demand"
 
 
 def run_realworld_cinema(
@@ -97,14 +101,30 @@ def run_realworld_cinema(
     trace_path = rw_dir / f"{stem}.json"
     snaps_path = rw_dir / f"{stem}_dbn_snapshots.json"
 
-    dbn_ckpt_p, dbn_meta_p = _resolve_checkpoint_and_meta(dbn_checkpoint)
-    pol_ckpt_p, pol_meta_p = _resolve_checkpoint_and_meta(policy_checkpoint)
+    dbn_ckpt_p, dbn_meta_p = _resolve_checkpoint_and_meta(dbn_checkpoint, require_meta=True)
+    pol_ckpt_p, pol_meta_p = _resolve_checkpoint_and_meta(policy_checkpoint, require_meta=True)
 
-    if reuse_trace and trace_path.is_file() and snaps_path.is_file():
+    if reuse_trace:
+        if not trace_path.is_file():
+            msg = f"Cannot --reuse-trace: cached trace file does not exist: {trace_path}"
+            logger.error(msg)
+            raise FileNotFoundError(msg)
+        if not snaps_path.is_file():
+            msg = f"Cannot --reuse-trace: cached DBN snapshots file does not exist: {snaps_path}"
+            logger.error(msg)
+            raise FileNotFoundError(msg)
         if verbose:
             print(f"[RealWorld Cinema] Loading cached trace & DBN snapshots from {rw_dir}...", flush=True)
         trace_dict = json.loads(trace_path.read_text(encoding="utf-8"))
         dbn_snaps = json.loads(snaps_path.read_text(encoding="utf-8"))
+        if not isinstance(trace_dict, dict) or not trace_dict.get("frames") or not trace_dict.get("trace_sha256"):
+            msg = f"Cached trace file is corrupted or missing required keys (frames/trace_sha256): {trace_path}"
+            logger.error(msg)
+            raise ValueError(msg)
+        if not isinstance(dbn_snaps, list) or not dbn_snaps:
+            msg = f"Cached DBN snapshots file is empty or malformed: {snaps_path}"
+            logger.error(msg)
+            raise ValueError(msg)
     else:
         if verbose:
             print(
@@ -113,8 +133,8 @@ def run_realworld_cinema(
                 flush=True,
             )
         t_sim = time.perf_counter()
-        dbn_model, _ = load_trained_dbn(dbn_ckpt_p, meta_path=dbn_meta_p)
-        pol_model, _ = load_trained_policy(pol_ckpt_p, meta_path=pol_meta_p)
+        dbn_model, _ = load_trained_dbn(dbn_ckpt_p, meta_path=dbn_meta_p, verify_sha256=True)
+        pol_model, _ = load_trained_policy(pol_ckpt_p, meta_path=pol_meta_p, verify_sha256=True)
         coord = EmergentDBNCoordinator(
             dbn_model,
             pol_model,
@@ -170,8 +190,8 @@ def run_realworld_cinema(
             camera_mode="approach",
             include_dbn_arcs=True,
             min_dbn_omega=0.45,
-            max_dbn_arcs_per_frame=10,
-            dbn_arc_radius_m=36.0,
+            max_dbn_arcs_per_frame=6,
+            dbn_arc_radius_m=32.0,
             is_signal_free=True,
             is_av_fleet=True,
             policy_name="neural_dbn_meu",
@@ -287,7 +307,13 @@ def run_realworld_cinema(
         scenario_label=scenario_label,
     )
     qa_entries = _extract_named_qa_frames(
-        bmod, mp4_path, blender_dir, f"qa_v21_realworld_{short_city}", int(pkg["frame_count"]), 6
+        bmod,
+        mp4_path,
+        blender_dir,
+        f"qa_v21_realworld_{short_city}",
+        int(pkg["frame_count"]),
+        6,
+        manifest_root_dir=out_dir,
     )
     shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -295,13 +321,15 @@ def run_realworld_cinema(
         "benchmark_id": benchmark_id,
         "window_index": int(window_idx),
         "source_window_s": [float(win.source_t_start_s), float(win.source_t_end_s)],
+        "dbn_checkpoint_path": _to_repo_relative_path(dbn_ckpt_p, output_dir=out_dir),
         "dbn_checkpoint_sha256": file_sha256(dbn_ckpt_p),
+        "policy_checkpoint_path": _to_repo_relative_path(pol_ckpt_p, output_dir=out_dir),
         "policy_checkpoint_sha256": file_sha256(pol_ckpt_p),
-        "trace_path": str(trace_path),
-        "trace_sha256": file_sha256(trace_path),
-        "package_path": str(pkg_path),
+        "trace_path": _to_repo_relative_path(trace_path, output_dir=out_dir),
+        "trace_file_sha256": file_sha256(trace_path),
+        "package_path": _to_repo_relative_path(pkg_path, output_dir=out_dir),
         "package_sha256": file_sha256(pkg_path),
-        "video_path": str(mp4_path),
+        "video_path": _to_repo_relative_path(mp4_path, output_dir=out_dir),
         "video_sha256": file_sha256(mp4_path),
         "video_size_bytes": int(mp4_path.stat().st_size),
         "camera_preset": camera_preset,
@@ -326,7 +354,7 @@ def run_realworld_cinema(
         "qa_frames": qa_entries,
     }
     manifest_path = out_dir / "realworld_cinema_manifest.json"
-    manifest_path.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
+    manifest_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if verbose:
         print(
             f"[RealWorld Cinema] DONE: {mp4_path.name} ({mp4_path.stat().st_size / (1024*1024):.2f} MB, "
@@ -340,6 +368,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Render 24s cinematic Blender video of heavy real-world traffic.")
     ap.add_argument("--benchmark", default="saltlake2_udot")
     ap.add_argument("--window", type=int, default=4)
+    ap.add_argument("--dbn-checkpoint", default="outputs/nextgen/models/dbn_updater_v21.pt")
+    ap.add_argument("--policy-checkpoint", default="outputs/nextgen/models/weaving_policy_v21.pt")
     ap.add_argument("--clip-s", type=float, default=24.0)
     ap.add_argument("--fps", type=int, default=24)
     ap.add_argument("--res-x", type=int, default=1280)
@@ -356,6 +386,8 @@ def main() -> None:
     run_realworld_cinema(
         benchmark_id=args.benchmark,
         window_idx=args.window,
+        dbn_checkpoint=args.dbn_checkpoint,
+        policy_checkpoint=args.policy_checkpoint,
         output_dir=args.output_dir,
         clip_duration_s=args.clip_s,
         fps=args.fps,

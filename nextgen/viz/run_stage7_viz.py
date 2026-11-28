@@ -22,12 +22,17 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import shutil
 import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_WORKTREE_MARKER = ".gemini/antigravity/worktrees"
 
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 os.environ.setdefault("MKL_NUM_THREADS", "4")
@@ -167,8 +172,70 @@ class _InspectingDBNCoordinator(EmergentDBNCoordinator):
         return bundle
 
 
-def _resolve_checkpoint_and_meta(ckpt_path: Path | str) -> tuple[Path, Path | None]:
-    """Resolve a checkpoint `.pt` path (across worktrees) and infer its companion `*_meta.json` if present."""
+def _to_repo_relative_path(
+    path: Path | str,
+    *,
+    repo_root: Path | None = None,
+    output_dir: Path | None = None,
+) -> str:
+    """Verify `path` exists on disk and serialize as a portable repo-relative (never worktree-absolute) POSIX path."""
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        msg = f"Cannot serialize missing artifact path into manifest: {p}"
+        logger.error(msg)
+        raise FileNotFoundError(msg)
+
+    root = (repo_root or _REPO_ROOT).resolve()
+    candidates: list[Path] = [root]
+    if output_dir is not None:
+        candidates.append(Path(output_dir).expanduser().resolve())
+    for parent in p.parents:
+        if (parent / ".git").exists():
+            candidates.append(parent)
+            break
+
+    for base in candidates:
+        try:
+            rel = p.relative_to(base).as_posix()
+            if _WORKTREE_MARKER not in rel and not rel.startswith("/"):
+                return rel
+        except ValueError:
+            continue
+
+    msg = f"Refusing to write non-relative / worktree-absolute path into manifest: {p}"
+    logger.error(msg)
+    raise ValueError(msg)
+
+
+def _resolve_manifest_artifact_path(
+    raw_path: str,
+    *,
+    repo_root: Path | None = None,
+    output_dir: Path | None = None,
+) -> Path:
+    """Resolve a repo-relative, output_dir-relative, or explicit path stored in a manifest."""
+    if not raw_path:
+        return Path("")
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p
+    if output_dir is not None:
+        cand_out = Path(output_dir).expanduser().resolve() / p
+        if cand_out.is_file():
+            return cand_out
+    root = (repo_root or _REPO_ROOT).resolve()
+    cand_repo = root / p
+    if cand_repo.is_file():
+        return cand_repo
+    return cand_repo
+
+
+def _resolve_checkpoint_and_meta(
+    ckpt_path: Path | str,
+    *,
+    require_meta: bool = True,
+) -> tuple[Path, Path]:
+    """Resolve a checkpoint `.pt` path and its mandatory companion `*_meta.json` (zero silent fallbacks)."""
     ckpt = resolve_artifact_path(ckpt_path)
     candidate_meta = ckpt.with_name(f"{ckpt.stem}_meta.json")
     if candidate_meta.is_file():
@@ -176,11 +243,17 @@ def _resolve_checkpoint_and_meta(ckpt_path: Path | str) -> tuple[Path, Path | No
     raw_meta = Path(ckpt_path).with_name(f"{Path(ckpt_path).stem}_meta.json")
     try:
         resolved_meta = resolve_artifact_path(raw_meta)
-        if resolved_meta.is_file():
-            return ckpt, resolved_meta
-    except FileNotFoundError:
-        pass
-    return ckpt, None
+    except FileNotFoundError as exc:
+        if require_meta:
+            msg = f"Missing required checkpoint metadata sidecar for {ckpt}: expected {candidate_meta}"
+            logger.error(msg)
+            raise FileNotFoundError(msg) from exc
+        raise
+    if not resolved_meta.is_file():
+        msg = f"Missing required checkpoint metadata sidecar for {ckpt}: {resolved_meta}"
+        logger.error(msg)
+        raise FileNotFoundError(msg)
+    return ckpt, resolved_meta
 
 
 def _run_phase1_traced_episode(
@@ -233,11 +306,11 @@ def _run_phase1_traced_episode(
     return trace_dict, audit
 
 
-def _verify_reusable_blender_manifest(
+def _check_reusable_blender_manifest(
     prev_bv: Mapping[str, Any],
     *,
     p1_dbn_trace: Mapping[str, Any],
-    p1_hum_trace: Mapping[str, Any],
+    p1_left_trace: Mapping[str, Any],
     p2_trace: Mapping[str, Any],
     camera_preset: str,
     enable_hud: bool,
@@ -246,10 +319,13 @@ def _verify_reusable_blender_manifest(
     blender_res_x: int,
     blender_res_y: int,
     include_corridor_overview: bool,
-) -> bool:
-    """Cryptographically & structurally verify cached Blender clips match current traces and render config."""
+    split_comparator: str | None = None,
+    output_dir: Path | None = None,
+) -> list[str]:
+    """Return explicit mismatch reasons preventing reuse of cached Blender clips (empty list == verified)."""
+    reasons: list[str] = []
     p1_sha_now = str(p1_dbn_trace["trace_sha256"])
-    p1_hum_sha_now = str(p1_hum_trace["trace_sha256"])
+    p1_left_sha_now = str(p1_left_trace["trace_sha256"])
     p2_sha_now = str(p2_trace["trace_sha256"])
     expected_res = [int(blender_res_x), int(blender_res_y)]
 
@@ -263,43 +339,103 @@ def _verify_reusable_blender_manifest(
         return max(2, int(round(min(float(blender_clip_s), float(max_span_s)) * int(blender_fps))))
 
     p1_span = _trace_span_s(p1_dbn_trace)
-    p1_hum_span = _trace_span_s(p1_hum_trace)
+    p1_left_span = _trace_span_s(p1_left_trace)
     p2_span = _trace_span_s(p2_trace)
-    split_span = min(p1_span, p1_hum_span)
+    split_span = min(p1_span, p1_left_span)
 
-    def _entry_matches_render_cfg(entry: Mapping[str, Any], exp_cam: str, exp_frames: int) -> bool:
-        return (
-            entry.get("camera_preset") == exp_cam
-            and bool(entry.get("hud_enabled", False)) == bool(enable_hud)
-            and int(entry.get("frame_count", -1)) == exp_frames
-            and int(entry.get("fps", -1)) == int(blender_fps)
-            and list(entry.get("resolution") or []) == expected_res
-            and Path(str(entry.get("video_path", ""))).is_file()
-        )
+    def _check_entry(key: str, exp_cam: str, exp_frames: int) -> None:
+        entry = prev_bv.get(key)
+        if not isinstance(entry, Mapping):
+            reasons.append(f"missing clip entry {key!r}")
+            return
+        if entry.get("camera_preset") != exp_cam:
+            reasons.append(f"{key}: camera_preset={entry.get('camera_preset')!r} != {exp_cam!r}")
+        if bool(entry.get("hud_enabled", False)) != bool(enable_hud):
+            reasons.append(f"{key}: hud_enabled={entry.get('hud_enabled')!r} != {enable_hud!r}")
+        if int(entry.get("frame_count", -1)) != exp_frames:
+            reasons.append(f"{key}: frame_count={entry.get('frame_count')!r} != {exp_frames}")
+        if int(entry.get("fps", -1)) != int(blender_fps):
+            reasons.append(f"{key}: fps={entry.get('fps')!r} != {blender_fps}")
+        if list(entry.get("resolution") or []) != expected_res:
+            reasons.append(f"{key}: resolution={entry.get('resolution')!r} != {expected_res}")
+        vid_raw = str(entry.get("video_path", ""))
+        vid_p = _resolve_manifest_artifact_path(vid_raw, output_dir=output_dir)
+        if not vid_p.is_file():
+            reasons.append(f"{key}: video_path missing on disk ({vid_raw!r})")
+        elif entry.get("video_sha256") and file_sha256(vid_p) != str(entry["video_sha256"]):
+            reasons.append(f"{key}: video_sha256 mismatch on disk for {vid_p}")
 
+    _check_entry("phase1_dbn_weave", camera_preset, _expected_frames(p1_span))
+    _check_entry("phase1_signal_vs_dbn_split", "split_screen_twin", _expected_frames(split_span))
+    _check_entry("phase2_pedestrian_weave", camera_preset, _expected_frames(p2_span))
+    if include_corridor_overview:
+        _check_entry("phase1_city_corridor_overview", "city_corridor_overview", _expected_frames(p1_span))
+
+    if "phase1_dbn_weave" in prev_bv:
+        got = (prev_bv["phase1_dbn_weave"].get("audit_binding") or {}).get("trace_sha256")
+        if got != p1_sha_now:
+            reasons.append(f"phase1_dbn_weave: trace_sha256 {got!r} != {p1_sha_now!r}")
+    if "phase1_signal_vs_dbn_split" in prev_bv:
+        sp = prev_bv["phase1_signal_vs_dbn_split"]
+        got_l = (sp.get("left_audit_binding") or {}).get("trace_sha256")
+        got_r = (sp.get("right_audit_binding") or {}).get("trace_sha256")
+        if got_l != p1_left_sha_now:
+            reasons.append(f"phase1_signal_vs_dbn_split: left trace_sha256 {got_l!r} != {p1_left_sha_now!r}")
+        if got_r != p1_sha_now:
+            reasons.append(f"phase1_signal_vs_dbn_split: right trace_sha256 {got_r!r} != {p1_sha_now!r}")
+        if split_comparator is not None and sp.get("split_comparator") not in (None, split_comparator):
+            reasons.append(f"phase1_signal_vs_dbn_split: split_comparator {sp.get('split_comparator')!r} != {split_comparator!r}")
+    if "phase2_pedestrian_weave" in prev_bv:
+        got = (prev_bv["phase2_pedestrian_weave"].get("audit_binding") or {}).get("trace_sha256")
+        if got != p2_sha_now:
+            reasons.append(f"phase2_pedestrian_weave: trace_sha256 {got!r} != {p2_sha_now!r}")
+    if include_corridor_overview and "phase1_city_corridor_overview" in prev_bv:
+        got = (prev_bv["phase1_city_corridor_overview"].get("audit_binding") or {}).get("trace_sha256")
+        if got != p1_sha_now:
+            reasons.append(f"phase1_city_corridor_overview: trace_sha256 {got!r} != {p1_sha_now!r}")
+    return reasons
+
+
+def _verify_reusable_blender_manifest(
+    prev_bv: Mapping[str, Any],
+    *,
+    p1_dbn_trace: Mapping[str, Any],
+    p1_hum_trace: Mapping[str, Any] | None = None,
+    p1_left_trace: Mapping[str, Any] | None = None,
+    p2_trace: Mapping[str, Any],
+    camera_preset: str,
+    enable_hud: bool,
+    blender_clip_s: float,
+    blender_fps: int,
+    blender_res_x: int,
+    blender_res_y: int,
+    include_corridor_overview: bool,
+    split_comparator: str | None = None,
+    output_dir: Path | None = None,
+) -> bool:
+    """Cryptographically & structurally verify cached Blender clips match current traces and render config."""
+    left_tr = p1_left_trace if p1_left_trace is not None else p1_hum_trace
+    if left_tr is None:
+        raise ValueError("Must supply either p1_left_trace or p1_hum_trace to verify reusable Blender manifest.")
     return (
-        "phase1_dbn_weave" in prev_bv
-        and "phase1_signal_vs_dbn_split" in prev_bv
-        and "phase2_pedestrian_weave" in prev_bv
-        and (prev_bv["phase1_dbn_weave"].get("audit_binding") or {}).get("trace_sha256") == p1_sha_now
-        and (prev_bv["phase1_signal_vs_dbn_split"].get("left_audit_binding") or {}).get("trace_sha256") == p1_hum_sha_now
-        and (prev_bv["phase1_signal_vs_dbn_split"].get("right_audit_binding") or {}).get("trace_sha256") == p1_sha_now
-        and (prev_bv["phase2_pedestrian_weave"].get("audit_binding") or {}).get("trace_sha256") == p2_sha_now
-        and _entry_matches_render_cfg(prev_bv["phase1_dbn_weave"], camera_preset, _expected_frames(p1_span))
-        and _entry_matches_render_cfg(
-            prev_bv["phase1_signal_vs_dbn_split"], "split_screen_twin", _expected_frames(split_span)
-        )
-        and _entry_matches_render_cfg(prev_bv["phase2_pedestrian_weave"], camera_preset, _expected_frames(p2_span))
-        and (
-            (not include_corridor_overview)
-            or (
-                "phase1_city_corridor_overview" in prev_bv
-                and (prev_bv["phase1_city_corridor_overview"].get("audit_binding") or {}).get("trace_sha256") == p1_sha_now
-                and _entry_matches_render_cfg(
-                    prev_bv["phase1_city_corridor_overview"], "city_corridor_overview", _expected_frames(p1_span)
-                )
+        len(
+            _check_reusable_blender_manifest(
+                prev_bv,
+                p1_dbn_trace=p1_dbn_trace,
+                p1_left_trace=left_tr,
+                p2_trace=p2_trace,
+                camera_preset=camera_preset,
+                enable_hud=enable_hud,
+                blender_clip_s=blender_clip_s,
+                blender_fps=blender_fps,
+                blender_res_x=blender_res_x,
+                blender_res_y=blender_res_y,
+                include_corridor_overview=include_corridor_overview,
+                split_comparator=split_comparator,
+                output_dir=output_dir,
             )
         )
+        == 0
     )
 
 
@@ -310,8 +446,10 @@ def _extract_named_qa_frames(
     prefix: str,
     frame_count: int,
     n_samples: int = 6,
+    *,
+    manifest_root_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract `n_samples` evenly spaced QA PNG frames from final H.264 MP4 and return path+SHA manifest."""
+    """Extract `n_samples` evenly spaced QA PNG frames from final H.264 MP4 and return portable path+SHA manifest."""
     if frame_count <= n_samples:
         f_nums = list(range(1, frame_count + 1))
     else:
@@ -333,7 +471,7 @@ def _extract_named_qa_frames(
         qa_entries.append(
             {
                 "frame_1based": int(f_tok),
-                "path": str(dst_p.resolve()),
+                "path": _to_repo_relative_path(dst_p, output_dir=manifest_root_dir or out_dir),
                 "sha256": file_sha256(dst_p),
                 "size_bytes": int(dst_p.stat().st_size),
             }
@@ -433,14 +571,16 @@ def run_stage7_pipeline(
     output_dir: Path | str = "outputs/nextgen/viz",
     dbn_checkpoint: Path | str = "outputs/nextgen/models/dbn_updater_stage3.pt",
     policy_checkpoint: Path | str = "outputs/nextgen/models/weaving_policy_stage4.pt",
+    phase1_topology: str = "unseen_grid3x3_asym",
     phase1_seed: int = 5000,
     phase1_duration_s: float = 90.0,
-    phase1_rate: float = 0.80,
+    phase1_rate: float | None = None,
     max_time_s: float = 420.0,
     phase2_seeds: tuple[int, ...] = (5000, 5001, 5002, 5003, 5004),
     phase2_duration_s: float = 75.0,
     phase2_veh_rate: float = 0.75,
     phase2_ped_rate: float = 0.15,
+    split_comparator: str = "signal_matched_maxpressure",
     blender_fps: int = 24,
     blender_clip_s: float = 24.0,
     blender_res_x: int = 1280,
@@ -457,6 +597,46 @@ def run_stage7_pipeline(
 ) -> dict[str, Any]:
     """Execute complete visual verification, diagnostic figures, & Blender 4.x cinema pipeline."""
     t_all = time.perf_counter()
+    if split_comparator not in ("signal_matched_maxpressure", "signal_human_realistic"):
+        msg = (
+            f"Unsupported split_comparator {split_comparator!r}; "
+            "must be 'signal_matched_maxpressure' or 'signal_human_realistic'."
+        )
+        logger.error(msg)
+        raise ValueError(msg)
+
+    if phase1_topology == "unseen_grid3x3_asym_high_density":
+        topo_name = "unseen_grid3x3_asym"
+        eff_phase1_rate = 1.20 if phase1_rate is None else float(phase1_rate)
+    else:
+        topo_name = str(phase1_topology)
+        eff_phase1_rate = 0.80 if phase1_rate is None else float(phase1_rate)
+
+    if topo_name not in ALL_TOPOLOGIES:
+        msg = f"Unknown phase1_topology {phase1_topology!r}; registered: {sorted(ALL_TOPOLOGIES)}"
+        logger.error(msg)
+        raise ValueError(msg)
+    topo_spec = ALL_TOPOLOGIES[topo_name]
+    if topo_spec.split != "zero_shot_test":
+        msg = f"Stage 7 visual verification requires a zero_shot_test topology, got {topo_name!r} ({topo_spec.split!r})."
+        logger.error(msg)
+        raise ValueError(msg)
+    if not (topo_spec.seed_min <= int(phase1_seed) <= topo_spec.seed_max):
+        msg = (
+            f"phase1_seed={phase1_seed} outside pre-registered zero-shot range "
+            f"[{topo_spec.seed_min}, {topo_spec.seed_max}] for {topo_name!r}."
+        )
+        logger.error(msg)
+        raise ValueError(msg)
+    for s_p2 in phase2_seeds:
+        if not (topo_spec.seed_min <= int(s_p2) <= topo_spec.seed_max):
+            msg = (
+                f"phase2_seed={s_p2} outside pre-registered zero-shot range "
+                f"[{topo_spec.seed_min}, {topo_spec.seed_max}] for {topo_name!r}."
+            )
+            logger.error(msg)
+            raise ValueError(msg)
+
     out_dir = Path(output_dir).expanduser().resolve()
     traces_dir = out_dir / "traces"
     figs_dir = out_dir / "figures"
@@ -464,15 +644,14 @@ def run_stage7_pipeline(
     for d in (out_dir, traces_dir, figs_dir, blender_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Load verified DBN + Weaving Policy checkpoints (resolving across worktrees)
-    dbn_ckpt, dbn_meta = _resolve_checkpoint_and_meta(dbn_checkpoint)
-    pol_ckpt, pol_meta = _resolve_checkpoint_and_meta(policy_checkpoint)
+    # Load SHA-256-verified DBN + Weaving Policy checkpoints (fail loudly if checkpoint or sidecar meta missing!)
+    dbn_ckpt, dbn_meta = _resolve_checkpoint_and_meta(dbn_checkpoint, require_meta=True)
+    pol_ckpt, pol_meta = _resolve_checkpoint_and_meta(policy_checkpoint, require_meta=True)
 
-    dbn_model, _ = load_trained_dbn(dbn_ckpt, dbn_meta, verify_sha256=(dbn_meta is not None), device="cpu")
-    policy_model, _ = load_trained_policy(pol_ckpt, pol_meta, verify_sha256=(pol_meta is not None), device="cpu")
+    dbn_model, _ = load_trained_dbn(dbn_ckpt, dbn_meta, verify_sha256=True, device="cpu")
+    policy_model, _ = load_trained_policy(pol_ckpt, pol_meta, verify_sha256=True, device="cpu")
 
-    topo_name = "unseen_grid3x3_asym"
-    network = ALL_TOPOLOGIES[topo_name].build_network()
+    network = topo_spec.build_network()
 
     # =========================================================================
     # 1. Phase 1 Unscripted Traces on `unseen_grid3x3_asym` `seed=5000`
@@ -480,14 +659,14 @@ def run_stage7_pipeline(
     if verbose:
         print(
             f"\n[Stage 7 | 1/4] Running unscripted Phase 1 traces on {topo_name} seed={phase1_seed} "
-            f"(max_time_s={max_time_s:.1f}s, dbn={dbn_ckpt.name}, pol={pol_ckpt.name})...",
+            f"(rate={eff_phase1_rate:.2f} veh/s, max_time_s={max_time_s:.1f}s, dbn={dbn_ckpt.name}, pol={pol_ckpt.name})...",
             flush=True,
         )
     p1_demand = generate_random_demand(
         network,
         seed=phase1_seed,
         duration_s=phase1_duration_s,
-        arrival_rate_veh_per_s=phase1_rate,
+        arrival_rate_veh_per_s=eff_phase1_rate,
     )
 
     dbn_ctrl = _InspectingDBNCoordinator(
@@ -704,16 +883,21 @@ def run_stage7_pipeline(
     # =========================================================================
     # 4. Photorealistic Blender 4.x Apple Metal Cycles 3D Renders
     # =========================================================================
+    p1_split_left_trace = p1_maxp_trace if split_comparator == "signal_matched_maxpressure" else p1_hum_trace
     blender_manifest_entries: dict[str, Any] = {}
     manifest_filename = "viz_v21_manifest.json" if v21_naming else "viz_manifest.json"
     existing_manifest_path = out_dir / manifest_filename
-    if reuse_blender and existing_manifest_path.is_file():
+    if reuse_blender:
+        if not existing_manifest_path.is_file():
+            msg = f"Cannot --reuse-blender: manifest does not exist at {existing_manifest_path}"
+            logger.error(msg)
+            raise FileNotFoundError(msg)
         prev_man = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
         prev_bv = dict(prev_man.get("blender_videos") or {})
-        ok_reuse = _verify_reusable_blender_manifest(
+        mismatches = _check_reusable_blender_manifest(
             prev_bv,
             p1_dbn_trace=p1_dbn_trace,
-            p1_hum_trace=p1_hum_trace,
+            p1_left_trace=p1_split_left_trace,
             p2_trace=p2_trace,
             camera_preset=camera_preset,
             enable_hud=enable_hud,
@@ -722,12 +906,13 @@ def run_stage7_pipeline(
             blender_res_x=blender_res_x,
             blender_res_y=blender_res_y,
             include_corridor_overview=include_corridor_overview,
+            split_comparator=split_comparator,
+            output_dir=out_dir,
         )
-        if not ok_reuse:
-            raise RuntimeError(
-                "Cannot --reuse-blender: trace_sha256, camera_preset, hud_enabled, frame_count, "
-                "corridor clip, or MP4 file mismatch!"
-            )
+        if mismatches:
+            msg = "Cannot --reuse-blender due to mismatch(es): " + "; ".join(mismatches)
+            logger.error(msg)
+            raise RuntimeError(msg)
         blender_manifest_entries = prev_bv
         if verbose:
             print("\n[Stage 7 | 4/4] Reusing SHA-256-verified Blender MP4s & QA frames (bit-identical traces).", flush=True)
@@ -737,7 +922,7 @@ def run_stage7_pipeline(
             print(
                 f"\n[Stage 7 | 4/4] Rendering {n_vids} photorealistic Blender 4.x Metal Cycles videos "
                 f"({blender_res_x}x{blender_res_y} @ {blender_fps} fps, samples={blender_samples}, "
-                f"{blender_clip_s:.1f}s, camera={camera_preset}, hud={enable_hud})...",
+                f"{blender_clip_s:.1f}s, camera={camera_preset}, split={split_comparator}, hud={enable_hud})...",
                 flush=True,
             )
         bmod = load_blender_render_engine()
@@ -749,7 +934,9 @@ def run_stage7_pipeline(
         shared_scene_free["signals"] = []
         shared_scene_free["stop_bars"] = []
 
-        scen_lbl = f"Unseen 3x3 Asymmetric  ·  seed {phase1_seed}"
+        topo_label = "Unseen 3x3 Asymmetric" if topo_name == "unseen_grid3x3_asym" else topo_name
+        rate_vph_p1 = int(round(eff_phase1_rate * 3600.0))
+        scen_lbl = f"{topo_label}  ·  seed {phase1_seed}  ·  {rate_vph_p1:,} veh/h demand"
         dur_tag = f"{int(round(blender_clip_s))}s"
         v1_mp4_name = f"v21_phase1_approach_weave_{dur_tag}.mp4" if v21_naming else "phase1_dbn_weave.mp4"
         vc_mp4_name = f"v21_phase1_city_corridor_{dur_tag}.mp4" if v21_naming else "phase1_city_corridor_overview.mp4"
@@ -776,7 +963,7 @@ def run_stage7_pipeline(
                 camera_mode="approach",
                 include_dbn_arcs=True,
                 min_dbn_omega=0.25,
-                max_dbn_arcs_per_frame=24,
+                max_dbn_arcs_per_frame=10,
                 is_signal_free=True,
                 is_av_fleet=True,
                 policy_name="neural_dbn_meu",
@@ -811,7 +998,9 @@ def run_stage7_pipeline(
             policy_label=lbl_p1,
             scenario_label=scen_lbl,
         )
-        v1_qa = _extract_named_qa_frames(bmod, v1_mp4, blender_dir, qa_p1_pfx, int(p1_pkg["frame_count"]), 6)
+        v1_qa = _extract_named_qa_frames(
+            bmod, v1_mp4, blender_dir, qa_p1_pfx, int(p1_pkg["frame_count"]), 6, manifest_root_dir=out_dir
+        )
         shutil.rmtree(v1_work, ignore_errors=True)
         if verbose:
             print(
@@ -820,9 +1009,9 @@ def run_stage7_pipeline(
                 flush=True,
             )
         blender_manifest_entries["phase1_dbn_weave"] = {
-            "video_path": str(v1_mp4.resolve()),
+            "video_path": _to_repo_relative_path(v1_mp4, output_dir=out_dir),
             "video_sha256": file_sha256(v1_mp4),
-            "package_path": str(p1_pkg_path.resolve()),
+            "package_path": _to_repo_relative_path(p1_pkg_path, output_dir=out_dir),
             "package_sha256": file_sha256(p1_pkg_path),
             "camera_preset": camera_preset,
             "hud_enabled": bool(enable_hud),
@@ -853,7 +1042,7 @@ def run_stage7_pipeline(
                     camera_mode="corridor",
                     include_dbn_arcs=True,
                     min_dbn_omega=0.25,
-                    max_dbn_arcs_per_frame=36,
+                    max_dbn_arcs_per_frame=24,
                     dbn_arc_radius_m=165.0,
                     is_signal_free=True,
                     is_av_fleet=True,
@@ -890,7 +1079,9 @@ def run_stage7_pipeline(
                 policy_label=lbl_cor,
                 scenario_label=scen_lbl,
             )
-            vc_qa = _extract_named_qa_frames(bmod, vc_mp4, blender_dir, qa_cor_pfx, int(cor_pkg["frame_count"]), 6)
+            vc_qa = _extract_named_qa_frames(
+                bmod, vc_mp4, blender_dir, qa_cor_pfx, int(cor_pkg["frame_count"]), 6, manifest_root_dir=out_dir
+            )
             shutil.rmtree(vc_work, ignore_errors=True)
             if verbose:
                 print(
@@ -899,9 +1090,9 @@ def run_stage7_pipeline(
                     flush=True,
                 )
             blender_manifest_entries["phase1_city_corridor_overview"] = {
-                "video_path": str(vc_mp4.resolve()),
+                "video_path": _to_repo_relative_path(vc_mp4, output_dir=out_dir),
                 "video_sha256": file_sha256(vc_mp4),
-                "package_path": str(cor_pkg_path.resolve()),
+                "package_path": _to_repo_relative_path(cor_pkg_path, output_dir=out_dir),
                 "package_sha256": file_sha256(cor_pkg_path),
                 "camera_preset": "city_corridor_overview",
                 "hud_enabled": bool(enable_hud),
@@ -919,9 +1110,9 @@ def run_stage7_pipeline(
             }
             vid_idx += 1
 
-        # --- Video 3: Synchronized Split-Screen (Lower 34-38 deg Queued Arterial Hero Angle + Live HUD) ---
+        # --- Video 3: Synchronized Split-Screen (Adaptive Max-Pressure default + real G->Y->R cycle + subtle DBN arcs) ---
         split_focus = select_synchronized_split_window(
-            p1_hum_trace,
+            p1_split_left_trace,
             p1_dbn_trace,
             network,
             shared_scene_free,
@@ -933,11 +1124,12 @@ def run_stage7_pipeline(
         split_t0 = float(split_focus["recommended_window"]["t_start_s"])
         split_t1 = float(split_focus["recommended_window"]["t_end_s"])
 
-        left_pkg_path = blender_dir / "split_left_signals_human_package.json"
+        left_slug = "maxpressure" if split_comparator == "signal_matched_maxpressure" else "human"
+        left_pkg_path = blender_dir / f"split_left_signals_{left_slug}_package.json"
         right_pkg_path = blender_dir / "split_right_lightless_dbn_package.json"
 
         left_pkg = export_nextgen_blender_package(
-            p1_hum_trace,
+            p1_split_left_trace,
             network,
             dbn_snapshots=None,
             config=NextGenBlenderExportConfig(
@@ -949,8 +1141,8 @@ def run_stage7_pipeline(
                 camera_mode="split",
                 include_dbn_arcs=False,
                 is_signal_free=False,
-                is_av_fleet=False,
-                policy_name="signal_human_realistic",
+                is_av_fleet=(split_comparator == "signal_matched_maxpressure"),
+                policy_name=split_comparator,
             ),
             city_scene_override=shared_scene_sig,
             hero_focus_override=split_focus,
@@ -967,7 +1159,9 @@ def run_stage7_pipeline(
                 t_end_s=split_t1,
                 focus_junction_id=split_jid,
                 camera_mode="split",
-                include_dbn_arcs=False,
+                include_dbn_arcs=True,
+                min_dbn_omega=0.35,
+                max_dbn_arcs_per_frame=5,
                 is_signal_free=True,
                 is_av_fleet=True,
                 policy_name="neural_dbn_meu",
@@ -1005,8 +1199,10 @@ def run_stage7_pipeline(
         )
         if verbose:
             print(
-                f"  [Video {vid_idx}/{n_vids}] {v2_mp4_name} ({split_cam_preset}) | junction={split_jid} "
-                f"window=[{split_t0:.1f}s, {split_t1:.1f}s] ({left_pkg['frame_count']} frames @ 2x{half_w}x{blender_res_y})...",
+                f"  [Video {vid_idx}/{n_vids}] {v2_mp4_name} ({split_cam_preset}, left={split_comparator}) | "
+                f"junction={split_jid} window=[{split_t0:.1f}s, {split_t1:.1f}s] "
+                f"gyr={split_focus.get('foreground_approach_has_gyr')} "
+                f"({left_pkg['frame_count']} frames @ 2x{half_w}x{blender_res_y})...",
                 flush=True,
             )
         left_frames_dir = v2_left_dir / "frames"
@@ -1015,27 +1211,32 @@ def run_stage7_pipeline(
             left_pkg_path,
             v2_left_dir,
             config=bmod.BlenderRenderConfig(
-                **{**half_cfg.__dict__, "frames_png_dir": str(left_frames_dir)}
+                **{**half_cfg.__dict__, "frames_png_dir": str(left_frames_dir), "show_dbn_arcs": False}
             ),
         )
         v2_r_man = bmod.render_blender_scene(
             right_pkg_path,
             v2_right_dir,
             config=bmod.BlenderRenderConfig(
-                **{**half_cfg.__dict__, "frames_png_dir": str(right_frames_dir)}
+                **{**half_cfg.__dict__, "frames_png_dir": str(right_frames_dir), "show_dbn_arcs": True}
             ),
         )
-        m_hum = p1_hum_trace["metrics"]
+        m_left = p1_split_left_trace["metrics"]
         m_dbn = p1_dbn_trace["metrics"]
-        hum_cols = int(m_hum.get("collision_pairs", 0)) + int(m_hum.get("ped_collision_pairs", 0))
+        left_cols = int(m_left.get("collision_pairs", 0)) + int(m_left.get("ped_collision_pairs", 0))
         dbn_cols = int(m_dbn.get("collision_pairs", 0)) + int(m_dbn.get("ped_collision_pairs", 0))
+        left_title = (
+            "Adaptive Max-Pressure Signals"
+            if split_comparator == "signal_matched_maxpressure"
+            else "Municipal Signals + Human Flow"
+        )
         compose_split_screen_sequence(
             left_frames_dir,
             right_frames_dir,
             v2_comp_dir,
-            left_label="Municipal Signals + Human Flow",
+            left_label=left_title,
             right_label=lbl_sp_r,
-            subtitle_left=f"Ep. Delay {m_hum['mean_delay_all_s']:.1f}s | Nonstop {100*m_hum['nonstop_rate']:.0f}% | {hum_cols} Cols",
+            subtitle_left=f"Ep. Delay {m_left['mean_delay_all_s']:.1f}s | Nonstop {100*m_left['nonstop_rate']:.0f}% | {left_cols} Cols",
             subtitle_right=f"Ep. Delay {m_dbn['mean_delay_all_s']:.1f}s | Nonstop {100*m_dbn['nonstop_rate']:.0f}% | {dbn_cols} Cols",
             left_hud_timeline=left_pkg["hud_timeline"] if enable_hud else None,
             right_hud_timeline=right_pkg["hud_timeline"] if enable_hud else None,
@@ -1048,7 +1249,9 @@ def run_stage7_pipeline(
             resolution_x=blender_res_x,
             resolution_y=blender_res_y,
         )
-        v2_qa = _extract_named_qa_frames(bmod, v2_mp4, blender_dir, qa_sp_pfx, int(left_pkg["frame_count"]), 6)
+        v2_qa = _extract_named_qa_frames(
+            bmod, v2_mp4, blender_dir, qa_sp_pfx, int(left_pkg["frame_count"]), 6, manifest_root_dir=out_dir
+        )
         shutil.rmtree(v2_work, ignore_errors=True)
         if verbose:
             print(
@@ -1057,12 +1260,15 @@ def run_stage7_pipeline(
                 flush=True,
             )
         blender_manifest_entries["phase1_signal_vs_dbn_split"] = {
-            "video_path": str(v2_mp4.resolve()),
+            "video_path": _to_repo_relative_path(v2_mp4, output_dir=out_dir),
             "video_sha256": file_sha256(v2_mp4),
-            "left_package_path": str(left_pkg_path.resolve()),
+            "left_package_path": _to_repo_relative_path(left_pkg_path, output_dir=out_dir),
             "left_package_sha256": file_sha256(left_pkg_path),
-            "right_package_path": str(right_pkg_path.resolve()),
+            "right_package_path": _to_repo_relative_path(right_pkg_path, output_dir=out_dir),
             "right_package_sha256": file_sha256(right_pkg_path),
+            "split_comparator": split_comparator,
+            "right_show_dbn_arcs": True,
+            "foreground_approach_has_gyr": bool(split_focus.get("foreground_approach_has_gyr", False)),
             "camera_preset": split_cam_preset,
             "hud_enabled": bool(enable_hud),
             "resolution": [blender_res_x, blender_res_y],
@@ -1092,7 +1298,7 @@ def run_stage7_pipeline(
                 camera_mode="approach",
                 include_dbn_arcs=True,
                 min_dbn_omega=0.25,
-                max_dbn_arcs_per_frame=24,
+                max_dbn_arcs_per_frame=10,
                 is_signal_free=True,
                 is_av_fleet=True,
                 prefer_pedestrians=True,
@@ -1133,7 +1339,9 @@ def run_stage7_pipeline(
             policy_label=lbl_p2,
             scenario_label=scen_lbl,
         )
-        v3_qa = _extract_named_qa_frames(bmod, v3_mp4, blender_dir, qa_p2_pfx, int(p2_pkg["frame_count"]), 6)
+        v3_qa = _extract_named_qa_frames(
+            bmod, v3_mp4, blender_dir, qa_p2_pfx, int(p2_pkg["frame_count"]), 6, manifest_root_dir=out_dir
+        )
         shutil.rmtree(v3_work, ignore_errors=True)
         if verbose:
             print(
@@ -1142,9 +1350,9 @@ def run_stage7_pipeline(
                 flush=True,
             )
         blender_manifest_entries["phase2_pedestrian_weave"] = {
-            "video_path": str(v3_mp4.resolve()),
+            "video_path": _to_repo_relative_path(v3_mp4, output_dir=out_dir),
             "video_sha256": file_sha256(v3_mp4),
-            "package_path": str(p2_pkg_path.resolve()),
+            "package_path": _to_repo_relative_path(p2_pkg_path, output_dir=out_dir),
             "package_sha256": file_sha256(p2_pkg_path),
             "camera_preset": camera_preset,
             "hud_enabled": bool(enable_hud),
@@ -1163,21 +1371,26 @@ def run_stage7_pipeline(
         }
 
     # =========================================================================
-    # 5. Write Cryptographically Bound Manifest JSON (RFC 8259)
+    # 5. Write Cryptographically Bound Manifest JSON (RFC 8259, Repo-Relative Paths)
     # =========================================================================
+    def _clean_fig_meta(meta: Mapping[str, Any], fig_p: Path) -> dict[str, Any]:
+        out_m = dict(meta)
+        out_m["figure_path"] = _to_repo_relative_path(fig_p, output_dir=out_dir)
+        return out_m
+
     figures_manifest: dict[str, Any] = {
         "fig1_upstream_weaving_spacetime": {
-            **fig1_meta,
+            **_clean_fig_meta(fig1_meta, fig1_path),
             "file_sha256": file_sha256(fig1_path),
             "bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
         },
         "fig2_dbn_structure_and_posteriors": {
-            **fig2_meta,
+            **_clean_fig_meta(fig2_meta, fig2_path),
             "file_sha256": file_sha256(fig2_path),
             "bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
         },
         "fig3_worst_case_clearance_audit": {
-            **fig3_meta,
+            **_clean_fig_meta(fig3_meta, fig3_path),
             "file_sha256": file_sha256(fig3_path),
             "phase1_bound_metrics": _trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
             "phase2_bound_metrics": _trace_binding_summary(p2_trace, "neural_dbn_meu_phase2_ped"),
@@ -1185,45 +1398,47 @@ def run_stage7_pipeline(
     }
     if fig4_path is not None and fig4_meta is not None:
         figures_manifest["fig4_phase2_pedestrian_comparison"] = {
-            **fig4_meta,
+            **_clean_fig_meta(fig4_meta, fig4_path),
             "file_sha256": file_sha256(fig4_path),
         }
 
     manifest: dict[str, Any] = {
         "stage": "v21_cinema_renders_and_diagnostics" if v21_naming else "stage7_visual_verification_and_phase2_zeroshot",
         "topology": topo_name,
+        "phase1_rate_veh_per_s": float(eff_phase1_rate),
+        "split_comparator": split_comparator,
         "max_time_s": float(max_time_s),
         "checkpoints": {
-            "dbn_path": str(dbn_ckpt),
+            "dbn_path": _to_repo_relative_path(dbn_ckpt, output_dir=out_dir),
             "dbn_sha256": file_sha256(dbn_ckpt),
-            "policy_path": str(pol_ckpt),
+            "policy_path": _to_repo_relative_path(pol_ckpt, output_dir=out_dir),
             "policy_sha256": file_sha256(pol_ckpt),
         },
         "traces": {
             "phase1_neural_dbn_meu": {
-                "path": str(p1_trace_paths["neural_dbn_meu"].resolve()),
+                "path": _to_repo_relative_path(p1_trace_paths["neural_dbn_meu"], output_dir=out_dir),
                 "file_sha256": file_sha256(p1_trace_paths["neural_dbn_meu"]),
                 **_trace_binding_summary(p1_dbn_trace, "neural_dbn_meu"),
             },
             "phase1_signal_matched_maxpressure": {
-                "path": str(p1_trace_paths["signal_matched_maxpressure"].resolve()),
+                "path": _to_repo_relative_path(p1_trace_paths["signal_matched_maxpressure"], output_dir=out_dir),
                 "file_sha256": file_sha256(p1_trace_paths["signal_matched_maxpressure"]),
                 **_trace_binding_summary(p1_maxp_trace, "signal_matched_maxpressure"),
             },
             "phase1_signal_human_realistic": {
-                "path": str(p1_trace_paths["signal_human_realistic"].resolve()),
+                "path": _to_repo_relative_path(p1_trace_paths["signal_human_realistic"], output_dir=out_dir),
                 "file_sha256": file_sha256(p1_trace_paths["signal_human_realistic"]),
                 **_trace_binding_summary(p1_hum_trace, "signal_human_realistic"),
             },
             "phase2_neural_dbn_meu_ped": {
-                "path": str(p2_trace_path.resolve()),
+                "path": _to_repo_relative_path(p2_trace_path, output_dir=out_dir),
                 "file_sha256": file_sha256(p2_trace_path),
                 **_trace_binding_summary(p2_trace, "neural_dbn_meu_phase2_ped"),
             },
         },
         "phase2_zeroshot_benchmark": (
             {
-                "results_path": str(p2_results_path.resolve()),
+                "results_path": _to_repo_relative_path(p2_results_path, output_dir=out_dir),
                 "results_sha256": p2_results_sha,
                 "summary_by_policy": p2_results["summary_by_policy"],
                 "paired_vs_neural_dbn_meu": p2_results["paired_vs_neural_dbn_meu"],
@@ -1255,6 +1470,24 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--output-dir", type=Path, default=Path("outputs/nextgen/viz"))
     p.add_argument("--dbn-checkpoint", type=Path, default=Path("outputs/nextgen/models/dbn_updater_stage3.pt"))
     p.add_argument("--policy-checkpoint", type=Path, default=Path("outputs/nextgen/models/weaving_policy_stage4.pt"))
+    p.add_argument(
+        "--phase1-topology",
+        type=str,
+        default="unseen_grid3x3_asym",
+        choices=("unseen_grid3x3_asym", "unseen_grid3x3_asym_high_density", "unseen_grid4x4_city"),
+        help="Zero-shot topology preset ('unseen_grid3x3_asym_high_density' uses 1.20 veh/s on unseen_grid3x3_asym).",
+    )
+    p.add_argument("--phase1-seed", type=int, default=5000, help="Pre-registered zero-shot seed for Phase 1 & Phase 2 trace.")
+    p.add_argument("--phase1-rate", type=float, default=None, help="Override Phase 1 arrival rate (veh/s).")
+    p.add_argument("--phase2-veh-rate", type=float, default=0.75, help="Phase 2 vehicle arrival rate (veh/s).")
+    p.add_argument("--phase2-ped-rate", type=float, default=0.15, help="Phase 2 pedestrian arrival rate (ped/j/s).")
+    p.add_argument(
+        "--split-comparator",
+        type=str,
+        default="signal_matched_maxpressure",
+        choices=("signal_matched_maxpressure", "signal_human_realistic"),
+        help="Left-pane signal baseline for synchronized split-screen (default: signal_matched_maxpressure).",
+    )
     p.add_argument("--max-time-s", type=float, default=420.0)
     p.add_argument("--samples", type=int, default=24)
     p.add_argument("--fps", type=int, default=24)
@@ -1289,6 +1522,12 @@ def main() -> int:
         output_dir=args.output_dir,
         dbn_checkpoint=args.dbn_checkpoint,
         policy_checkpoint=args.policy_checkpoint,
+        phase1_topology=str(args.phase1_topology),
+        phase1_seed=int(args.phase1_seed),
+        phase1_rate=args.phase1_rate,
+        phase2_veh_rate=float(args.phase2_veh_rate),
+        phase2_ped_rate=float(args.phase2_ped_rate),
+        split_comparator=str(args.split_comparator),
         max_time_s=float(args.max_time_s),
         blender_fps=int(args.fps),
         blender_clip_s=float(args.clip_duration_s),

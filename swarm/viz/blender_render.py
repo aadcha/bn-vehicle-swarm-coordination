@@ -4311,6 +4311,20 @@ def _build_traffic_cone_mesh(bpy: Any, bmesh: Any, mats: Mapping[str, Any]) -> A
     return mesh
 
 
+# Canonical 3-aspect cantilevered mast-arm signal geometry (pole-local meters; ~1.4x scaled for 720p legibility)
+SIGNAL_HOUSING_Y: float = 3.65
+SIGNAL_HOUSING_Z0: float = 4.30
+SIGNAL_HOUSING_HZ: float = 1.50  # z in [4.30, 5.80], exact center = 5.05
+SIGNAL_HOUSING_LX: float = 0.32
+SIGNAL_HOUSING_WY: float = 0.50
+SIGNAL_LENS_RADIUS: float = 0.165
+SIGNAL_ASPECT_Z_LOCAL: dict[str, float] = {
+    "Red": 5.51,     # [5.345, 5.675] strictly inside [4.30, 5.80]
+    "Yellow": 5.05,  # [4.885, 5.215] exact center of housing
+    "Green": 4.59,   # [4.425, 4.755] strictly inside [4.30, 5.80]
+}
+
+
 def _build_regulated_signals(
     *,
     bpy: Any,
@@ -4333,29 +4347,73 @@ def _build_regulated_signals(
     nt_s = m_sig.node_tree
     b_s = nt_s.nodes.get("Principled BSDF")
     oi_s = nt_s.nodes.new("ShaderNodeObjectInfo")
-    sep_s = nt_s.nodes.new("ShaderNodeSeparateColor")
     nt_s.links.new(oi_s.outputs["Color"], b_s.inputs["Base Color"])
     nt_s.links.new(oi_s.outputs["Color"], b_s.inputs["Emission Color"])
     nt_s.links.new(oi_s.outputs["Alpha"], b_s.inputs["Emission Strength"])
     _set_input(b_s, "Roughness", 0.12)
 
+    m_housing = bpy.data.materials.new("Mat_SignalHousingBlack")
+    m_housing.use_nodes = True
+    b_h = m_housing.node_tree.nodes.get("Principled BSDF")
+    _set_input(b_h, "Base Color", (0.014, 0.015, 0.018, 1.0))
+    _set_input(b_h, "Metallic", 0.18)
+    _set_input(b_h, "Roughness", 0.56)
+
     # Cantilevered mast-arm gantry mesh (+Y extends out over approach lanes when yaw=heading_rad)
     bm = bmesh.new()
     bmesh.ops.create_cone(
-        bm, cap_ends=True, segments=12, radius1=0.14, radius2=0.095, depth=5.85,
-        matrix=Matrix.Translation((0.0, 0.0, 2.925)),
+        bm, cap_ends=True, segments=12, radius1=0.15, radius2=0.10, depth=6.30,
+        matrix=Matrix.Translation((0.0, 0.0, 3.15)),
     )
-    # Horizontal cantilever mast arm extending +4.2m across road (+Y in pole local coords)
-    _bmesh_add_box(bm, 0.0, 2.15, 5.55, 0.11, 4.40, 0.11, mat_idx=0, smooth=True)
-    # 3-aspect vertical signal head housing suspended at y = +3.65m
-    _bmesh_add_box(bm, 0.0, 3.65, 4.88, 0.22, 0.36, 1.08, mat_idx=0)
+    # Horizontal cantilever mast arm cleanly ABOVE the signal housing (z in [6.02, 6.14])
+    _bmesh_add_box(bm, 0.0, 2.15, 6.02, 0.12, 4.45, 0.12, mat_idx=0, smooth=True)
+    # Hanger mount bracket connecting signal housing top (5.80) to mast arm (6.02)
+    _bmesh_add_box(bm, 0.0, SIGNAL_HOUSING_Y, SIGNAL_HOUSING_Z0 + SIGNAL_HOUSING_HZ, 0.10, 0.14, 0.24, mat_idx=0)
+    # ~1.4x scaled 3-aspect vertical signal housing box (z in [4.30, 5.80]) + high-contrast matte backplate
+    _bmesh_add_box(
+        bm,
+        0.0,
+        SIGNAL_HOUSING_Y,
+        SIGNAL_HOUSING_Z0,
+        SIGNAL_HOUSING_LX,
+        SIGNAL_HOUSING_WY,
+        SIGNAL_HOUSING_HZ,
+        mat_idx=1,
+    )
+    _bmesh_add_box(
+        bm,
+        0.0,
+        SIGNAL_HOUSING_Y,
+        SIGNAL_HOUSING_Z0 - 0.10,
+        0.04,
+        SIGNAL_HOUSING_WY + 0.18,
+        SIGNAL_HOUSING_HZ + 0.20,
+        mat_idx=1,
+    )
+    # Crisp hooded visors above & beside each lens on both -X (oncoming) and +X (opposite) faces
+    # Shallow 0.10m overhang frames each lens cleanly while staying unobstructed from 34-40 deg aerial angles
+    for z_loc in SIGNAL_ASPECT_Z_LOCAL.values():
+        for side in (-1.0, 1.0):
+            _bmesh_add_box(bm, side * 0.21, SIGNAL_HOUSING_Y, z_loc + 0.172, 0.10, 0.38, 0.024, mat_idx=1)
+            _bmesh_add_box(bm, side * 0.205, SIGNAL_HOUSING_Y - 0.19, z_loc - 0.01, 0.09, 0.022, 0.19, mat_idx=1)
+            _bmesh_add_box(bm, side * 0.205, SIGNAL_HOUSING_Y + 0.19, z_loc - 0.01, 0.09, 0.022, 0.19, mat_idx=1)
+
     gantry_mesh = bpy.data.meshes.new("SignalMastArmGantryMesh")
     bm.to_mesh(gantry_mesh)
     bm.free()
     gantry_mesh.materials.append(mats["dark_steel"])
+    gantry_mesh.materials.append(m_housing)
 
+    # Double-sided lens dome mesh (-X primary approach face & +X opposite face) so R/Y/G read clearly at 640x720
     bm_bulb = bmesh.new()
-    bmesh.ops.create_icosphere(bm_bulb, subdivisions=2, radius=0.115)
+    for side in (-1.0, 1.0):
+        m_lens = (
+            Matrix.Translation((side * 0.145, 0.0, 0.0))
+            @ Matrix.Diagonal((0.68, 1.0, 1.0, 1.0))
+        )
+        bmesh.ops.create_icosphere(bm_bulb, subdivisions=2, radius=SIGNAL_LENS_RADIUS, matrix=m_lens)
+    for f_b in bm_bulb.faces:
+        f_b.smooth = True
     bulb_mesh = bpy.data.meshes.new("SignalAspectLensMesh")
     bm_bulb.to_mesh(bulb_mesh)
     bm_bulb.free()
@@ -4377,18 +4435,22 @@ def _build_regulated_signals(
         p_obj.rotation_euler = (0.0, 0.0, heading)
         col_props.objects.link(p_obj)
 
-        # 3 distinct lenses facing oncoming approach traffic (-X in pole local coords)
+        # 3 distinct double-sided lenses centered strictly inside the housing box [4.30, 5.80]
         aspects = (
-            ("Red", 5.74, (0.98, 0.03, 0.02), (0.06, 0.015, 0.015)),
-            ("Yellow", 5.42, (1.00, 0.56, 0.02), (0.06, 0.04, 0.01)),
-            ("Green", 5.10, (0.04, 0.92, 0.22), (0.01, 0.06, 0.02)),
+            ("Red", SIGNAL_ASPECT_Z_LOCAL["Red"], (1.00, 0.03, 0.015), (0.05, 0.012, 0.012)),
+            ("Yellow", SIGNAL_ASPECT_Z_LOCAL["Yellow"], (1.00, 0.62, 0.015), (0.055, 0.035, 0.008)),
+            ("Green", SIGNAL_ASPECT_Z_LOCAL["Green"], (0.03, 0.96, 0.24), (0.008, 0.05, 0.016)),
         )
         lens_objs: dict[str, Any] = {}
-        for asp_name, z_asp, on_rgb, _ in aspects:
+        for asp_name, z_local, on_rgb, _ in aspects:
             l_obj = bpy.data.objects.new(f"TLSLens_{asp_name}_{idx_s}", bulb_mesh)
             l_obj.parent = p_obj
-            l_obj.location = (-0.12, 3.65, z_asp - 0.12)
-            l_obj.color = (on_rgb[0], on_rgb[1], on_rgb[2], 22.0 if asp_name == "Green" else 0.0)
+            l_obj.location = (0.0, SIGNAL_HOUSING_Y, z_local)
+            l_obj.color = (on_rgb[0], on_rgb[1], on_rgb[2], 26.0 if asp_name == "Green" else 0.0)
+            if hasattr(l_obj, "visible_shadow"):
+                l_obj.visible_shadow = False
+            if hasattr(l_obj, "visible_diffuse"):
+                l_obj.visible_diffuse = False
             col_props.objects.link(l_obj)
             lens_objs[asp_name] = l_obj
 
@@ -4407,7 +4469,7 @@ def _build_regulated_signals(
                     r_v.append(rgb[0])
                     g_v.append(rgb[1])
                     b_v.append(rgb[2])
-                    em_v.append(26.0 if is_on else 0.0)
+                    em_v.append(30.0 if is_on else 0.0)
                 lo = lens_objs[asp_name]
                 _bake_fcurve_channel(lo, "color", 0, frames_1b, r_v, interpolation="CONSTANT")
                 _bake_fcurve_channel(lo, "color", 1, frames_1b, g_v, interpolation="CONSTANT")
@@ -5483,11 +5545,17 @@ def _setup_animated_dbn_arcs(
         spl.bezier_points.add(1)
         cobj = bpy.data.objects.new(f"DBNArc_{i}", cdata)
         cobj.color = (0.00, 0.78, 1.00, 0.85)
-        # Holographic filaments NEVER cast ugly dark shadows onto the asphalt!
+        # Holographic filaments NEVER cast shadows, asphalt glossy puddles, or window glare streaks!
         if hasattr(cobj, "visible_shadow"):
             cobj.visible_shadow = False
         if hasattr(cobj, "visible_diffuse"):
             cobj.visible_diffuse = False
+        if hasattr(cobj, "visible_glossy"):
+            cobj.visible_glossy = False
+        if hasattr(cobj, "visible_transmission"):
+            cobj.visible_transmission = False
+        if hasattr(cobj, "visible_volume_scatter"):
+            cobj.visible_volume_scatter = False
         col_dbn.objects.link(cobj)
         curve_pool.append(cobj)
 

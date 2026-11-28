@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -647,6 +648,495 @@ def test_multilane_city_scene_and_curb_signals() -> None:
     # 4 approaches x 2 lanes = 8 stop bars, but only 4 curb-side signal poles (one per outer curb lane!)
     assert len(scene_sig["stop_bars"]) == 8
     assert len(scene_sig["signals"]) == 4
+
+
+def test_signal_lens_geometry_inside_housing_and_dbn_arc_optics() -> None:
+    """Verify fixed 3-aspect traffic signal lenses sit strictly inside ~1.4x housing and DBN arcs disable glossy/transmission."""
+    import inspect
+
+    bmod = load_blender_render_engine()
+    z0 = float(bmod.SIGNAL_HOUSING_Z0)
+    hz = float(bmod.SIGNAL_HOUSING_HZ)
+    z1 = z0 + hz
+    rad = float(bmod.SIGNAL_LENS_RADIUS)
+    z_map = dict(bmod.SIGNAL_ASPECT_Z_LOCAL)
+
+    # Housing & lenses scaled ~1.4x larger than legacy (1.08m housing, 0.115m lens)
+    assert hz >= 1.40
+    assert rad >= 0.15
+    assert z_map["Red"] > z_map["Yellow"] > z_map["Green"]
+    # Exact geometric centering of Yellow lens and strict containment of all 3 lenses with margin
+    assert abs(z_map["Yellow"] - 0.5 * (z0 + z1)) < 1e-6
+    for asp, z_loc in z_map.items():
+        assert z_loc - rad > z0 + 0.05, f"{asp} lens pokes below housing bottom ({z_loc - rad} <= {z0})"
+        assert z_loc + rad < z1 - 0.05, f"{asp} lens floats above housing top ({z_loc + rad} >= {z1})"
+
+    # Verify DBN arc setup disables glossy & transmission ray visibility to banish cyan asphalt puddles & window glare
+    arc_src = inspect.getsource(bmod._setup_animated_dbn_arcs)
+    assert "visible_glossy = False" in arc_src
+    assert "visible_transmission = False" in arc_src
+
+
+def test_dbn_arc_3d_camera_ray_occlusion_span_and_multilane_cap() -> None:
+    """Verify 3D camera-ray building occlusion drops occluded arcs, caps span <= 25m, and caps multi-lane arcs <= 6."""
+    from nextgen.viz.blender_bridge import _ray_3d_clear_of_buildings
+
+    # 1. Direct unit check on exact 3D extruded-prism ray occlusion
+    tall_bldg = [
+        {
+            "id": "fg_block",
+            "footprint": [[10.0, -6.0], [22.0, -6.0], [22.0, 6.0], [10.0, 6.0]],
+            "height_m": 18.0,
+            "parapet_height_m": 0.7,
+        }
+    ]
+    # Ray from cam at (0,0,15) to point at (30,0,2) pierces tall_bldg at z ~ 8..10 <= 18.7 -> occluded!
+    assert _ray_3d_clear_of_buildings((0.0, 0.0, 15.0), (30.0, 0.0, 2.0), tall_bldg, clearance_z_m=0.5) is False
+    # Ray from high cam at (0,0,40) to point at (30,0,20) passes well above roof -> clear!
+    assert _ray_3d_clear_of_buildings((0.0, 0.0, 40.0), (30.0, 0.0, 20.0), tall_bldg, clearance_z_m=0.5) is True
+
+    # 2. End-to-end export_nextgen_blender_package occlusion + span <= 25m + dense multi-lane cap <= 6
+    net = build_grid_network(1, 1, lanes_per_direction=2, lane_width=3.2, fringe_length=95.0, name="test_ml_arcs")
+    junc = net.intersections[0]
+    jx, jy = float(junc.xy[0]), float(junc.xy[1])
+
+    # Place vehicles: v0..v7 near center (clean), v_occ behind foreground building along camera ray, v_far 30m away (>25m span)
+    cam_az = -math.pi / 2.0  # camera sits south of junction at (jx, jy - 45, 22)
+    fg_bldg = {
+        "id": "fg_blocker",
+        "footprint": [
+            [jx - 26.0, jy - 24.0],
+            [jx - 8.0, jy - 24.0],
+            [jx - 8.0, jy - 10.0],
+            [jx - 26.0, jy - 10.0],
+        ],
+        "triangles": [[0, 1, 2], [0, 2, 3]],
+        "height_m": 24.0,
+        "parapet_height_m": 0.8,
+        "arch_style": "warm_brick",
+    }
+    scene_custom = build_blender_city_scene(net, is_signal_free=True)
+    scene_custom["buildings"] = [fg_bldg]
+
+    # Build 12 frames at 0.1s dt with 10 vehicles
+    veh_positions = {
+        "v_occ": (jx - 18.0, jy - 2.0),   # Directly behind fg_blocker from (jx, jy - 45, 22)!
+        "v_far": (jx + 28.0, jy + 2.0),   # > 25m from v0
+        "v0": (jx - 2.0, jy + 0.0),
+        "v1": (jx + 3.0, jy + 2.0),
+        "v2": (jx + 6.0, jy - 2.0),
+        "v3": (jx + 8.0, jy + 3.0),
+        "v4": (jx + 1.0, jy + 6.0),
+        "v5": (jx + 5.0, jy + 6.0),
+        "v6": (jx + 9.0, jy + 6.0),
+        "v7": (jx + 11.0, jy + 1.0),
+    }
+    frames = []
+    snaps = []
+    edges = [
+        {"src": "v_occ", "dst": "v0", "type": "CONFLICT", "omega": 0.99, "p_overlap": 0.99},
+        {"src": "v0", "dst": "v_far", "type": "CONFLICT", "omega": 0.99, "p_overlap": 0.99},
+    ] + [
+        {"src": "v0", "dst": f"v{k}", "type": "CONFLICT", "omega": 0.90 - 0.02 * k, "p_overlap": 0.8}
+        for k in range(1, 8)
+    ] + [
+        {"src": "v1", "dst": "v2", "type": "FOLLOW", "omega": 0.95, "p_overlap": 0.9},
+    ]
+    for k in range(12):
+        t = round(0.1 * k, 4)
+        frames.append(
+            {
+                "t": t,
+                "signal_free": True,
+                "vehicles": [
+                    {"id": vid, "x": px, "y": py, "yaw": 0.0, "v": 6.0, "a": 0.0, "L": 4.5, "W": 1.85}
+                    for vid, (px, py) in veh_positions.items()
+                ],
+            }
+        )
+        snaps.append({"t": t, "junctions": {junc.junction_id: {"edges": edges}}})
+
+    trace_fake = {
+        "network_name": net.name,
+        "seed": 1,
+        "dt_ctrl": 0.1,
+        "signal_mode": "none",
+        "trace_sha256": "1" * 64,
+        "frames_sha256": "2" * 64,
+        "cohort_sha256": "3" * 64,
+        "metrics": {"n_total": len(veh_positions), "collision_pairs": 0, "mean_delay_all_s": 0.5, "nonstop_rate": 1.0},
+        "collisions": [],
+        "frames": frames,
+    }
+    hero_ov = {
+        "junction_id": junc.junction_id,
+        "center_xy": [jx, jy],
+        "approach_target_xy": [jx, jy],
+        "approach_azimuth_rad": cam_az,
+        "approach_standoff_m": 45.0,
+        "approach_height_m": 22.0,
+        "orbit_sweep_deg": 0.0,
+        "recommended_window": {"t_start_s": 0.0, "t_end_s": 1.0, "peak_time_s": 0.5},
+    }
+    pkg = export_nextgen_blender_package(
+        trace_fake,
+        net,
+        dbn_snapshots=snaps,
+        config=NextGenBlenderExportConfig(
+            target_fps=10,
+            clip_duration_s=1.0,
+            camera_mode="approach",
+            include_dbn_arcs=True,
+            min_dbn_omega=0.25,
+            is_signal_free=True,
+        ),
+        city_scene_override=scene_custom,
+        hero_focus_override=hero_ov,
+    )
+    all_arcs = [arc for fr in pkg["dbn_arcs_by_frame"] for arc in fr["arcs"]]
+    assert len(all_arcs) > 0
+    # Occluded v_occ arc and >25m v_far arc MUST both be rejected!
+    assert all(arc["src"] != "v_occ" and arc["dst"] != "v_occ" for arc in all_arcs)
+    assert all(arc["src"] != "v_far" and arc["dst"] != "v_far" for arc in all_arcs)
+    # Every emitted arc has span <= 25.0 m, no FOLLOW spam, and dense multi-lane default cap <= 6 per frame
+    for fr in pkg["dbn_arcs_by_frame"]:
+        assert len(fr["arcs"]) <= 6
+        for arc in fr["arcs"]:
+            assert arc["edge_type"] != "FOLLOW"
+            p0, p3 = arc["p0"], arc["p3"]
+            assert math.hypot(p3[0] - p0[0], p3[1] - p0[1]) <= 25.0 + 1e-6
+
+
+def test_interior_corridor_preference_hud_safe_framing_and_perimeter_infill() -> None:
+    """Verify 3x3 corridor picks interior arterial, frames J0 above bottom HUD, and extends infill +120m beyond bounds."""
+    from nextgen.data.splits import ALL_TOPOLOGIES
+
+    net = ALL_TOPOLOGIES["unseen_grid3x3_asym"].build_network()
+    scene = build_blender_city_scene(net, is_signal_free=True)
+
+    # 1. Extended procedural urban infill reaches well outside network.bounds on all 4 sides (+120m pad)
+    min_x, min_y, max_x, max_y = net.bounds
+    b_centers = [
+        (
+            sum(float(p[0]) for p in b["footprint"]) / len(b["footprint"]),
+            sum(float(p[1]) for p in b["footprint"]) / len(b["footprint"]),
+        )
+        for b in scene["buildings"]
+    ]
+    assert any(cx < min_x - 40.0 for cx, _ in b_centers), "Missing west perimeter urban infill beyond bounds"
+    assert any(cx > max_x + 40.0 for cx, _ in b_centers), "Missing east perimeter urban infill beyond bounds"
+    assert any(cy < min_y - 40.0 for _, cy in b_centers), "Missing south perimeter urban infill beyond bounds"
+    assert any(cy > max_y + 40.0 for _, cy in b_centers), "Missing north perimeter urban infill beyond bounds"
+
+    # 2. Construct a trace where perimeter column (col 2) has slightly MORE cars than interior column (col 1),
+    #    and verify select_city_corridor_window STILL selects an INTERIOR arterial!
+    frames = []
+    j_int = net.junctions["J_1_1"]
+    j_per = net.junctions["J_1_2"]
+    for k in range(300):
+        t = round(0.1 * k, 4)
+        vehs = [
+            {"id": "v_int_0", "x": float(j_int.xy[0]) - 5.0, "y": float(j_int.xy[1]), "yaw": 0.0, "v": 8.0, "a": 0.0, "L": 4.5, "W": 1.85},
+            {"id": "v_per_0", "x": float(j_per.xy[0]) - 5.0, "y": float(j_per.xy[1]), "yaw": 0.0, "v": 8.0, "a": 0.0, "L": 4.5, "W": 1.85},
+            {"id": "v_per_1", "x": float(j_per.xy[0]) + 5.0, "y": float(j_per.xy[1]), "yaw": 0.0, "v": 8.0, "a": 0.0, "L": 4.5, "W": 1.85},
+            {"id": "v_per_2", "x": float(j_per.xy[0]), "y": float(j_per.xy[1]) + 5.0, "yaw": 0.0, "v": 8.0, "a": 0.0, "L": 4.5, "W": 1.85},
+        ]
+        frames.append({"t": t, "signal_free": True, "vehicles": vehs})
+
+    cor = select_city_corridor_window({"frames": frames}, net, scene, clip_duration_s=24.0)
+    assert cor["is_interior_arterial"] is True
+    cids = set(cor["corridor_junction_ids"])
+    assert cids in ({"J_0_1", "J_1_1", "J_2_1"}, {"J_1_0", "J_1_1", "J_1_2"})
+
+    # 3. Verify nearest foreground intersection J0 sits strictly above the bottom HUD bar across the pan!
+    j0_xy = net.junctions[cor["corridor_junction_ids"][0]].xy
+    pan_end = cor["corridor_pan_end_xy"]
+    standoff = float(cor["corridor_standoff_m"])
+    height = float(cor["corridor_height_m"])
+    az = float(cor["corridor_azimuth_rad"])
+    cam_x = float(pan_end[0]) + standoff * math.cos(az)
+    cam_y = float(pan_end[1]) + standoff * math.sin(az)
+    pitch_center = math.atan2(height - 1.2, standoff)
+    dist_j0 = math.hypot(float(j0_xy[0]) - cam_x, float(j0_xy[1]) - cam_y)
+    pitch_j0 = math.atan2(height, dist_j0)
+    half_vfov = math.atan(10.125 / 24.0)  # 24mm lens on 36x20.25mm 16:9 sensor
+    # Fraction from bottom edge (0.0 = bottom edge, 0.5 = center); bottom HUD occupies bottom ~10%
+    frac_from_bottom = 0.5 * (1.0 - math.tan(pitch_j0 - pitch_center) / math.tan(half_vfov))
+    assert frac_from_bottom >= 0.16, f"Nearest corridor junction J0 clipped near bottom HUD (frac={frac_from_bottom:.3f})"
+
+
+def test_split_screen_requires_gyr_cycle_and_defaults_to_maxpressure() -> None:
+    """Verify select_synchronized_split_window chooses a G->Y->R cycling window (never frozen red) & default is maxpressure."""
+    import inspect
+    from nextgen.viz.run_stage7_viz import run_stage7_pipeline
+
+    sig = inspect.signature(run_stage7_pipeline)
+    assert sig.parameters["split_comparator"].default == "signal_matched_maxpressure"
+
+    net = build_grid_network(1, 1, fringe_length=95.0, name="test_split_gyr")
+    junc = net.intersections[0]
+    jx, jy = float(junc.xy[0]), float(junc.xy[1])
+    scene = build_blender_city_scene(net, is_signal_free=False)
+    n_movs = len(junc.signal_plan.movement_ids) if junc.signal_plan is not None else len(junc.movement_ids)
+
+    # Construct 60s trace:
+    # t in [0, 30s): all approaches FROZEN RED with huge stopped queue (naive max-stopped heuristic would pick this!)
+    # t in [30, 60s): real Green -> Yellow -> Red cycle at t=36..44s with moderate traffic!
+    frames_s = []
+    frames_d = []
+    for k in range(600):
+        t = round(0.1 * k, 4)
+        if t < 30.0:
+            tls_str = "r" * n_movs
+            vehs_s = [
+                {"id": f"q{m}", "x": jx + 1.75, "y": jy - 12.0 - 6.0 * m, "yaw": math.pi / 2, "v": 0.0, "a": 0.0, "L": 4.5, "W": 1.85}
+                for m in range(6)
+            ]
+        else:
+            if t < 38.0:
+                tls_str = "G" * n_movs
+                spd_s = 8.0
+            elif t < 41.0:
+                tls_str = "y" * n_movs
+                spd_s = 5.0
+            else:
+                tls_str = "r" * n_movs
+                spd_s = 0.0
+            vehs_s = [
+                {"id": "c0", "x": jx + 1.75, "y": jy - 15.0, "yaw": math.pi / 2, "v": spd_s, "a": 0.0, "L": 4.5, "W": 1.85},
+                {"id": "c1", "x": jx + 1.75, "y": jy - 23.0, "yaw": math.pi / 2, "v": spd_s, "a": 0.0, "L": 4.5, "W": 1.85},
+            ]
+        frames_s.append({"t": t, "signal_free": False, "tls": {junc.junction_id: tls_str}, "vehicles": vehs_s})
+        frames_d.append(
+            {
+                "t": t,
+                "signal_free": True,
+                "vehicles": [
+                    {"id": "d0", "x": jx + 1.75, "y": jy - 8.0, "yaw": math.pi / 2, "v": 11.0, "a": 0.0, "L": 4.5, "W": 1.85}
+                ],
+            }
+        )
+
+    sp = select_synchronized_split_window(
+        {"frames": frames_s}, {"frames": frames_d}, net, scene, clip_duration_s=24.0
+    )
+    assert sp["foreground_approach_has_gyr"] is True
+    t0 = float(sp["recommended_window"]["t_start_s"])
+    t1 = float(sp["recommended_window"]["t_end_s"])
+    # Window MUST cover the G->Y->R transition around t=38..41s (NOT the frozen-red [0, 24s] block!)
+    assert t0 <= 37.5 and t1 >= 42.0
+
+
+def test_corner_building_diversity_multilane_crosswalks_arrows_and_brake_threshold() -> None:
+    """Verify corner style/height diversity, synthesized crosswalks, (13, 44) arrows, and -0.85 brake threshold."""
+    from nextgen.viz.blender_bridge import resample_vehicle_track_c2
+
+    # 1. Multi-lane junction with NO crosswalks -> synthesize clean zebra crosswalks + (13.0, 44.0) arrow spacing
+    net = build_grid_network(1, 1, lanes_per_direction=2, lane_width=3.2, fringe_length=95.0, name="test_ml_no_cw")
+    junc = net.intersections[0]
+    object.__setattr__(junc, "crosswalks", ())  # Simulate municipal multi-lane junction without prebuilt crosswalks
+    scene = build_blender_city_scene(net, is_signal_free=True)
+
+    # Crosswalks synthesized across all 4 multi-lane approach mouths
+    assert len(scene["crosswalks"]) == 4
+    for cw in scene["crosswalks"]:
+        assert cw["id"].startswith("synth_cw_")
+        p0, p1 = cw["shape"][0], cw["shape"][1]
+        assert math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 8.0
+
+    # Lane arrows spaced at 13.0 m and 44.0 m back from incoming lane mouth (gap == 31.0 m)
+    arrows_by_lane: dict[str, list[tuple[float, float]]] = {}
+    for arr in scene["lane_arrows"]:
+        arrows_by_lane.setdefault(str(arr["lane_id"]), []).append((float(arr["xy"][0]), float(arr["xy"][1])))
+    assert len(arrows_by_lane) > 0
+    for lid, pts in arrows_by_lane.items():
+        if len(pts) == 2:
+            gap = math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+            assert abs(gap - 31.0) <= 0.2, f"Expected (13.0, 44.0) -> 31.0m arrow spacing, got {gap:.2f}m on {lid}"
+
+    # Corner buildings around hero junction span >= 4 distinct architectural styles and varied heights (2-8 stories across scene)
+    jx, jy = float(junc.xy[0]), float(junc.xy[1])
+    near_bldgs = [
+        b
+        for b in scene["buildings"]
+        if math.hypot(
+            sum(float(p[0]) for p in b["footprint"]) / len(b["footprint"]) - jx,
+            sum(float(p[1]) for p in b["footprint"]) / len(b["footprint"]) - jy,
+        )
+        <= 75.0
+    ]
+    near_styles = {str(b["arch_style"]) for b in near_bldgs}
+    assert len(near_styles) >= 4, f"Expected >= 4 distinct architectural styles near hero junction, got {near_styles}"
+    all_heights = [float(b["height_m"]) for b in scene["buildings"]]
+    assert min(all_heights) <= 11.5 and max(all_heights) >= 21.5, f"Expected 2-8 story height diversity, got [{min(all_heights)}, {max(all_heights)}]"
+
+    # 2. Brake-light threshold raised from -0.45 to -0.85 m/s^2 (both single-knot and multi-knot tracks)
+    spec = {"wheelbase_m": 2.75, "wheel_radius_m": 0.34}
+    kf_single_coast = resample_vehicle_track_c2(
+        [{"t": 0.0, "x": 0.0, "y": 0.0, "yaw": 0.0, "v": 10.0, "a": -0.60}],
+        np.array([0.0]),
+        spec,
+    )
+    assert kf_single_coast[0]["brake_light"] == 0.0
+    kf_single_brake = resample_vehicle_track_c2(
+        [{"t": 0.0, "x": 0.0, "y": 0.0, "yaw": 0.0, "v": 10.0, "a": -1.10}],
+        np.array([0.0]),
+        spec,
+    )
+    assert kf_single_brake[0]["brake_light"] == 1.0
+
+    # Multi-knot gentle coasting at -0.55 m/s^2 -> brake_light stays 0.0; hard braking at -1.5 m/s^2 -> lights up > 0.7
+    t_arr = np.arange(0.0, 2.01, 0.1)
+    coast_samples = [
+        {"t": float(t), "x": float(10.0 * t - 0.5 * 0.55 * t * t), "y": 0.0, "yaw": 0.0, "v": float(10.0 - 0.55 * t), "a": -0.55}
+        for t in t_arr
+    ]
+    kfs_coast = resample_vehicle_track_c2(coast_samples, np.linspace(0.2, 1.8, 20), spec)
+    assert max(kf["brake_light"] for kf in kfs_coast) == 0.0
+
+    hard_samples = [
+        {"t": float(t), "x": float(12.0 * t - 0.5 * 1.50 * t * t), "y": 0.0, "yaw": 0.0, "v": float(12.0 - 1.50 * t), "a": -1.50}
+        for t in t_arr
+    ]
+    kfs_hard = resample_vehicle_track_c2(hard_samples, np.linspace(0.2, 1.8, 20), spec)
+    assert min(kf["brake_light"] for kf in kfs_hard) > 0.7
+
+
+def test_empty_frame_penalty_hud_labels_manifest_hygiene_and_zero_fallbacks(tmp_path: Path) -> None:
+    """Verify empty-frame penalties, explicit HUD scope/demand labels, repo-relative manifests, trace_file_sha256, & zero fallbacks."""
+    import inspect
+    from nextgen.viz.blender_bridge import select_peak_weaving_window
+    from nextgen.viz.render_realworld_cinema import _format_scenario_label, run_realworld_cinema
+    from nextgen.viz.run_stage7_viz import _resolve_checkpoint_and_meta, _to_repo_relative_path, run_stage7_pipeline
+
+    # 1. Empty-frame penalty in select_peak_weaving_window
+    net = build_grid_network(1, 1, fringe_length=95.0, name="test_sparse_pen")
+    junc = net.intersections[0]
+    jx, jy = float(junc.xy[0]), float(junc.xy[1])
+    scene = build_blender_city_scene(net, is_signal_free=True)
+    frames = []
+    for k in range(500):
+        t = round(0.1 * k, 4)
+        # Early burst [5, 7s) has 4 cars, then dead empty [7, 26s)
+        # Later steady flow [28, 48s) has 2 moving cars + 1 crossing pedestrian EVERY frame!
+        if 5.0 <= t < 7.0:
+            vehs = [
+                {"id": f"b{m}", "x": jx + (m - 1.5) * 4.0, "y": jy + (m % 2) * 3.0, "yaw": 0.0, "v": 8.0, "a": 0.0, "L": 4.5, "W": 1.85}
+                for m in range(4)
+            ]
+            peds = []
+        elif 26.0 <= t <= 49.0:
+            vehs = [
+                {"id": "s0", "x": jx - 6.0, "y": jy, "yaw": 0.0, "v": 8.0, "a": 0.0, "L": 4.5, "W": 1.85},
+                {"id": "s1", "x": jx, "y": jy - 6.0, "yaw": math.pi / 2, "v": 8.0, "a": 0.0, "L": 4.5, "W": 1.85},
+            ]
+            peds = [{"id": "p0", "x": jx + 7.5, "y": jy, "yaw": 0.0, "v": 1.2, "state": "crossing"}]
+        else:
+            vehs = []
+            peds = []
+        frames.append({"t": t, "signal_free": True, "vehicles": vehs, "pedestrians": peds})
+
+    hf = select_peak_weaving_window({"frames": frames}, net, scene, clip_duration_s=20.0, prefer_pedestrians=True)
+    assert float(hf["recommended_window"]["t_start_s"]) >= 25.0
+
+    # Fail loudly on unknown focus_junction_id (zero silent fallback!)
+    with pytest.raises(ValueError, match="Unknown focus_junction_id"):
+        select_peak_weaving_window({"frames": frames}, net, scene, focus_junction_id="NONEXISTENT_J")
+
+    # 2. HUD labels explicitly distinguish demand & live vs episode scope
+    lbl_slc = _format_scenario_label("saltlake2_udot", 4, 203, 180.0)
+    assert "4,060 veh/h demand" in lbl_slc
+    hud_src = inspect.getsource(overlay_single_view_hud_image)
+    assert '"LIVE NONSTOP"' in hud_src and '"EP DELAY"' in hud_src
+
+    # 3. Manifest path hygiene + trace_file_sha256 key (no collision with audit_binding.trace_sha256)
+    f_ok = tmp_path / "blender" / "demo.mp4"
+    f_ok.parent.mkdir(parents=True, exist_ok=True)
+    f_ok.write_bytes(b"ok")
+    rel_p = _to_repo_relative_path(f_ok, output_dir=tmp_path)
+    assert rel_p == "blender/demo.mp4"
+    assert not rel_p.startswith("/") and ".gemini/antigravity/worktrees" not in rel_p
+    with pytest.raises(FileNotFoundError):
+        _to_repo_relative_path(tmp_path / "missing.mp4", output_dir=tmp_path)
+
+    rw_src = inspect.getsource(run_realworld_cinema)
+    assert '"trace_file_sha256": file_sha256(trace_path)' in rw_src
+    assert '"trace_sha256": file_sha256(trace_path)' not in rw_src
+
+    # 4. Zero silent fallbacks: missing meta, missing --reuse-blender manifest, missing --reuse-trace files all fail loudly!
+    orphan_ckpt = tmp_path / "orphan_model.pt"
+    orphan_ckpt.write_bytes(b"weights")
+    with pytest.raises(FileNotFoundError, match="Missing required checkpoint metadata"):
+        _resolve_checkpoint_and_meta(orphan_ckpt, require_meta=True)
+
+    with pytest.raises(FileNotFoundError, match="--reuse-trace"):
+        run_realworld_cinema(
+            benchmark_id="saltlake2_udot",
+            window_idx=4,
+            output_dir=tmp_path / "rw_empty",
+            reuse_trace=True,
+            verbose=False,
+        )
+
+    with pytest.raises(ValueError, match="outside pre-registered zero-shot range"):
+        run_stage7_pipeline(output_dir=tmp_path / "bad_seed", phase1_seed=1001, skip_blender=True, verbose=False)
+
+    # Verify --reuse-blender rejects tampered/mismatched video_sha256 with explicit mismatch reasons
+    from nextgen.viz.run_stage7_viz import _check_reusable_blender_manifest
+
+    bad_mp4 = tmp_path / "tampered.mp4"
+    bad_mp4.write_bytes(b"actual-bytes")
+    tr_a = {"trace_sha256": "a" * 64, "frames": [{"t": 0.0}, {"t": 60.0}]}
+    tr_b = {"trace_sha256": "b" * 64, "frames": [{"t": 0.0}, {"t": 60.0}]}
+    tr_c = {"trace_sha256": "c" * 64, "frames": [{"t": 0.0}, {"t": 60.0}]}
+    bv_tampered = {
+        "phase1_dbn_weave": {
+            "video_path": "tampered.mp4",
+            "video_sha256": "0" * 64,  # Wrong SHA!
+            "camera_preset": "cinematic_approach_weave",
+            "hud_enabled": True,
+            "frame_count": 576,
+            "fps": 24,
+            "resolution": [1280, 720],
+            "audit_binding": {"trace_sha256": "a" * 64},
+        },
+        "phase1_signal_vs_dbn_split": {
+            "video_path": "tampered.mp4",
+            "camera_preset": "split_screen_twin",
+            "hud_enabled": True,
+            "frame_count": 576,
+            "fps": 24,
+            "resolution": [1280, 720],
+            "left_audit_binding": {"trace_sha256": "b" * 64},
+            "right_audit_binding": {"trace_sha256": "a" * 64},
+        },
+        "phase2_pedestrian_weave": {
+            "video_path": "tampered.mp4",
+            "camera_preset": "cinematic_approach_weave",
+            "hud_enabled": True,
+            "frame_count": 576,
+            "fps": 24,
+            "resolution": [1280, 720],
+            "audit_binding": {"trace_sha256": "c" * 64},
+        },
+    }
+    reasons = _check_reusable_blender_manifest(
+        bv_tampered,
+        p1_dbn_trace=tr_a,
+        p1_left_trace=tr_b,
+        p2_trace=tr_c,
+        camera_preset="cinematic_approach_weave",
+        enable_hud=True,
+        blender_clip_s=24.0,
+        blender_fps=24,
+        blender_res_x=1280,
+        blender_res_y=720,
+        include_corridor_overview=False,
+        output_dir=tmp_path,
+    )
+    assert any("video_sha256 mismatch" in r for r in reasons)
+    assert "if reuse_blender:\n        if not existing_manifest_path.is_file():" in inspect.getsource(run_stage7_pipeline)
+
 
 
 
