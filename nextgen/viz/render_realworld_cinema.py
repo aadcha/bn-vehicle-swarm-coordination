@@ -65,6 +65,28 @@ def _format_scenario_label(benchmark_id: str, window_idx: int, n_total: int, dur
     return f"{benchmark_id} W{window_idx}  ·  {rate_vph:,} veh/h demand"
 
 
+def _load_dbn_snapshots_payload(snaps_path: Path, expected_trace_sha256: str) -> list[dict[str, Any]]:
+    """Load DBN snapshots from either a raw list JSON or a pre-registered `{snapshots, trace_sha256}` bundle."""
+    raw = json.loads(snaps_path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        snap_sha = str(raw.get("trace_sha256", ""))
+        if snap_sha and expected_trace_sha256 and snap_sha != expected_trace_sha256:
+            msg = (
+                f"Snapshot bundle trace_sha256 mismatch for {snaps_path}: "
+                f"bundle={snap_sha} != trace={expected_trace_sha256}"
+            )
+            logger.error(msg)
+            raise ValueError(msg)
+        dbn_snaps = raw.get("snapshots")
+    else:
+        dbn_snaps = raw
+    if not isinstance(dbn_snaps, list) or not dbn_snaps:
+        msg = f"Cached DBN snapshots file is empty or malformed: {snaps_path}"
+        logger.error(msg)
+        raise ValueError(msg)
+    return dbn_snaps
+
+
 def run_realworld_cinema(
     *,
     benchmark_id: str = "saltlake2_udot",
@@ -83,9 +105,19 @@ def run_realworld_cinema(
     enable_hud: bool = True,
     preview_only: bool = False,
     reuse_trace: bool = False,
+    trace_path_override: Path | str | None = None,
+    snapshots_path_override: Path | str | None = None,
+    version_tag: str = "v21",
+    min_dbn_omega: float = 0.45,
+    max_dbn_arcs_per_frame: int = 6,
+    policy_label_override: str | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
     t0_all = time.perf_counter()
+    if version_tag not in ("v21", "v22"):
+        msg = f"Unsupported version_tag {version_tag!r}; expected 'v21' or 'v22'."
+        logger.error(msg)
+        raise ValueError(msg)
     out_dir = Path(output_dir).expanduser().resolve()
     rw_dir = out_dir / "realworld"
     blender_dir = out_dir / "blender"
@@ -98,13 +130,21 @@ def run_realworld_cinema(
     win_dur_s = float(win.source_t_end_s) - float(win.source_t_start_s)
 
     stem = f"{benchmark_id}_W{window_idx}_neural_dbn_meu"
-    trace_path = rw_dir / f"{stem}.json"
-    snaps_path = rw_dir / f"{stem}_dbn_snapshots.json"
+    trace_path = (
+        Path(trace_path_override).expanduser().resolve()
+        if trace_path_override is not None
+        else (rw_dir / f"{stem}.json")
+    )
+    snaps_path = (
+        Path(snapshots_path_override).expanduser().resolve()
+        if snapshots_path_override is not None
+        else (rw_dir / f"{stem}_dbn_snapshots.json")
+    )
 
     dbn_ckpt_p, dbn_meta_p = _resolve_checkpoint_and_meta(dbn_checkpoint, require_meta=True)
     pol_ckpt_p, pol_meta_p = _resolve_checkpoint_and_meta(policy_checkpoint, require_meta=True)
 
-    if reuse_trace:
+    if reuse_trace or trace_path_override is not None:
         if not trace_path.is_file():
             msg = f"Cannot --reuse-trace: cached trace file does not exist: {trace_path}"
             logger.error(msg)
@@ -114,17 +154,13 @@ def run_realworld_cinema(
             logger.error(msg)
             raise FileNotFoundError(msg)
         if verbose:
-            print(f"[RealWorld Cinema] Loading cached trace & DBN snapshots from {rw_dir}...", flush=True)
+            print(f"[RealWorld Cinema] Loading pre-registered trace & DBN snapshots from {trace_path}...", flush=True)
         trace_dict = json.loads(trace_path.read_text(encoding="utf-8"))
-        dbn_snaps = json.loads(snaps_path.read_text(encoding="utf-8"))
         if not isinstance(trace_dict, dict) or not trace_dict.get("frames") or not trace_dict.get("trace_sha256"):
             msg = f"Cached trace file is corrupted or missing required keys (frames/trace_sha256): {trace_path}"
             logger.error(msg)
             raise ValueError(msg)
-        if not isinstance(dbn_snaps, list) or not dbn_snaps:
-            msg = f"Cached DBN snapshots file is empty or malformed: {snaps_path}"
-            logger.error(msg)
-            raise ValueError(msg)
+        dbn_snaps = _load_dbn_snapshots_payload(snaps_path, str(trace_dict["trace_sha256"]))
     else:
         if verbose:
             print(
@@ -178,7 +214,7 @@ def run_realworld_cinema(
 
     # Export Blender package & strictly verify 0.0 m knot fidelity
     city_scene = build_blender_city_scene(network, is_signal_free=True)
-    pkg_path = blender_dir / f"v21_realworld_{benchmark_id}_W{window_idx}_package.json"
+    pkg_path = blender_dir / f"{version_tag}_realworld_{benchmark_id}_W{window_idx}_package.json"
     pkg = export_nextgen_blender_package(
         trace_dict,
         network,
@@ -189,8 +225,8 @@ def run_realworld_cinema(
             focus_junction_id=focus_junction_id,
             camera_mode="approach",
             include_dbn_arcs=True,
-            min_dbn_omega=0.45,
-            max_dbn_arcs_per_frame=6,
+            min_dbn_omega=float(min_dbn_omega),
+            max_dbn_arcs_per_frame=int(max_dbn_arcs_per_frame),
             dbn_arc_radius_m=32.0,
             is_signal_free=True,
             is_av_fleet=True,
@@ -235,7 +271,8 @@ def run_realworld_cinema(
 
     bmod = load_blender_render_engine()
     m = trace_dict["metrics"]
-    policy_label = "Lightless Neural-DBN v2.1  ·  Zero-Shot Real-World"
+    ver_disp = "v2.2" if version_tag == "v22" else "v2.1"
+    policy_label = policy_label_override or f"Lightless Neural-DBN {ver_disp}  ·  Zero-Shot Real-World"
     scenario_label = _format_scenario_label(benchmark_id, window_idx, int(m["n_total"]), win_dur_s)
 
     if preview_only:
@@ -285,7 +322,7 @@ def run_realworld_cinema(
 
     dur_tag = f"{int(round(clip_duration_s))}s"
     short_city = "saltlake_rush" if benchmark_id == "saltlake2_udot" else f"{benchmark_id}_W{window_idx}"
-    mp4_path = blender_dir / f"v21_realworld_{short_city}_{dur_tag}.mp4"
+    mp4_path = blender_dir / f"{version_tag}_realworld_{short_city}_{dur_tag}.mp4"
     work_dir = blender_dir / f"_work_realworld_{short_city}"
     shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -310,7 +347,7 @@ def run_realworld_cinema(
         bmod,
         mp4_path,
         blender_dir,
-        f"qa_v21_realworld_{short_city}",
+        f"qa_{version_tag}_realworld_{short_city}",
         int(pkg["frame_count"]),
         6,
         manifest_root_dir=out_dir,
@@ -320,6 +357,7 @@ def run_realworld_cinema(
     result = {
         "benchmark_id": benchmark_id,
         "window_index": int(window_idx),
+        "version_tag": version_tag,
         "source_window_s": [float(win.source_t_start_s), float(win.source_t_end_s)],
         "dbn_checkpoint_path": _to_repo_relative_path(dbn_ckpt_p, output_dir=out_dir),
         "dbn_checkpoint_sha256": file_sha256(dbn_ckpt_p),
@@ -327,6 +365,8 @@ def run_realworld_cinema(
         "policy_checkpoint_sha256": file_sha256(pol_ckpt_p),
         "trace_path": _to_repo_relative_path(trace_path, output_dir=out_dir),
         "trace_file_sha256": file_sha256(trace_path),
+        "snapshots_path": _to_repo_relative_path(snaps_path, output_dir=out_dir),
+        "snapshots_file_sha256": file_sha256(snaps_path),
         "package_path": _to_repo_relative_path(pkg_path, output_dir=out_dir),
         "package_sha256": file_sha256(pkg_path),
         "video_path": _to_repo_relative_path(mp4_path, output_dir=out_dir),
@@ -353,7 +393,8 @@ def run_realworld_cinema(
         "audit_binding": pkg["audit_binding"],
         "qa_frames": qa_entries,
     }
-    manifest_path = out_dir / "realworld_cinema_manifest.json"
+    manifest_name = "realworld_cinema_manifest_v22.json" if version_tag == "v22" else "realworld_cinema_manifest.json"
+    manifest_path = out_dir / manifest_name
     manifest_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if verbose:
         print(
@@ -380,6 +421,11 @@ def main() -> None:
     ap.add_argument("--output-dir", default="outputs/nextgen/viz_v21")
     ap.add_argument("--preview-only", action="store_true")
     ap.add_argument("--reuse-trace", action="store_true")
+    ap.add_argument("--trace-path", default=None)
+    ap.add_argument("--snapshots-path", default=None)
+    ap.add_argument("--version-tag", default="v21", choices=("v21", "v22"))
+    ap.add_argument("--min-dbn-omega", type=float, default=0.45)
+    ap.add_argument("--max-dbn-arcs", type=int, default=6)
     ap.add_argument("--no-hud", action="store_true")
     args = ap.parse_args()
 
@@ -399,6 +445,11 @@ def main() -> None:
         enable_hud=not args.no_hud,
         preview_only=args.preview_only,
         reuse_trace=args.reuse_trace,
+        trace_path_override=args.trace_path,
+        snapshots_path_override=args.snapshots_path,
+        version_tag=args.version_tag,
+        min_dbn_omega=args.min_dbn_omega,
+        max_dbn_arcs_per_frame=args.max_dbn_arcs,
     )
 
 
