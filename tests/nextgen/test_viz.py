@@ -1138,5 +1138,41 @@ def test_empty_frame_penalty_hud_labels_manifest_hygiene_and_zero_fallbacks(tmp_
     assert "if reuse_blender:\n        if not existing_manifest_path.is_file():" in inspect.getsource(run_stage7_pipeline)
 
 
+def test_v22_preregistered_snapshot_loader_and_manifest_portability_guard(tmp_path: Path) -> None:
+    """Verify V2.2 dict-wrapped DBN snapshot loading, SHA mismatch rejection, and strict portable-path guard."""
+    import json
+    from nextgen.viz.render_realworld_cinema import _load_dbn_snapshots_payload
+    from nextgen.viz.run_stage7_viz import (
+        _assert_manifest_paths_portable,
+        _load_preregistered_trace_and_snapshots,
+    )
+
+    tr_p = tmp_path / "trace.json"
+    sn_p = tmp_path / "snaps.json"
+    bad_sn_p = tmp_path / "bad_snaps.json"
+
+    tr_payload = {"trace_sha256": "f" * 64, "frames": [{"t": 0.0, "vehicles": []}, {"t": 0.1, "vehicles": []}]}
+    tr_p.write_text(json.dumps(tr_payload), encoding="utf-8")
+    sn_p.write_text(json.dumps({"trace_sha256": "f" * 64, "snapshots": [{"t": 0.1, "junctions": {}}]}), encoding="utf-8")
+    bad_sn_p.write_text(json.dumps({"trace_sha256": "0" * 64, "snapshots": [{"t": 0.1, "junctions": {}}]}), encoding="utf-8")
+
+    tr_loaded, sn_loaded = _load_preregistered_trace_and_snapshots(tr_p, sn_p)
+    assert tr_loaded["trace_sha256"] == "f" * 64
+    assert isinstance(sn_loaded, list) and len(sn_loaded) == 1
+    assert len(_load_dbn_snapshots_payload(sn_p, "f" * 64)) == 1
+
+    with pytest.raises(ValueError, match="trace_sha256 mismatch"):
+        _load_preregistered_trace_and_snapshots(tr_p, bad_sn_p)
+    with pytest.raises(ValueError, match="trace_sha256 mismatch"):
+        _load_dbn_snapshots_payload(bad_sn_p, "f" * 64)
+
+    _assert_manifest_paths_portable({"video_path": "outputs/nextgen/viz_v22/blender/clip.mp4", "qa": ["a/b.png"]})
+    with pytest.raises(ValueError, match="Non-portable"):
+        _assert_manifest_paths_portable({"video_path": "/Users/alice/repo/outputs/clip.mp4"})
+    with pytest.raises(ValueError, match="Non-portable"):
+        _assert_manifest_paths_portable({"nested": [{"p": ".gemini/antigravity/worktrees/abc/out.mp4"}]})
+
+
+
 
 

@@ -211,6 +211,8 @@ def plot_fig1_upstream_weaving_spacetime(
     maxp_trace: Mapping[str, Any],
     human_trace: Mapping[str, Any],
     output_path: Path | str,
+    *,
+    dbn_label: str = "Lightless Neural-DBN (MEU)",
 ) -> dict[str, Any]:
     """Generate `fig1_upstream_weaving_spacetime.png` from unscripted `unseen_grid3x3_asym` `seed=5000`."""
     _apply_pub_style()
@@ -315,14 +317,14 @@ def plot_fig1_upstream_weaving_spacetime(
     bins = np.arange(-12.0, 86.0, 3.0)
     bin_c = 0.5 * (bins[:-1] + bins[1:])
     series = [
-        ("Lightless Neural-DBN (MEU)", dbn_trace, _COL_DBN, "-", 2.4),
+        (dbn_label, dbn_trace, _COL_DBN, "-", 2.4),
         ("Adaptive Max-Pressure Signals", maxp_trace, _COL_MAXP, "--", 2.0),
         ("Municipal Signals + NGSIM Human", human_trace, _COL_HUMAN, "-.", 2.0),
     ]
     dbn_indiv: dict[str, list[tuple[float, float]]] = {}
     for label, tr, col, ls, lw in series:
         ds, vs, per_v = _extract_upstream_profiles(tr)
-        if label.startswith("Lightless"):
+        if label == dbn_label:
             dbn_indiv = per_v
         med = np.full_like(bin_c, np.nan)
         q25 = np.full_like(bin_c, np.nan)
@@ -413,7 +415,7 @@ def plot_fig1_upstream_weaving_spacetime(
     lc1 = _plot_st_panel(
         ax_st_dbn,
         _extract_spacetime_tracks(dbn_trace),
-        f"B1. Lightless Neural-DBN Weaving (Delay {m_dbn.get('mean_delay_all_s', 0):.2f}s, Nonstop {100*m_dbn.get('nonstop_rate', 0):.1f}%)",
+        f"B1. {dbn_label} (Delay {m_dbn.get('mean_delay_all_s', 0):.2f}s, Nonstop {100*m_dbn.get('nonstop_rate', 0):.1f}%)",
     )
     lc2 = _plot_st_panel(
         ax_st_sig,
@@ -464,6 +466,8 @@ def plot_fig2_dbn_structure_and_posteriors(
     network: RoadNetwork,
     dbn_moment: Mapping[str, Any],
     output_path: Path | str,
+    *,
+    title_suffix: str | None = None,
 ) -> dict[str, Any]:
     """Generate `fig2_dbn_structure_and_posteriors.png` from an exact unscripted DBN inference moment."""
     _apply_pub_style()
@@ -761,9 +765,10 @@ def plot_fig2_dbn_structure_and_posteriors(
     ax_ba.grid(True, axis="x")
     ax_ba.legend(loc="lower center", bbox_to_anchor=(0.48, 1.01), ncol=3, fontsize=7.5, frameon=True)
 
+    _fig2_suffix = f" — {title_suffix}" if title_suffix else ""
     fig.suptitle(
-        "Explicit CS 238 Dynamic Bayesian Network Structure, CPDs, & Exact DAG Posteriors (Unseen 3×3, Seed 5000)",
-        fontsize=12.0,
+        f"Explicit CS 238 Dynamic Bayesian Network Structure, CPDs, & Exact DAG Posteriors (Unseen 3×3, Seed 5000){_fig2_suffix}",
+        fontsize=11.6 if title_suffix else 12.0,
         fontweight="bold",
         y=0.985,
     )
@@ -799,14 +804,17 @@ def plot_fig3_worst_case_clearance_audit(
     phase2_trace: Mapping[str, Any],
     phase2_audit: Mapping[str, Any],
     output_path: Path | str,
+    *,
+    phase1_label: str = "Phase 1",
+    phase2_label: str = "Phase 2",
 ) -> dict[str, Any]:
     """Generate `fig3_worst_case_clearance_audit.png` showing exact tightest Phase 1 & Phase 2 clearances."""
     _apply_pub_style()
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
-    fig = plt.figure(figsize=(13.6, 9.4), dpi=300)
-    gs = fig.add_gridspec(2, 2, width_ratios=[1.05, 1.25], wspace=0.22, hspace=0.30)
+    fig = plt.figure(figsize=(13.6, 9.6), dpi=300)
+    gs = fig.add_gridspec(2, 2, width_ratios=[1.05, 1.25], wspace=0.22, hspace=0.38)
     ax_p1_geo = fig.add_subplot(gs[0, 0])
     ax_p1_tl = fig.add_subplot(gs[0, 1])
     ax_p2_geo = fig.add_subplot(gs[1, 0])
@@ -889,7 +897,8 @@ def plot_fig3_worst_case_clearance_audit(
     ax_p1_geo.set_xlabel("X (m)")
     ax_p1_geo.set_ylabel("Y (m)")
     ax_p1_geo.set_title(
-        f"A. Phase 1 Tightest Unshrunk OBB Clearance (t={p1_t:.2f}s, cols={m1.get('collision_pairs', 0)})"
+        f"A. {phase1_label} Tightest OBB Clearance\n(t={p1_t:.2f}s, cols={m1.get('collision_pairs', 0)})",
+        fontsize=10.0,
     )
 
     # Phase 1 Timeline
@@ -948,11 +957,17 @@ def plot_fig3_worst_case_clearance_audit(
                 Polygon(corners, closed=True, facecolor=fc, edgecolor="#111827", linewidth=1.6 if is_hi else 0.9, alpha=0.92 if is_hi else 0.55, zorder=5)
             )
             if is_hi:
-                ax_p2_geo.text(
-                    float(v["x"]), float(v["y"]) + 2.0,
+                ax_p2_geo.annotate(
                     f"{v['id']}\nv={float(v['v']):.1f}m/s",
-                    ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#111827",
-                    bbox={"boxstyle": "round,pad=0.16", "facecolor": "white", "edgecolor": fc, "alpha": 0.92},
+                    xy=(float(v["x"]), float(v["y"])),
+                    xytext=(float(v["x"]) - 4.8, float(v["y"]) + 4.4),
+                    ha="center",
+                    va="center",
+                    fontsize=7.8,
+                    fontweight="bold",
+                    color="#111827",
+                    bbox={"boxstyle": "round,pad=0.18", "facecolor": "white", "edgecolor": fc, "alpha": 0.94},
+                    arrowprops={"arrowstyle": "-", "color": fc, "lw": 1.1},
                     zorder=8,
                 )
         for p in p2_peds:
@@ -993,7 +1008,8 @@ def plot_fig3_worst_case_clearance_audit(
     ax_p2_geo.set_xlabel("X (m)")
     ax_p2_geo.set_ylabel("Y (m)")
     ax_p2_geo.set_title(
-        f"C. Phase 2 Tightest Unshrunk Veh–Ped Clearance (t={p2_t:.2f}s, ped_cols={m2.get('ped_collision_pairs', 0)})"
+        f"C. {phase2_label} Tightest Veh–Ped Clearance\n(t={p2_t:.2f}s, ped_cols={m2.get('ped_collision_pairs', 0)})",
+        fontsize=10.0,
     )
 
     # Phase 2 Timeline
@@ -1027,7 +1043,7 @@ def plot_fig3_worst_case_clearance_audit(
         f"min_obb={float(m2.get('min_obb_clearance_m', 0)):.4f}m, min_ped={p2_exact_min:.4f}m)"
     )
     fig.text(0.5, 0.012, footer, ha="center", va="bottom", fontsize=7.3, color="#4B5563", family="monospace")
-    fig.subplots_adjust(left=0.065, right=0.965, top=0.915, bottom=0.085)
+    fig.subplots_adjust(left=0.065, right=0.965, top=0.895, bottom=0.085)
     fig.savefig(out_p, dpi=300)
     plt.close(fig)
 

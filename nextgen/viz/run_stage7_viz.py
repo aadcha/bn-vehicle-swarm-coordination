@@ -1465,6 +1465,787 @@ def run_stage7_pipeline(
     return manifest
 
 
+def _load_preregistered_trace_and_snapshots(
+    trace_path: Path | str,
+    snapshots_path: Path | str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+    """Load a pre-registered trace JSON and optional `{snapshots, trace_sha256}` DBN snapshot bundle."""
+    tp = Path(trace_path).expanduser().resolve()
+    if not tp.is_file():
+        msg = f"Missing required pre-registered trace file: {tp}"
+        logger.error(msg)
+        raise FileNotFoundError(msg)
+    trace_dict = json.loads(tp.read_text(encoding="utf-8"))
+    if not isinstance(trace_dict, dict) or not trace_dict.get("frames") or not trace_dict.get("trace_sha256"):
+        msg = f"Pre-registered trace is missing required keys (frames/trace_sha256): {tp}"
+        logger.error(msg)
+        raise ValueError(msg)
+
+    if snapshots_path is None:
+        return trace_dict, None
+
+    sp = Path(snapshots_path).expanduser().resolve()
+    if not sp.is_file():
+        msg = f"Missing required pre-registered DBN snapshots file: {sp}"
+        logger.error(msg)
+        raise FileNotFoundError(msg)
+    raw_sn = json.loads(sp.read_text(encoding="utf-8"))
+    if isinstance(raw_sn, dict):
+        sn_sha = str(raw_sn.get("trace_sha256", ""))
+        if sn_sha and sn_sha != str(trace_dict["trace_sha256"]):
+            msg = (
+                f"Pre-registered DBN snapshots trace_sha256 mismatch for {sp}: "
+                f"snapshots={sn_sha} != trace={trace_dict['trace_sha256']}"
+            )
+            logger.error(msg)
+            raise ValueError(msg)
+        snaps = raw_sn.get("snapshots")
+    else:
+        snaps = raw_sn
+    if not isinstance(snaps, list) or not snaps:
+        msg = f"Pre-registered DBN snapshots file is empty or malformed: {sp}"
+        logger.error(msg)
+        raise ValueError(msg)
+    return trace_dict, snaps
+
+
+def _assert_manifest_paths_portable(payload: Any, *, label: str = "manifest") -> None:
+    """Recursively verify that no serialized string contains host-absolute or worktree paths."""
+    if isinstance(payload, Mapping):
+        for k, v in payload.items():
+            _assert_manifest_paths_portable(v, label=f"{label}.{k}")
+    elif isinstance(payload, list):
+        for idx, item in enumerate(payload):
+            _assert_manifest_paths_portable(item, label=f"{label}[{idx}]")
+    elif isinstance(payload, str):
+        if "/Users/" in payload or _WORKTREE_MARKER in payload:
+            msg = f"Non-portable absolute/worktree path leaked into {label}: {payload!r}"
+            logger.error(msg)
+            raise ValueError(msg)
+
+
+def run_v22_preregistered_pipeline(
+    *,
+    eval_dir: Path | str = "outputs/nextgen/eval_v22",
+    output_dir: Path | str = "outputs/nextgen/viz_v22",
+    dbn_checkpoint: Path | str = "outputs/nextgen/models/dbn_updater_v22.pt",
+    policy_checkpoint: Path | str = "outputs/nextgen/models/weaving_policy_v22.pt",
+    blender_fps: int = 24,
+    blender_clip_s: float = 24.0,
+    blender_res_x: int = 1280,
+    blender_res_y: int = 720,
+    blender_samples: int = 24,
+    enable_hud: bool = True,
+    skip_figures: bool = False,
+    skip_blender: bool = False,
+    only_videos: Sequence[str] | None = None,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Generate V2.2 300-DPI diagnostic figures & 5 24s Blender 4.5 Cinema MP4s from pre-registered eval_v22 traces."""
+    from nextgen.viz.render_realworld_cinema import run_realworld_cinema
+
+    t_all = time.perf_counter()
+    eval_root = Path(eval_dir).expanduser().resolve()
+    traces_root = eval_root / "traces"
+    out_dir = Path(output_dir).expanduser().resolve()
+    figs_dir = out_dir / "figures"
+    blender_dir = out_dir / "blender"
+    for d in (out_dir, figs_dir, blender_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    dbn_ckpt, dbn_meta = _resolve_checkpoint_and_meta(dbn_checkpoint, require_meta=True)
+    pol_ckpt, pol_meta = _resolve_checkpoint_and_meta(policy_checkpoint, require_meta=True)
+
+    topo_spec = ALL_TOPOLOGIES["unseen_grid3x3_asym"]
+    network = topo_spec.build_network()
+
+    # Exact pre-registered raw trace & DBN snapshot paths (ZERO re-rolling cherry-picks!)
+    p_hd_pure = traces_root / "unseen_grid3x3_asym_high_density_seed5010_neural_dbn_pure.json"
+    p_hd_pure_sn = traces_root / "unseen_grid3x3_asym_high_density_seed5010_neural_dbn_pure_dbn_snapshots.json"
+    p_hd_maxp = traces_root / "unseen_grid3x3_asym_high_density_seed5010_signal_matched_maxpressure.json"
+    p_p2_meu = traces_root / "phase2_unseen_grid3x3_asym_seed5000_neural_dbn_meu.json"
+    p_p2_meu_sn = traces_root / "phase2_unseen_grid3x3_asym_seed5000_neural_dbn_meu_dbn_snapshots.json"
+    p_sl_meu = traces_root / "saltlake2_udot_W4_neural_dbn_meu.json"
+    p_sl_meu_sn = traces_root / "saltlake2_udot_W4_neural_dbn_meu_dbn_snapshots.json"
+    p_s5000_pure = traces_root / "unseen_grid3x3_asym_seed5000_neural_dbn_pure.json"
+    p_s5000_maxp = traces_root / "unseen_grid3x3_asym_seed5000_signal_matched_maxpressure.json"
+    p_s5000_hum = traces_root / "unseen_grid3x3_asym_seed5000_signal_human_realistic.json"
+    p_fig4_src = eval_root / "fig4_phase2_pedestrian_comparison_v22.png"
+    p_p2_n10_json = eval_root / "phase2_v22_n10_results.json"
+
+    tr_hd_pure, sn_hd_pure = _load_preregistered_trace_and_snapshots(p_hd_pure, p_hd_pure_sn)
+    tr_hd_maxp, _ = _load_preregistered_trace_and_snapshots(p_hd_maxp)
+    tr_p2_meu, sn_p2_meu = _load_preregistered_trace_and_snapshots(p_p2_meu, p_p2_meu_sn)
+    tr_sl_meu, _ = _load_preregistered_trace_and_snapshots(p_sl_meu, p_sl_meu_sn)
+    tr_s5000_pure, _ = _load_preregistered_trace_and_snapshots(p_s5000_pure)
+    tr_s5000_maxp, _ = _load_preregistered_trace_and_snapshots(p_s5000_maxp)
+    tr_s5000_hum, _ = _load_preregistered_trace_and_snapshots(p_s5000_hum)
+
+    assert tr_hd_pure["cohort_sha256"] == tr_hd_maxp["cohort_sha256"], "High-density seed 5010 cohort mismatch!"
+    assert tr_s5000_pure["cohort_sha256"] == tr_s5000_maxp["cohort_sha256"] == tr_s5000_hum["cohort_sha256"]
+
+    manifest_path = out_dir / "viz_v22_manifest.json"
+    existing_manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    figures_manifest: dict[str, Any] = dict(existing_manifest.get("figures") or {})
+    if not skip_figures:
+        if verbose:
+            print("\n[V2.2 Viz | Figures] Generating 4 publication-grade 300-DPI diagnostic figures...", flush=True)
+        dbn_model, _ = load_trained_dbn(dbn_ckpt, dbn_meta, verify_sha256=True, device="cpu")
+        pol_model, _ = load_trained_policy(pol_ckpt, pol_meta, verify_sha256=True, device="cpu")
+
+        # Exact deterministic replay for Fig 2 live DBN snapshot + Fig 3 Phase 1 50 Hz clearance audit
+        p1_dem = generate_random_demand(network, seed=5000, duration_s=90.0, arrival_rate_veh_per_s=0.80)
+        assert p1_dem.cohort_sha256 == tr_s5000_pure["cohort_sha256"]
+        p1_obs = _InspectingDBNCoordinator(
+            dbn_model,
+            pol_model,
+            mode="pure",
+            ablation="none",
+            meu_config=MEUConfig(),
+            deterministic=True,
+            record_snapshots=False,
+            device="cpu",
+        )
+        tr_p1_rep, aud_p1 = _run_phase1_traced_episode(
+            network,
+            p1_dem,
+            policy_name="neural_dbn_pure",
+            controller=p1_obs,
+            signal_mode="none",
+            max_time_s=420.0,
+        )
+        if tr_p1_rep["trace_sha256"] != tr_s5000_pure["trace_sha256"]:
+            raise RuntimeError(
+                f"Phase 1 seed5000 pure replay sha mismatch: {tr_p1_rep['trace_sha256']} != {tr_s5000_pure['trace_sha256']}"
+            )
+        p1_dbn_moment = dict(p1_obs.best_dbn_moment or {})
+        p1_dbn_moment["trace_sha256"] = str(tr_s5000_pure["trace_sha256"])
+
+        # Exact deterministic replay for Fig 3 Phase 2 50 Hz veh-ped clearance audit
+        p2_dem = generate_random_demand(network, seed=5000, duration_s=75.0, arrival_rate_veh_per_s=0.75)
+        p2_peds = generate_pedestrian_demand(network, seed=5000, duration_s=75.0, arrival_rate_per_junction_s=0.15)
+        assert p2_dem.cohort_sha256 == tr_p2_meu["cohort_sha256"]
+        assert p2_peds.ped_cohort_sha256 == tr_p2_meu["ped_cohort_sha256"]
+        p2_ctrl = EmergentDBNCoordinator(
+            dbn_model,
+            pol_model,
+            mode="meu",
+            ablation="none",
+            meu_config=MEUConfig(),
+            deterministic=True,
+            record_snapshots=False,
+            device="cpu",
+        )
+        _, tr_p2_rep, aud_p2 = run_phase2_episode_with_audit(
+            network,
+            p2_dem,
+            p2_peds,
+            policy_name="neural_dbn_meu",
+            controller=p2_ctrl,
+            signal_mode="none",
+            ped_mode="lightless_curb_assertive",
+            max_time_s=420.0,
+            record_trace=True,
+        )
+        assert tr_p2_rep is not None
+        if tr_p2_rep["trace_sha256"] != tr_p2_meu["trace_sha256"]:
+            raise RuntimeError(
+                f"Phase 2 seed5000 meu replay sha mismatch: {tr_p2_rep['trace_sha256']} != {tr_p2_meu['trace_sha256']}"
+            )
+
+        fig1_path = figs_dir / "fig1_upstream_weaving_spacetime_v22.png"
+        fig1_meta = plot_fig1_upstream_weaving_spacetime(
+            network,
+            tr_s5000_pure,
+            tr_s5000_maxp,
+            tr_s5000_hum,
+            fig1_path,
+            dbn_label="Lightless Neural-DBN v2.2 (Pure)",
+        )
+        fig2_path = figs_dir / "fig2_dbn_structure_and_posteriors_v22.png"
+        fig2_meta = plot_fig2_dbn_structure_and_posteriors(
+            network,
+            p1_dbn_moment,
+            fig2_path,
+            title_suffix="V2.2 Pure Policy",
+        )
+        fig3_path = figs_dir / "fig3_worst_case_clearance_audit_v22.png"
+        fig3_meta = plot_fig3_worst_case_clearance_audit(
+            network,
+            tr_s5000_pure,
+            aud_p1,
+            tr_p2_meu,
+            aud_p2,
+            fig3_path,
+            phase1_label="Phase 1 (V2.2 Pure)",
+            phase2_label="Phase 2 (V2.2 Learned Peds)",
+        )
+        if not p_fig4_src.is_file():
+            raise FileNotFoundError(f"Missing pre-generated Fig 4 at {p_fig4_src}")
+        fig4_path = figs_dir / "fig4_phase2_pedestrian_comparison_v22.png"
+        shutil.copy2(p_fig4_src, fig4_path)
+        assert file_sha256(fig4_path) == file_sha256(p_fig4_src)
+
+        def _clean_fig_meta_v22(meta: Mapping[str, Any], fp: Path) -> dict[str, Any]:
+            out_m = dict(meta)
+            out_m["figure_path"] = _to_repo_relative_path(fp, output_dir=out_dir)
+            return out_m
+
+        figures_manifest = {
+            "fig1_upstream_weaving_spacetime_v22": {
+                **_clean_fig_meta_v22(fig1_meta, fig1_path),
+                "file_sha256": file_sha256(fig1_path),
+                "size_bytes": int(fig1_path.stat().st_size),
+                "bound_metrics": _trace_binding_summary(tr_s5000_pure, "neural_dbn_pure"),
+            },
+            "fig2_dbn_structure_and_posteriors_v22": {
+                **_clean_fig_meta_v22(fig2_meta, fig2_path),
+                "file_sha256": file_sha256(fig2_path),
+                "size_bytes": int(fig2_path.stat().st_size),
+                "bound_metrics": _trace_binding_summary(tr_s5000_pure, "neural_dbn_pure"),
+            },
+            "fig3_worst_case_clearance_audit_v22": {
+                **_clean_fig_meta_v22(fig3_meta, fig3_path),
+                "file_sha256": file_sha256(fig3_path),
+                "size_bytes": int(fig3_path.stat().st_size),
+                "phase1_bound_metrics": _trace_binding_summary(tr_s5000_pure, "neural_dbn_pure"),
+                "phase2_bound_metrics": _trace_binding_summary(tr_p2_meu, "neural_dbn_meu_phase2_ped"),
+            },
+            "fig4_phase2_pedestrian_comparison_v22": {
+                "figure_path": _to_repo_relative_path(fig4_path, output_dir=out_dir),
+                "source_figure_path": _to_repo_relative_path(p_fig4_src, output_dir=out_dir),
+                "results_json_path": _to_repo_relative_path(p_p2_n10_json, output_dir=out_dir),
+                "results_json_sha256": file_sha256(p_p2_n10_json),
+                "file_sha256": file_sha256(fig4_path),
+                "size_bytes": int(fig4_path.stat().st_size),
+            },
+        }
+        if verbose:
+            for fp in (fig1_path, fig2_path, fig3_path, fig4_path):
+                print(f"  Saved {fp.name} ({fp.stat().st_size / 1024:.1f} KB, sha={file_sha256(fp)[:12]})", flush=True)
+
+    blender_manifest_entries: dict[str, Any] = dict(existing_manifest.get("blender_videos") or {})
+    selected_vids = set(only_videos) if only_videos else {
+        "phase1_pure_approach",
+        "phase1_pure_corridor",
+        "phase1_maxpressure_vs_pure_split",
+        "phase2_pedestrians",
+        "realworld_saltlake_rush",
+    }
+
+    if not skip_blender:
+        bmod = load_blender_render_engine()
+        shared_scene_sig = build_blender_city_scene(network, is_signal_free=False)
+        shared_scene_free = dict(shared_scene_sig)
+        shared_scene_free["is_signal_free"] = True
+        shared_scene_free["signals"] = []
+        shared_scene_free["stop_bars"] = []
+
+        # --- Video 1: Phase 1 High-Density Pure Policy Approach Weaving ---
+        if "phase1_pure_approach" in selected_vids:
+            v1_pkg_path = blender_dir / "v22_phase1_pure_approach_package.json"
+            v1_pkg = export_nextgen_blender_package(
+                tr_hd_pure,
+                network,
+                dbn_snapshots=sn_hd_pure,
+                config=NextGenBlenderExportConfig(
+                    target_fps=blender_fps,
+                    clip_duration_s=blender_clip_s,
+                    camera_mode="approach",
+                    include_dbn_arcs=True,
+                    min_dbn_omega=0.35,
+                    max_dbn_arcs_per_frame=6,
+                    is_signal_free=True,
+                    is_av_fleet=True,
+                    policy_name="neural_dbn_pure",
+                ),
+                city_scene_override=shared_scene_free,
+                output_json_path=v1_pkg_path,
+            )
+            assert v1_pkg["fidelity_audit"]["max_pos_err_m"] == 0.0
+            assert v1_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
+            v1_work = blender_dir / "_work_v22_v1_approach"
+            shutil.rmtree(v1_work, ignore_errors=True)
+            v1_mp4 = blender_dir / "v22_phase1_pure_approach_24s.mp4"
+            if verbose:
+                print(
+                    f"\n[V2.2 Video 1/5] {v1_mp4.name} | junc={v1_pkg['hero_focus']['junction_id']} "
+                    f"win=[{v1_pkg['t_start_s']:.1f}s..{v1_pkg['t_end_s']:.1f}s] ({v1_pkg['frame_count']} frames)...",
+                    flush=True,
+                )
+            v1_man = render_single_clip_with_hud(
+                bmod,
+                v1_pkg_path,
+                v1_pkg,
+                v1_mp4,
+                v1_work,
+                camera_preset="cinematic_approach_weave",
+                res_x=blender_res_x,
+                res_y=blender_res_y,
+                fps=blender_fps,
+                samples=blender_samples,
+                show_dbn_arcs=True,
+                enable_hud=enable_hud,
+                policy_label="Lightless Neural-DBN v2.2 (Pure Policy)",
+                scenario_label="Unseen 3x3 High-Density (1.20/s) · seed 5010 · 4,320 veh/h demand",
+            )
+            v1_qa = _extract_named_qa_frames(
+                bmod, v1_mp4, blender_dir, "qa_v22_phase1_pure_approach", int(v1_pkg["frame_count"]), 6, manifest_root_dir=out_dir
+            )
+            shutil.rmtree(v1_work, ignore_errors=True)
+            blender_manifest_entries["phase1_pure_approach"] = {
+                "trace_path": _to_repo_relative_path(p_hd_pure, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_hd_pure),
+                "snapshots_path": _to_repo_relative_path(p_hd_pure_sn, output_dir=out_dir),
+                "snapshots_file_sha256": file_sha256(p_hd_pure_sn),
+                "video_path": _to_repo_relative_path(v1_mp4, output_dir=out_dir),
+                "video_sha256": file_sha256(v1_mp4),
+                "video_size_bytes": int(v1_mp4.stat().st_size),
+                "package_path": _to_repo_relative_path(v1_pkg_path, output_dir=out_dir),
+                "package_sha256": file_sha256(v1_pkg_path),
+                "camera_preset": "cinematic_approach_weave",
+                "hud_enabled": bool(enable_hud),
+                "resolution": [blender_res_x, blender_res_y],
+                "fps": blender_fps,
+                "frame_count": int(v1_pkg["frame_count"]),
+                "window_s": [v1_pkg["t_start_s"], v1_pkg["t_end_s"]],
+                "hero_junction_id": v1_pkg["hero_focus"]["junction_id"],
+                "show_dbn_arcs": True,
+                "render_wall_s": v1_man["video_render_s"],
+                "gpu_backend": v1_man["gpu_backend"],
+                "fidelity_audit": v1_pkg["fidelity_audit"],
+                "audit_binding": v1_pkg["audit_binding"],
+                "qa_frames": v1_qa,
+            }
+
+        # --- Video 2: Phase 1 High-Density Pure Policy Interior Corridor Overview ---
+        if "phase1_pure_corridor" in selected_vids:
+            v2_pkg_path = blender_dir / "v22_phase1_pure_corridor_package.json"
+            v2_pkg = export_nextgen_blender_package(
+                tr_hd_pure,
+                network,
+                dbn_snapshots=sn_hd_pure,
+                config=NextGenBlenderExportConfig(
+                    target_fps=blender_fps,
+                    clip_duration_s=blender_clip_s,
+                    camera_mode="corridor",
+                    include_dbn_arcs=True,
+                    min_dbn_omega=0.35,
+                    max_dbn_arcs_per_frame=18,
+                    dbn_arc_radius_m=165.0,
+                    is_signal_free=True,
+                    is_av_fleet=True,
+                    policy_name="neural_dbn_pure",
+                ),
+                city_scene_override=shared_scene_free,
+                output_json_path=v2_pkg_path,
+            )
+            assert v2_pkg["fidelity_audit"]["max_pos_err_m"] == 0.0
+            assert v2_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
+            assert bool(v2_pkg["hero_focus"].get("is_interior_arterial")) is True
+            v2_work = blender_dir / "_work_v22_v2_corridor"
+            shutil.rmtree(v2_work, ignore_errors=True)
+            v2_mp4 = blender_dir / "v22_phase1_pure_corridor_24s.mp4"
+            if verbose:
+                print(
+                    f"\n[V2.2 Video 2/5] {v2_mp4.name} | juncs={v2_pkg['hero_focus'].get('corridor_junction_ids')} "
+                    f"win=[{v2_pkg['t_start_s']:.1f}s..{v2_pkg['t_end_s']:.1f}s] ({v2_pkg['frame_count']} frames)...",
+                    flush=True,
+                )
+            v2_man = render_single_clip_with_hud(
+                bmod,
+                v2_pkg_path,
+                v2_pkg,
+                v2_mp4,
+                v2_work,
+                camera_preset="city_corridor_overview",
+                res_x=blender_res_x,
+                res_y=blender_res_y,
+                fps=blender_fps,
+                samples=blender_samples,
+                show_dbn_arcs=True,
+                enable_hud=enable_hud,
+                policy_label="Multi-Intersection Neural-DBN v2.2 (Pure)",
+                scenario_label="Unseen 3x3 High-Density (1.20/s) · seed 5010",
+            )
+            v2_qa = _extract_named_qa_frames(
+                bmod, v2_mp4, blender_dir, "qa_v22_phase1_pure_corridor", int(v2_pkg["frame_count"]), 6, manifest_root_dir=out_dir
+            )
+            shutil.rmtree(v2_work, ignore_errors=True)
+            blender_manifest_entries["phase1_pure_corridor"] = {
+                "trace_path": _to_repo_relative_path(p_hd_pure, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_hd_pure),
+                "snapshots_path": _to_repo_relative_path(p_hd_pure_sn, output_dir=out_dir),
+                "snapshots_file_sha256": file_sha256(p_hd_pure_sn),
+                "video_path": _to_repo_relative_path(v2_mp4, output_dir=out_dir),
+                "video_sha256": file_sha256(v2_mp4),
+                "video_size_bytes": int(v2_mp4.stat().st_size),
+                "package_path": _to_repo_relative_path(v2_pkg_path, output_dir=out_dir),
+                "package_sha256": file_sha256(v2_pkg_path),
+                "camera_preset": "city_corridor_overview",
+                "hud_enabled": bool(enable_hud),
+                "resolution": [blender_res_x, blender_res_y],
+                "fps": blender_fps,
+                "frame_count": int(v2_pkg["frame_count"]),
+                "window_s": [v2_pkg["t_start_s"], v2_pkg["t_end_s"]],
+                "corridor_junction_ids": v2_pkg["hero_focus"].get("corridor_junction_ids"),
+                "is_interior_arterial": bool(v2_pkg["hero_focus"].get("is_interior_arterial", False)),
+                "show_dbn_arcs": True,
+                "render_wall_s": v2_man["video_render_s"],
+                "gpu_backend": v2_man["gpu_backend"],
+                "fidelity_audit": v2_pkg["fidelity_audit"],
+                "audit_binding": v2_pkg["audit_binding"],
+                "qa_frames": v2_qa,
+            }
+
+        # --- Video 3: Synchronized Split-Screen (Adaptive Max-Pressure vs Pure Policy) ---
+        if "phase1_maxpressure_vs_pure_split" in selected_vids:
+            sp_focus = select_synchronized_split_window(
+                tr_hd_maxp,
+                tr_hd_pure,
+                network,
+                shared_scene_free,
+                clip_duration_s=blender_clip_s,
+                aerial_standoff_m=48.0,
+                aerial_height_m=35.0,
+            )
+            assert bool(sp_focus.get("foreground_approach_has_gyr")) is True
+            sp_jid = str(sp_focus["junction_id"])
+            sp_t0 = float(sp_focus["recommended_window"]["t_start_s"])
+            sp_t1 = float(sp_focus["recommended_window"]["t_end_s"])
+
+            l_pkg_path = blender_dir / "v22_split_left_maxpressure_package.json"
+            r_pkg_path = blender_dir / "v22_split_right_pure_package.json"
+            l_pkg = export_nextgen_blender_package(
+                tr_hd_maxp,
+                network,
+                dbn_snapshots=None,
+                config=NextGenBlenderExportConfig(
+                    target_fps=blender_fps,
+                    clip_duration_s=blender_clip_s,
+                    t_start_s=sp_t0,
+                    t_end_s=sp_t1,
+                    focus_junction_id=sp_jid,
+                    camera_mode="split",
+                    include_dbn_arcs=False,
+                    is_signal_free=False,
+                    is_av_fleet=True,
+                    policy_name="signal_matched_maxpressure",
+                ),
+                city_scene_override=shared_scene_sig,
+                hero_focus_override=sp_focus,
+                output_json_path=l_pkg_path,
+            )
+            r_pkg = export_nextgen_blender_package(
+                tr_hd_pure,
+                network,
+                dbn_snapshots=sn_hd_pure,
+                config=NextGenBlenderExportConfig(
+                    target_fps=blender_fps,
+                    clip_duration_s=blender_clip_s,
+                    t_start_s=sp_t0,
+                    t_end_s=sp_t1,
+                    focus_junction_id=sp_jid,
+                    camera_mode="split",
+                    include_dbn_arcs=True,
+                    min_dbn_omega=0.35,
+                    max_dbn_arcs_per_frame=5,
+                    is_signal_free=True,
+                    is_av_fleet=True,
+                    policy_name="neural_dbn_pure",
+                ),
+                city_scene_override=shared_scene_free,
+                hero_focus_override=sp_focus,
+                output_json_path=r_pkg_path,
+            )
+            assert l_pkg["fidelity_audit"]["max_pos_err_m"] == 0.0
+            assert l_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
+            assert r_pkg["fidelity_audit"]["max_pos_err_m"] == 0.0
+            assert r_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
+            assert l_pkg["frame_count"] == r_pkg["frame_count"]
+            assert l_pkg["audit_binding"]["cohort_sha256"] == r_pkg["audit_binding"]["cohort_sha256"]
+
+            half_w = blender_res_x // 2
+            v3_work = blender_dir / "_work_v22_v3_split"
+            shutil.rmtree(v3_work, ignore_errors=True)
+            v3_l_dir = v3_work / "left"
+            v3_r_dir = v3_work / "right"
+            v3_c_dir = v3_work / "comp_frames"
+            v3_mp4 = blender_dir / "v22_phase1_maxpressure_vs_pure_split_24s.mp4"
+            half_cfg = bmod.BlenderRenderConfig(
+                camera_preset="split_screen_twin",
+                resolution_x=half_w,
+                resolution_y=blender_res_y,
+                vertical_fov_lock_16_9=True,
+                samples=blender_samples,
+                still_samples=max(blender_samples, 32),
+                render_video=False,
+                render_stills=False,
+                frames_png_dir=None,
+                motion_blur=True,
+                use_dof=True,
+                fstop=9.0,
+                time_of_day="golden_afternoon",
+                show_dbn_arcs=False,
+                prefer_gpu=True,
+            )
+            if verbose:
+                print(
+                    f"\n[V2.2 Video 3/5] {v3_mp4.name} | junc={sp_jid} win=[{sp_t0:.1f}s..{sp_t1:.1f}s] "
+                    f"gyr={sp_focus['foreground_approach_has_gyr']} ({l_pkg['frame_count']} frames @ 2x{half_w}x{blender_res_y})...",
+                    flush=True,
+                )
+            v3_l_man = bmod.render_blender_scene(
+                l_pkg_path,
+                v3_l_dir,
+                config=bmod.BlenderRenderConfig(
+                    **{**half_cfg.__dict__, "frames_png_dir": str(v3_l_dir / "frames"), "show_dbn_arcs": False}
+                ),
+            )
+            v3_r_man = bmod.render_blender_scene(
+                r_pkg_path,
+                v3_r_dir,
+                config=bmod.BlenderRenderConfig(
+                    **{**half_cfg.__dict__, "frames_png_dir": str(v3_r_dir / "frames"), "show_dbn_arcs": True}
+                ),
+            )
+            m_l = tr_hd_maxp["metrics"]
+            m_r = tr_hd_pure["metrics"]
+            l_cols = int(m_l.get("collision_pairs", 0)) + int(m_l.get("ped_collision_pairs", 0))
+            r_cols = int(m_r.get("collision_pairs", 0)) + int(m_r.get("ped_collision_pairs", 0))
+            compose_split_screen_sequence(
+                v3_l_dir / "frames",
+                v3_r_dir / "frames",
+                v3_c_dir,
+                left_label="Adaptive Max-Pressure Signals",
+                right_label="Lightless Neural-DBN v2.2 (Pure)",
+                subtitle_left=f"Ep. Delay {m_l['mean_delay_all_s']:.1f}s | Nonstop {100*m_l['nonstop_rate']:.0f}% | {l_cols} Cols",
+                subtitle_right=f"Ep. Delay {m_r['mean_delay_all_s']:.1f}s | Nonstop {100*m_r['nonstop_rate']:.0f}% | {r_cols} Cols",
+                left_hud_timeline=l_pkg["hud_timeline"] if enable_hud else None,
+                right_hud_timeline=r_pkg["hud_timeline"] if enable_hud else None,
+            )
+            bmod.encode_png_sequence_to_mp4(
+                v3_c_dir, v3_mp4, fps=blender_fps, resolution_x=blender_res_x, resolution_y=blender_res_y
+            )
+            v3_qa = _extract_named_qa_frames(
+                bmod, v3_mp4, blender_dir, "qa_v22_phase1_split", int(l_pkg["frame_count"]), 6, manifest_root_dir=out_dir
+            )
+            shutil.rmtree(v3_work, ignore_errors=True)
+            blender_manifest_entries["phase1_maxpressure_vs_pure_split"] = {
+                "left_trace_path": _to_repo_relative_path(p_hd_maxp, output_dir=out_dir),
+                "left_trace_file_sha256": file_sha256(p_hd_maxp),
+                "right_trace_path": _to_repo_relative_path(p_hd_pure, output_dir=out_dir),
+                "right_trace_file_sha256": file_sha256(p_hd_pure),
+                "trace_file_sha256": file_sha256(p_hd_pure),
+                "right_snapshots_path": _to_repo_relative_path(p_hd_pure_sn, output_dir=out_dir),
+                "right_snapshots_file_sha256": file_sha256(p_hd_pure_sn),
+                "video_path": _to_repo_relative_path(v3_mp4, output_dir=out_dir),
+                "video_sha256": file_sha256(v3_mp4),
+                "video_size_bytes": int(v3_mp4.stat().st_size),
+                "left_package_path": _to_repo_relative_path(l_pkg_path, output_dir=out_dir),
+                "left_package_sha256": file_sha256(l_pkg_path),
+                "right_package_path": _to_repo_relative_path(r_pkg_path, output_dir=out_dir),
+                "right_package_sha256": file_sha256(r_pkg_path),
+                "split_comparator": "signal_matched_maxpressure",
+                "right_show_dbn_arcs": True,
+                "foreground_approach_has_gyr": True,
+                "camera_preset": "split_screen_twin",
+                "hud_enabled": bool(enable_hud),
+                "resolution": [blender_res_x, blender_res_y],
+                "fps": blender_fps,
+                "frame_count": int(l_pkg["frame_count"]),
+                "window_s": [l_pkg["t_start_s"], l_pkg["t_end_s"]],
+                "hero_junction_id": sp_jid,
+                "cohort_sha256_matched": True,
+                "render_wall_s": round(float(v3_l_man["video_render_s"]) + float(v3_r_man["video_render_s"]), 2),
+                "gpu_backend": v3_r_man["gpu_backend"],
+                "left_fidelity_audit": l_pkg["fidelity_audit"],
+                "right_fidelity_audit": r_pkg["fidelity_audit"],
+                "left_audit_binding": l_pkg["audit_binding"],
+                "right_audit_binding": r_pkg["audit_binding"],
+                "audit_binding": r_pkg["audit_binding"],
+                "qa_frames": v3_qa,
+            }
+
+        # --- Video 4: Phase 2 Learned Pedestrians ---
+        if "phase2_pedestrians" in selected_vids:
+            v4_pkg_path = blender_dir / "v22_phase2_pedestrians_package.json"
+            v4_pkg = export_nextgen_blender_package(
+                tr_p2_meu,
+                network,
+                dbn_snapshots=sn_p2_meu,
+                config=NextGenBlenderExportConfig(
+                    target_fps=blender_fps,
+                    clip_duration_s=blender_clip_s,
+                    camera_mode="approach",
+                    include_dbn_arcs=True,
+                    min_dbn_omega=0.25,
+                    max_dbn_arcs_per_frame=8,
+                    is_signal_free=True,
+                    is_av_fleet=True,
+                    prefer_pedestrians=True,
+                    aerial_standoff_m=40.0,
+                    aerial_height_m=34.0,
+                    policy_name="neural_dbn_meu_phase2_ped",
+                ),
+                city_scene_override=shared_scene_free,
+                output_json_path=v4_pkg_path,
+            )
+            assert v4_pkg["fidelity_audit"]["max_pos_err_m"] == 0.0
+            assert v4_pkg["fidelity_audit"]["max_ped_pos_err_m"] == 0.0
+            assert v4_pkg["fidelity_audit"]["max_dim_err_m"] == 0.0
+            v4_work = blender_dir / "_work_v22_v4_peds"
+            shutil.rmtree(v4_work, ignore_errors=True)
+            v4_mp4 = blender_dir / "v22_phase2_pedestrians_24s.mp4"
+            if verbose:
+                print(
+                    f"\n[V2.2 Video 4/5] {v4_mp4.name} | junc={v4_pkg['hero_focus']['junction_id']} "
+                    f"win=[{v4_pkg['t_start_s']:.1f}s..{v4_pkg['t_end_s']:.1f}s] "
+                    f"({v4_pkg['frame_count']} frames, {len(v4_pkg['pedestrians'])} peds)...",
+                    flush=True,
+                )
+            v4_man = render_single_clip_with_hud(
+                bmod,
+                v4_pkg_path,
+                v4_pkg,
+                v4_mp4,
+                v4_work,
+                camera_preset="cinematic_approach_weave",
+                res_x=blender_res_x,
+                res_y=blender_res_y,
+                fps=blender_fps,
+                samples=blender_samples,
+                show_dbn_arcs=True,
+                enable_hud=enable_hud,
+                policy_label="Lightless Neural-DBN v2.2 + Learned Pedestrians",
+                scenario_label="Unseen 3x3 Pedestrians · seed 5000",
+            )
+            v4_qa = _extract_named_qa_frames(
+                bmod, v4_mp4, blender_dir, "qa_v22_phase2_pedestrians", int(v4_pkg["frame_count"]), 6, manifest_root_dir=out_dir
+            )
+            shutil.rmtree(v4_work, ignore_errors=True)
+            blender_manifest_entries["phase2_pedestrians"] = {
+                "trace_path": _to_repo_relative_path(p_p2_meu, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_p2_meu),
+                "snapshots_path": _to_repo_relative_path(p_p2_meu_sn, output_dir=out_dir),
+                "snapshots_file_sha256": file_sha256(p_p2_meu_sn),
+                "video_path": _to_repo_relative_path(v4_mp4, output_dir=out_dir),
+                "video_sha256": file_sha256(v4_mp4),
+                "video_size_bytes": int(v4_mp4.stat().st_size),
+                "package_path": _to_repo_relative_path(v4_pkg_path, output_dir=out_dir),
+                "package_sha256": file_sha256(v4_pkg_path),
+                "camera_preset": "cinematic_approach_weave",
+                "hud_enabled": bool(enable_hud),
+                "resolution": [blender_res_x, blender_res_y],
+                "fps": blender_fps,
+                "frame_count": int(v4_pkg["frame_count"]),
+                "window_s": [v4_pkg["t_start_s"], v4_pkg["t_end_s"]],
+                "hero_junction_id": v4_pkg["hero_focus"]["junction_id"],
+                "show_dbn_arcs": True,
+                "pedestrian_count": len(v4_pkg["pedestrians"]),
+                "render_wall_s": v4_man["video_render_s"],
+                "gpu_backend": v4_man["gpu_backend"],
+                "fidelity_audit": v4_pkg["fidelity_audit"],
+                "audit_binding": v4_pkg["audit_binding"],
+                "qa_frames": v4_qa,
+            }
+
+        # --- Video 5: Real-World Salt Lake City 400S UDOT W4 ---
+        if "realworld_saltlake_rush" in selected_vids:
+            if verbose:
+                print("\n[V2.2 Video 5/5] v22_realworld_saltlake_rush_24s.mp4 (Salt Lake 400S UDOT W4)...", flush=True)
+            v5_res = run_realworld_cinema(
+                benchmark_id="saltlake2_udot",
+                window_idx=4,
+                dbn_checkpoint=dbn_ckpt,
+                policy_checkpoint=pol_ckpt,
+                output_dir=out_dir,
+                clip_duration_s=blender_clip_s,
+                fps=blender_fps,
+                res_x=blender_res_x,
+                res_y=blender_res_y,
+                samples=blender_samples,
+                camera_preset="cinematic_approach_weave",
+                enable_hud=enable_hud,
+                reuse_trace=True,
+                trace_path_override=p_sl_meu,
+                snapshots_path_override=p_sl_meu_sn,
+                version_tag="v22",
+                min_dbn_omega=0.45,
+                max_dbn_arcs_per_frame=6,
+                verbose=verbose,
+            )
+            _assert_manifest_paths_portable(v5_res, label="realworld_cinema_manifest_v22")
+            blender_manifest_entries["realworld_saltlake_rush"] = v5_res
+
+    manifest: dict[str, Any] = {
+        "stage": "v22_cinema_renders_and_diagnostics",
+        "version_tag": "v22",
+        "preregistered_eval_dir": _to_repo_relative_path(eval_root / "v22_benchmark_results.json", output_dir=out_dir).rsplit("/", 1)[0],
+        "checkpoints": {
+            "dbn_path": _to_repo_relative_path(dbn_ckpt, output_dir=out_dir),
+            "dbn_sha256": file_sha256(dbn_ckpt),
+            "policy_path": _to_repo_relative_path(pol_ckpt, output_dir=out_dir),
+            "policy_sha256": file_sha256(pol_ckpt),
+        },
+        "traces": {
+            "unseen_grid3x3_asym_high_density_seed5010_neural_dbn_pure": {
+                "path": _to_repo_relative_path(p_hd_pure, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_hd_pure),
+                **_trace_binding_summary(tr_hd_pure, "neural_dbn_pure"),
+            },
+            "unseen_grid3x3_asym_high_density_seed5010_signal_matched_maxpressure": {
+                "path": _to_repo_relative_path(p_hd_maxp, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_hd_maxp),
+                **_trace_binding_summary(tr_hd_maxp, "signal_matched_maxpressure"),
+            },
+            "phase2_unseen_grid3x3_asym_seed5000_neural_dbn_meu": {
+                "path": _to_repo_relative_path(p_p2_meu, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_p2_meu),
+                **_trace_binding_summary(tr_p2_meu, "neural_dbn_meu_phase2_ped"),
+            },
+            "saltlake2_udot_W4_neural_dbn_meu": {
+                "path": _to_repo_relative_path(p_sl_meu, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_sl_meu),
+                **_trace_binding_summary(tr_sl_meu, "neural_dbn_meu"),
+            },
+            "unseen_grid3x3_asym_seed5000_neural_dbn_pure": {
+                "path": _to_repo_relative_path(p_s5000_pure, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_s5000_pure),
+                **_trace_binding_summary(tr_s5000_pure, "neural_dbn_pure"),
+            },
+            "unseen_grid3x3_asym_seed5000_signal_matched_maxpressure": {
+                "path": _to_repo_relative_path(p_s5000_maxp, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_s5000_maxp),
+                **_trace_binding_summary(tr_s5000_maxp, "signal_matched_maxpressure"),
+            },
+            "unseen_grid3x3_asym_seed5000_signal_human_realistic": {
+                "path": _to_repo_relative_path(p_s5000_hum, output_dir=out_dir),
+                "trace_file_sha256": file_sha256(p_s5000_hum),
+                **_trace_binding_summary(tr_s5000_hum, "signal_human_realistic"),
+            },
+        },
+        "figures": figures_manifest,
+        "blender_videos": blender_manifest_entries,
+        "total_wall_s": round(time.perf_counter() - t_all, 2),
+    }
+    _assert_manifest_paths_portable(manifest, label="viz_v22_manifest")
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    if verbose:
+        print(
+            f"\n[V2.2 Viz DONE] Manifest written to {manifest_path} "
+            f"(sha={file_sha256(manifest_path)[:12]}, total={manifest['total_wall_s']:.1f}s)",
+            flush=True,
+        )
+    return manifest
+
+
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run Stage 7 / V2.1 unscripted visual verification & Blender cinema suite.")
     p.add_argument("--output-dir", type=Path, default=Path("outputs/nextgen/viz"))
@@ -1509,6 +2290,26 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--no-hud", action="store_true", help="Disable live trace-grounded telemetry HUD overlay.")
     p.add_argument("--skip-phase2-benchmark", action="store_true", help="Generate seed=5000 Phase 2 trace & fig1..fig3 only.")
     p.add_argument("--v21-naming", action="store_true", help="Use v21_* MP4 names and viz_v21_manifest.json.")
+    p.add_argument(
+        "--v22-preregistered",
+        action="store_true",
+        help="Run V2.2 pre-registered pipeline from outputs/nextgen/eval_v22/ traces into outputs/nextgen/viz_v22/.",
+    )
+    p.add_argument("--eval-dir", type=Path, default=Path("outputs/nextgen/eval_v22"))
+    p.add_argument("--skip-figures", action="store_true", help="Skip figure generation in --v22-preregistered mode.")
+    p.add_argument(
+        "--only-videos",
+        nargs="+",
+        default=None,
+        choices=(
+            "phase1_pure_approach",
+            "phase1_pure_corridor",
+            "phase1_maxpressure_vs_pure_split",
+            "phase2_pedestrians",
+            "realworld_saltlake_rush",
+        ),
+        help="Optional subset of V2.2 videos to render in --v22-preregistered mode.",
+    )
     p.add_argument("--res-x", type=int, default=1280)
     p.add_argument("--res-y", type=int, default=720)
     p.add_argument("--skip-blender", action="store_true")
@@ -1518,6 +2319,32 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    if args.v22_preregistered:
+        run_v22_preregistered_pipeline(
+            eval_dir=args.eval_dir,
+            output_dir=args.output_dir if str(args.output_dir) != "outputs/nextgen/viz" else Path("outputs/nextgen/viz_v22"),
+            dbn_checkpoint=(
+                args.dbn_checkpoint
+                if str(args.dbn_checkpoint) != "outputs/nextgen/models/dbn_updater_stage3.pt"
+                else Path("outputs/nextgen/models/dbn_updater_v22.pt")
+            ),
+            policy_checkpoint=(
+                args.policy_checkpoint
+                if str(args.policy_checkpoint) != "outputs/nextgen/models/weaving_policy_stage4.pt"
+                else Path("outputs/nextgen/models/weaving_policy_v22.pt")
+            ),
+            blender_fps=int(args.fps),
+            blender_clip_s=float(args.clip_duration_s),
+            blender_res_x=int(args.res_x),
+            blender_res_y=int(args.res_y),
+            blender_samples=int(args.samples),
+            enable_hud=not bool(args.no_hud),
+            skip_figures=bool(args.skip_figures),
+            skip_blender=bool(args.skip_blender),
+            only_videos=args.only_videos,
+            verbose=True,
+        )
+        return 0
     run_stage7_pipeline(
         output_dir=args.output_dir,
         dbn_checkpoint=args.dbn_checkpoint,
