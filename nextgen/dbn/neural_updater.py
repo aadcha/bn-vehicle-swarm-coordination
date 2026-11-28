@@ -11,7 +11,7 @@ Architecture (`NeuralDBNUpdater`, ~145K parameters):
 3. Symmetric pairwise edge encoder (`EDGE_FEAT_DIM + prev_edge_prob -> d_model`) +
    2 lightweight edge-aware multi-head Graph Attention layers over the local intersection graph.
 4. Graph-coupled structure & pairwise CPD heads:
-   - Priority `pi_i^t = -clip(free_conflict_eta, -2, 20) + 0.85 * tanh(res_i)` projected onto
+   - Priority `pi_i^t = priority_anchor_i + 3.0 * tanh(res_i)` projected onto
      the lane-monotone DAG cone (`+inf` for pedestrians).
    - Temporal Markov edge persistence `(p01, p11)` -> `omega_{j->i}^t = (1 - omega^{t-1}) p01 + omega^{t-1} p11`.
    - Pairwise parent-child CPDs `pair_A_cpd` `[E, 4, 4]` and `pair_T_shift_cpd` `[E, 7, 7]`.
@@ -203,7 +203,7 @@ class NeuralDBNUpdater(nn.Module):
             nn.Linear(32, 1),
         )
 
-        # 3. Pairwise edge encoder (16 geometric features + 1 previous edge belief) & 2 GAT layers
+        # 3. Pairwise edge encoder (22 geometric features + 1 previous edge belief) & 2 GAT layers
         self.edge_encoder = nn.Sequential(
             nn.Linear(EDGE_FEAT_DIM + 1, self.d_model),
             nn.LayerNorm(self.d_model),
