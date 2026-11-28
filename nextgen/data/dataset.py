@@ -1,14 +1,17 @@
-"""Unbiased multi-topology rollout dataset generator & strictly retrospective target extractor.
+"""Unbiased multi-topology rollout dataset generator & strictly retrospective target extractor (v2.2).
 
 Guarantees:
 - I-R2: Strictly calls `validate_topology_and_seed_for_split()` on every episode, rejecting
   any `zero_shot_test` topology or seed with `ValueError`.
-- Zero future leakage: `CandidateGraph` inputs are extracted strictly causally at time `t`
-  from V2V broadcast states; ground-truth targets (`y_action`, `y_time_bin`, `y_yield`,
-  `y_precedence`) are computed strictly offline AFTER rollout completion and NEVER appear in inputs.
-- Diverse behavioral mix (`gap_weave`, `cautious_yield`, `noisy_modulate`) across densities
-  `0.25..0.80 veh/s` and randomized O-D routes.
-- Compact tensor persistence loadable with `torch.load(..., weights_only=True)` + SHA-256 manifest.
+- Zero future leakage: `CandidateGraph` inputs come from the exact same unified
+  `nextgen.dbn.graph.extract_candidate_graph` used at test time (including crosswalk
+  pedestrian root nodes and causal waiting ages).
+- Genuine pedestrian root supervision: `y_time_bin` = realized crossing midpoint minus
+  nominal `est_time_to_step_off + (u_mid - u_cur) / v_walk`, `y_action` = `CRUISE` if
+  crossing else `YIELD`, plus exact lane-level `y_edge_interact`.
+- Zero multi-junction delay spillover: `y_time_bin` and `y_yield` for downstream junction
+  `J` are computed strictly conditional on ego arriving at `J`'s upstream approach.
+- Multi-junction `_CausalRolloutPolicy` checks ALL upcoming junctions within `R_comm`.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -34,20 +38,23 @@ from nextgen.dbn.cpd import (
     ACTION_BRAKE,
     ACTION_CRUISE,
     ACTION_YIELD,
+    DBNBeliefCache,
     N_ACTION,
 )
 from nextgen.dbn.graph import (
     CandidateGraph,
+    DBN_GRAPH_SCHEMA_VERSION,
     EDGE_TYPE_CONFLICT,
     EDGE_TYPE_FOLLOW,
     EDGE_TYPE_PEDESTRIAN,
+    NODE_TYPE_PEDESTRIAN,
     NODE_TYPE_VEHICLE,
     N_TIME_BINS,
     R_COMM_DEFAULT_M,
     TIME_BIN_EDGES_S,
-    analytical_free_eta,
     compute_movement_free_eta_to_s,
     extract_candidate_graph,
+    get_extended_conflict_table,
     movement_conflict_ref_s,
     project_vehicle_to_junction,
 )
@@ -55,10 +62,13 @@ from nextgen.env.demand import generate_random_demand
 from nextgen.env.network import RoadNetwork
 from nextgen.env.pedestrians import (
     PedMode,
+    PedestrianV2XState,
     generate_pedestrian_demand,
     get_crosswalk_conflict_table,
 )
 from nextgen.env.simulator import TrafficSimulator, VehicleV2VState
+
+logger = logging.getLogger(__name__)
 
 BehaviorPolicyName = Literal[
     "gap_weave",
@@ -70,12 +80,12 @@ BehaviorPolicyName = Literal[
 
 
 # =============================================================================
-# Causal Behavioral Rollout Policies (Self-Contained, Zero Future Leakage)
+# Multi-Junction Causal Behavioral Rollout Policy (Zero Future Leakage)
 # =============================================================================
 
 
 class _CausalRolloutPolicy:
-    """Strictly causal kinematic rollout controller for generating diverse training traffic."""
+    """Strictly causal kinematic rollout controller checking ALL upcoming junctions within R_comm."""
 
     def __init__(
         self,
@@ -88,6 +98,7 @@ class _CausalRolloutPolicy:
         self.rng = np.random.default_rng(int(seed) + 31337)
         self._veh_cruise_factor: dict[str, float] = {}
         self._veh_ou_noise: dict[str, float] = {}
+        self._ext_conflicts = get_extended_conflict_table(network)
 
         if policy_name == "gap_weave":
             self.idm_T = 1.0
@@ -139,37 +150,52 @@ class _CausalRolloutPolicy:
         if not states:
             return {}
 
-        # Group approaching/traversing vehicles by current junction for local causal negotiation
+        r_comm = float(sim.r_comm_m)
+
+        # Group EVERY vehicle across ALL upcoming conflict junctions within R_comm (not just current_junction!)
         by_junc: dict[str, list[VehicleV2VState]] = {}
         for st in states.values():
-            if st.current_junction is not None and st.upcoming_movement_id is not None:
-                if math.isfinite(st.dist_to_junction) and st.dist_to_junction <= 75.0:
+            if st.upcoming_junctions:
+                seen_j: set[str] = set()
+                for ref in st.upcoming_junctions:
+                    if ref.junction_id in seen_j or not math.isfinite(ref.dist_to_junction):
+                        continue
+                    if float(ref.dist_to_junction) <= r_comm:
+                        proj = project_vehicle_to_junction(st, ref.junction_id)
+                        if proj is not None and proj.upcoming_movement_id is not None:
+                            by_junc.setdefault(ref.junction_id, []).append(proj)
+                            seen_j.add(ref.junction_id)
+            elif st.current_junction is not None and st.upcoming_movement_id is not None:
+                if math.isfinite(st.dist_to_junction) and float(st.dist_to_junction) <= r_comm:
                     by_junc.setdefault(st.current_junction, []).append(st)
 
-        # Precompute per-junction conflict priority & smooth weaving commands
         conflict_accels: dict[str, float] = {}
         for jid, vehs in by_junc.items():
             if len(vehs) < 2:
                 continue
-            movs = [self.network.movements.get(st.upcoming_movement_id or "") for st in vehs]
-            from_lanes = [m.from_lane_id if m is not None else st.current_lane_id for st, m in zip(vehs, movs)]
+            movs = [self.network.movements[st.upcoming_movement_id] for st in vehs if st.upcoming_movement_id is not None]
+            if len(movs) != len(vehs):
+                raise RuntimeError(f"Missing upcoming_movement_id in rollout junction {jid!r}.")
+            from_lanes = [m.from_lane_id for m in movs]
 
             for i, st_i in enumerate(vehs):
                 mov_i = movs[i]
-                if mov_i is None:
-                    continue
-                # Never halt inside the intersection box
                 if st_i.in_junction and st_i.dist_to_junction < -2.0:
                     continue
 
-                a_best = st_i.a_max
+                a_best = conflict_accels.get(st_i.id, float(st_i.a_max))
                 for j, st_j in enumerate(vehs):
-                    if i == j or from_lanes[i] == from_lanes[j]:
+                    if i == j:
                         continue
                     mov_j = movs[j]
-                    if mov_j is None:
+                    if mov_i.movement_id == mov_j.movement_id:
                         continue
-                    cz = self.network.conflict_between(mov_i.movement_id, mov_j.movement_id)
+                    # Skip same-approach non-diverging pairs when both are still upstream on the same lane
+                    if from_lanes[i] == from_lanes[j] and not (st_i.in_junction and st_j.in_junction):
+                        continue
+                    cz = self._ext_conflicts.get((mov_i.movement_id, mov_j.movement_id)) or self.network.conflict_between(
+                        mov_i.movement_id, mov_j.movement_id
+                    )
                     if cz is None:
                         continue
 
@@ -186,7 +212,6 @@ class _CausalRolloutPolicy:
                     if ti_i > self.conflict_horizon_s and ti_j > self.conflict_horizon_s:
                         continue
 
-                    # Causal pairwise priority score
                     in_bonus_i = 100.0 if (st_i.in_junction or st_i.dist_to_junction + cz.s_enter_a <= 0.5) else 0.0
                     in_bonus_j = 100.0 if (st_j.in_junction or st_j.dist_to_junction + cz.s_enter_b <= 0.5) else 0.0
                     turn_bonus_i = 0.20 if st_i.turn_intent == "S" else (0.05 if st_i.turn_intent == "R" else 0.0)
@@ -198,7 +223,6 @@ class _CausalRolloutPolicy:
                     if not j_has_priority:
                         continue
 
-                    # Check if conflict windows overlap with safety buffer
                     buf = self.weave_buf_s
                     if ti_i < to_j + buf and to_i > ti_j - buf:
                         d_conf_i = float(st_i.dist_to_junction) + float(cz.s_enter_a)
@@ -206,7 +230,6 @@ class _CausalRolloutPolicy:
                         t_clear_j = max(0.35, to_j + buf)
 
                         if self.cautious_stop and d_stop_i > 0.5 and d_stop_i < 28.0:
-                            # Cautious policy decelerates more firmly toward stop-line when j is close
                             d_safe = max(0.6, d_stop_i - 1.2)
                             a_stop = -(st_i.v * st_i.v) / (2.0 * d_safe)
                             v_des = min(st_i.v_max, max(0.0, d_stop_i / (t_clear_j + 0.5)))
@@ -224,72 +247,63 @@ class _CausalRolloutPolicy:
                         if a_mod < a_best:
                             a_best = a_mod
 
-                if a_best < st_i.a_max - 1e-6:
-                    conflict_accels[st_i.id] = a_best
+                if a_best < float(st_i.a_max) - 1e-6:
+                    conflict_accels[st_i.id] = min(conflict_accels.get(st_i.id, a_best), a_best)
 
-        # Optional causal crosswalk-pedestrian yielding when pedestrians are active in sim
+        # Crosswalk-pedestrian yielding across ALL upcoming junctions within R_comm
         ped_v2x = sim.get_pedestrian_v2x_states()
         if ped_v2x:
             cw_table = get_crosswalk_conflict_table(self.network)
-            peds_by_junc: dict[str, list[Any]] = {}
+            peds_by_junc: dict[str, list[PedestrianV2XState]] = {}
             for ped in ped_v2x.values():
                 peds_by_junc.setdefault(ped.junction_id, []).append(ped)
 
-            for vid, st in states.items():
-                if st.current_junction is None or st.upcoming_movement_id is None:
+            for jid, vehs in by_junc.items():
+                j_peds = peds_by_junc.get(jid)
+                if not j_peds:
                     continue
-                j_peds = peds_by_junc.get(st.current_junction)
-                if not j_peds or not math.isfinite(st.dist_to_junction) or st.dist_to_junction > 75.0:
-                    continue
-                mov = self.network.movements.get(st.upcoming_movement_id)
-                if mov is None:
-                    continue
-                a_ped_best = conflict_accels.get(vid, st.a_max)
-                for ped in j_peds:
-                    cc = cw_table.conflict_between(mov.movement_id, ped.crosswalk_id)
-                    if cc is None:
+                for st in vehs:
+                    if st.upcoming_movement_id is None:
                         continue
-                    if ped.direction == 1:
-                        u_enter, u_exit = cc.u_enter_ped, cc.u_exit_ped
-                    else:
-                        u_enter = cc.crosswalk_len - cc.u_exit_ped
-                        u_exit = cc.crosswalk_len - cc.u_enter_ped
-                    u_enter_pad = max(0.0, u_enter - 0.5)
-                    u_exit_pad = min(cc.crosswalk_len, u_exit + 0.5)
-                    if ped.state == "crossing" and float(ped.u_along_crosswalk) >= u_exit_pad:
-                        continue
-                    d_phys_enter = float(st.dist_to_junction) + float(cc.s_enter_veh)
-                    d_enter = d_phys_enter - 0.8
-                    d_exit = float(st.dist_to_junction) + float(cc.s_exit_veh) + 0.8
-                    if d_exit <= -0.25:
-                        continue
-                    if ped.state != "crossing" and (d_phys_enter <= 0.25 or (st.in_junction and cc.is_exit_crosswalk)):
-                        continue
+                    mov = self.network.movements[st.upcoming_movement_id]
+                    a_ped_best = conflict_accels.get(st.id, float(st.a_max))
+                    for ped in j_peds:
+                        cc = cw_table.conflict_between(mov.movement_id, ped.crosswalk_id)
+                        if cc is None:
+                            continue
+                        if ped.direction == 1:
+                            u_enter, u_exit = cc.u_enter_ped, cc.u_exit_ped
+                        else:
+                            u_enter = cc.crosswalk_len - cc.u_exit_ped
+                            u_exit = cc.crosswalk_len - cc.u_enter_ped
+                        if ped.state == "crossing" and float(ped.u_along_crosswalk) >= u_exit + 0.15:
+                            continue
+                        d_enter = float(st.dist_to_junction) + float(cc.s_enter_veh) - 0.5
+                        d_exit = float(st.dist_to_junction) + float(cc.s_exit_veh) + 0.5
+                        if d_exit <= -0.25:
+                            continue
+                        if ped.state != "crossing" and (d_enter <= 0.25 or (st.in_junction and cc.is_exit_crosswalk)):
+                            continue
 
-                    u_cur = max(0.0, float(ped.u_along_crosswalk))
-                    v_w = max(0.8, float(ped.v_walk))
-                    ti_p = float(ped.est_time_to_step_off_s) + (u_enter_pad - u_cur) / v_w
-                    to_p = max(ti_p + 0.3, float(ped.est_time_to_step_off_s) + (u_exit_pad - u_cur) / v_w)
+                        u_cur = max(0.0, float(ped.u_along_crosswalk))
+                        v_w = max(0.8, float(ped.v_walk))
+                        ti_p = float(ped.est_time_to_step_off_s) + (u_enter - u_cur) / v_w
+                        to_p = max(ti_p + 0.3, float(ped.est_time_to_step_off_s) + (u_exit - u_cur) / v_w)
 
-                    v_app = max(0.5, min(float(st.v_max), float(st.speed_limit)))
-                    ti_v = (
-                        analytical_free_eta(d_enter, st.v, v_app, st.a_max)
-                        if cc.s_enter_veh - 0.8 <= 0.0
-                        else compute_movement_free_eta_to_s(st, mov, min(mov.length_m, max(0.0, cc.s_enter_veh - 0.8)))
-                    )
-                    to_v = max(ti_v + 0.25, ti_v + (d_exit - d_enter) / max(1.5, st.v))
-                    if ti_v < to_p + 0.65 and to_v > ti_p - 0.45 and d_enter > 0.2:
-                        t_clear = max(0.45, to_p + 0.55)
-                        v_des = min(st.v_max, max(0.0, (d_enter - 0.7) / t_clear))
-                        tau_tr = max(0.55, min(2.0, 0.45 * t_clear))
-                        a_mod = (v_des - st.v) / tau_tr
-                        if d_enter < 14.0 and to_p > 0.25:
-                            a_stop = -(st.v * st.v) / (2.0 * max(0.4, d_enter - 0.5))
-                            a_mod = min(a_mod, a_stop)
-                        if a_mod < a_ped_best:
-                            a_ped_best = a_mod
-                if a_ped_best < st.a_max - 1e-6:
-                    conflict_accels[vid] = a_ped_best
+                        ti_v = compute_movement_free_eta_to_s(st, mov, float(cc.s_enter_veh) - 0.5)
+                        to_v = max(ti_v + 0.25, compute_movement_free_eta_to_s(st, mov, float(cc.s_exit_veh) + 0.5))
+                        if ti_v < to_p + 0.65 and to_v > ti_p - 0.45 and d_enter > 0.2:
+                            t_clear = max(0.45, to_p + 0.55)
+                            v_des = min(st.v_max, max(0.0, (d_enter - 0.7) / t_clear))
+                            tau_tr = max(0.55, min(2.0, 0.45 * t_clear))
+                            a_mod = (v_des - st.v) / tau_tr
+                            if d_enter < 14.0 and to_p > 0.25:
+                                a_stop = -(st.v * st.v) / (2.0 * max(0.4, d_enter - 0.5))
+                                a_mod = min(a_mod, a_stop)
+                            if a_mod < a_ped_best:
+                                a_ped_best = a_mod
+                    if a_ped_best < float(st.a_max) - 1e-6:
+                        conflict_accels[st.id] = min(conflict_accels.get(st.id, a_ped_best), a_ped_best)
 
         cmds: dict[str, float] = {}
         for vid, st in states.items():
@@ -298,7 +312,6 @@ class _CausalRolloutPolicy:
             a_min = float(st.a_min)
             v = float(st.v)
 
-            # Standard causal IDM longitudinal control
             a_free = a_max * (1.0 - (v / v0) ** 4)
             if st.leader_id is not None and math.isfinite(st.leader_gap_m) and st.leader_gap_m < 90.0:
                 dv = v - float(st.leader_v)
@@ -330,7 +343,6 @@ class JunctionStepSample:
     timestamp: float
     cand: CandidateGraph
 
-    # Strictly retrospective node targets [N] (NEVER included in `cand.node_feats`)
     y_action: np.ndarray            # int64 [N] in {0, 1, 2, 3}
     y_action_mask: np.ndarray       # bool [N]
     y_time_bin: np.ndarray          # int64 [N] in {0, ..., 6}
@@ -338,10 +350,9 @@ class JunctionStepSample:
     y_yield: np.ndarray             # float32 [N] in {0.0, 1.0}
     y_yield_mask: np.ndarray        # bool [N]
 
-    # Strictly retrospective pairwise targets [P] aligned with `cand.pair_u[p], cand.pair_v[p]`
-    y_prec_u_before_v: np.ndarray   # float32 [P] (1.0 if u crossed conflict zone before v)
-    y_prec_mask: np.ndarray         # bool [P] (True ONLY for CONFLICT pairs where both cross)
-    y_edge_interact: np.ndarray     # float32 [P] (1.0 if pair genuinely interacted closely in time)
+    y_prec_u_before_v: np.ndarray   # float32 [P]
+    y_prec_mask: np.ndarray         # bool [P]
+    y_edge_interact: np.ndarray     # float32 [P]
     y_edge_interact_mask: np.ndarray  # bool [P]
 
     def to_tensor_dict(self) -> dict[str, Any]:
@@ -392,13 +403,13 @@ class EpisodeRecord:
     cohort_sha256: str
     dt_ctrl: float
     sim_metrics: dict[str, Any]
-    # List of timesteps, each timestep is a tuple of JunctionStepSamples (sorted by junction_id)
     timesteps: tuple[tuple[JunctionStepSample, ...], ...]
     ped_rate_per_junction_s: float = 0.0
     ped_cohort_sha256: str = ""
 
     def to_tensor_dict(self) -> dict[str, Any]:
         return {
+            "schema_version": DBN_GRAPH_SCHEMA_VERSION,
             "split": self.split,
             "topology_name": self.topology_name,
             "seed": int(self.seed),
@@ -417,6 +428,12 @@ class EpisodeRecord:
 
     @classmethod
     def from_tensor_dict(cls, d: dict[str, Any]) -> EpisodeRecord:
+        ver = d.get("schema_version")
+        if ver != DBN_GRAPH_SCHEMA_VERSION:
+            raise ValueError(
+                f"Incompatible EpisodeRecord schema_version={ver!r}; expected {DBN_GRAPH_SCHEMA_VERSION!r}. "
+                "Regenerate dataset under v2.2."
+            )
         return cls(
             split=d["split"],
             topology_name=str(d["topology_name"]),
@@ -430,27 +447,27 @@ class EpisodeRecord:
                 tuple(JunctionStepSample.from_tensor_dict(s) for s in step_list)
                 for step_list in d["timesteps"]
             ),
-            ped_rate_per_junction_s=float(d.get("ped_rate_per_junction_s", 0.0)),
-            ped_cohort_sha256=str(d.get("ped_cohort_sha256", "")),
+            ped_rate_per_junction_s=float(d["ped_rate_per_junction_s"]),
+            ped_cohort_sha256=str(d["ped_cohort_sha256"]),
         )
 
 
 def _interpolate_crossing_time(
-    records: Sequence[tuple[int, float, float]],  # (step_idx, t_k, s_in_mov)
-    s_target: float,
+    records: Sequence[tuple[int, float, float]],  # (step_idx, t_k, s_or_u)
+    target_val: float,
 ) -> float | None:
-    """Find exact continuous realized timestamp when `s_in_mov` first crosses `s_target`."""
+    """Find exact continuous realized timestamp when `s_or_u` first crosses `target_val`."""
     if not records:
         return None
-    for idx, (_, t_cur, s_cur) in enumerate(records):
-        if s_cur >= s_target:
+    for idx, (_, t_cur, val_cur) in enumerate(records):
+        if val_cur >= target_val:
             if idx == 0:
                 return float(t_cur)
-            _, t_prev, s_prev = records[idx - 1]
-            ds = s_cur - s_prev
-            if ds <= 1e-9:
+            _, t_prev, val_prev = records[idx - 1]
+            dv = val_cur - val_prev
+            if dv <= 1e-9:
                 return float(t_cur)
-            frac = max(0.0, min(1.0, (s_target - s_prev) / ds))
+            frac = max(0.0, min(1.0, (target_val - val_prev) / dv))
             return float(t_prev + frac * (t_cur - t_prev))
     return None
 
@@ -471,13 +488,7 @@ def generate_episode(
     ped_mode: PedMode = "lightless_curb_assertive",
     controller: Callable[[TrafficSimulator], Mapping[str, float]] | None = None,
 ) -> EpisodeRecord:
-    """Simulate one unbiased causal rollout and extract strictly retrospective DBN targets.
-
-    Supports both offline behavioral policies (`gap_weave`, `cautious_yield`, `noisy_modulate`)
-    and on-policy closed-loop DBN rollouts (`neural_dbn_meu`, `neural_dbn_pure`), plus optional
-    crosswalk pedestrians (`ped_rate_per_junction_s > 0.0`).
-    Raises `ValueError` immediately if `(topology_name, seed, split)` violates I-R2.
-    """
+    """Simulate one unbiased causal rollout and extract strictly retrospective v2.2 DBN targets."""
     spec = validate_topology_and_seed_for_split(topology_name, seed, split)
 
     if network_cache is not None and topology_name in network_cache:
@@ -522,60 +533,35 @@ def generate_episode(
     elif policy_name in ("gap_weave", "cautious_yield", "noisy_modulate"):
         policy = _CausalRolloutPolicy(network, policy_name, seed=int(seed))
     elif policy_name in ("neural_dbn_meu", "neural_dbn_pure"):
-        from nextgen.policy.coordinator import EmergentDBNCoordinator, resolve_artifact_path
-        from nextgen.policy.meu import MEUConfig
-        from nextgen.train.train_dbn import load_trained_dbn
-        from nextgen.train.train_policy import load_trained_policy
-
-        dbn_m, _ = load_trained_dbn(
-            resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3.pt"),
-            resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3_meta.json"),
-            verify_sha256=True,
-            device="cpu",
+        raise ValueError(
+            f"policy_name={policy_name!r} requires passing an explicit v2.2 `controller` instance; "
+            "implicit legacy Stage 3/4 checkpoint fallback has been removed."
         )
-        pol_m, _ = load_trained_policy(
-            resolve_artifact_path("outputs/nextgen/models/weaving_policy_stage4.pt"),
-            resolve_artifact_path("outputs/nextgen/models/weaving_policy_stage4_meta.json"),
-            verify_sha256=True,
-            device="cpu",
-        )
-        coord_mode = "meu" if policy_name == "neural_dbn_meu" else "pure"
-        coord = EmergentDBNCoordinator(
-            dbn_m,
-            pol_m,
-            mode=coord_mode,
-            ablation="none",
-            r_comm_m=float(r_comm_m),
-            meu_config=MEUConfig(lambda_coll=100.0, gamma_dev=0.08),
-            deterministic=True,
-            device="cpu",
-        )
-        coord.reset(network)
-        policy = coord
     else:
         raise ValueError(f"Unknown rollout policy {policy_name!r}.")
 
-    build_ped_graph_fn = None
-    cw_table = None
-    if ped_cohort is not None:
-        from nextgen.policy.coordinator import _build_junction_candidate_graph_with_ped_v2x
-
-        build_ped_graph_fn = _build_junction_candidate_graph_with_ped_v2x
-        cw_table = get_crosswalk_conflict_table(network)
-
+    cw_table = get_crosswalk_conflict_table(network) if ped_cohort is not None else None
+    ext_conflicts = get_extended_conflict_table(network)
+    wait_cache = DBNBeliefCache()
     horizon = float(max_time_s) if max_time_s is not None else (float(duration_s) + 25.0)
 
     # Pass 1: Strictly causal rollout recording ONLY causal CandidateGraphs + raw kinematics
     raw_steps: list[tuple[int, float, dict[str, CandidateGraph], dict[str, dict[str, VehicleV2VState]]]] = []
-    # Per-vehicle full trajectory for offline retrospective target extraction:
-    # vid -> list of (step_idx, t_k, v, a, v_free_cap, v_cap_ahead, upcoming_movement_id, dist_to_junction)
-    veh_traj: dict[str, list[tuple[int, float, float, float, float, float, str | None, float]]] = {}
-    # Per-(vid, mov_id) progression: list of (step_idx, t_k, s_in_mov = -dist_to_junction)
+    # vid -> list of (step_idx, t_k, v, a, v_free_cap, v_cap_ahead, primary_junc, primary_mov_id, dist_to_primary_junc, st_orig)
+    veh_traj: dict[
+        str,
+        list[tuple[int, float, float, float, float, float, str | None, str | None, float, VehicleV2VState]],
+    ] = {}
     mov_prog: dict[tuple[str, str], list[tuple[int, float, float]]] = {}
-    # Per-pedestrian realized crosswalk crossing windows for retrospective EDGE_TYPE_PEDESTRIAN labels
+
+    # Pedestrian retrospective tracking for genuine root-node & edge supervision
     ped_cw_id: dict[str, str] = {}
-    ped_cross_times: dict[str, list[float]] = {}
-    ped_active_times: dict[str, list[float]] = {}
+    ped_dir: dict[str, int] = {}
+    ped_cw_len: dict[str, float] = {}
+    # pid -> list of (step_idx, t_k, state, u_along, cw_len, v_walk, est_step_off)
+    ped_traj: dict[str, list[tuple[int, float, str, float, float, float, float]]] = {}
+    ped_cross_prog: dict[str, list[tuple[int, float, float]]] = {}
+    ped_first_cross_t: dict[str, float] = {}
 
     step_idx = 0
     while not sim.is_done and sim.t < horizon - 1e-9:
@@ -586,13 +572,28 @@ def generate_episode(
         if ped_v2x:
             for pid, ped in ped_v2x.items():
                 ped_cw_id[pid] = ped.crosswalk_id
-                ped_active_times.setdefault(pid, []).append(t_cur)
+                ped_dir[pid] = int(ped.direction)
+                ped_cw_len[pid] = float(ped.crosswalk_len)
+                ped_traj.setdefault(pid, []).append(
+                    (
+                        step_idx,
+                        t_cur,
+                        str(ped.state),
+                        float(ped.u_along_crosswalk),
+                        float(ped.crosswalk_len),
+                        float(ped.v_walk),
+                        float(ped.est_time_to_step_off_s),
+                    )
+                )
                 if ped.state == "crossing":
-                    ped_cross_times.setdefault(pid, []).append(t_cur)
+                    if pid not in ped_first_cross_t:
+                        ped_first_cross_t[pid] = t_cur
+                    ped_cross_prog.setdefault(pid, []).append((step_idx, t_cur, float(ped.u_along_crosswalk)))
 
         if v2v:
+            wait_ages = wait_cache.update_waiting_ages(v2v, t_cur)
             hoods = sim.get_intersection_neighborhoods(r_comm_m=r_comm_m, include_exiting=False, v2v_states=v2v)
-            ped_by_junc: dict[str, list[Any]] = {}
+            ped_by_junc: dict[str, list[PedestrianV2XState]] = {}
             if ped_v2x:
                 for ped in ped_v2x.values():
                     jid_p = ped.junction_id
@@ -607,21 +608,29 @@ def generate_episode(
                 vehs = hoods[jid]
                 if not vehs:
                     continue
-                j_peds = ped_by_junc.get(jid)
-                if j_peds and build_ped_graph_fn is not None:
-                    cand_j, _ = build_ped_graph_fn(jid, vehs, j_peds, network, r_comm_m=r_comm_m)
-                else:
-                    cand_j = extract_candidate_graph(jid, vehs, network, r_comm_m=r_comm_m)
+                j_peds = ped_by_junc.get(jid, ())
+                cand_j = extract_candidate_graph(
+                    jid,
+                    vehs,
+                    network,
+                    pedestrians=j_peds,
+                    r_comm_m=r_comm_m,
+                    waiting_age_by_vid=wait_ages,
+                )
                 step_cands[jid] = cand_j
-                # Project each vehicle onto `jid` so multi-junction labels align with `cand_j`
-                step_vmap[jid] = {st.id: (project_vehicle_to_junction(st, jid) or st) for st in vehs}
+                vmap_j: dict[str, VehicleV2VState] = {}
+                for st in vehs:
+                    proj = project_vehicle_to_junction(st, jid)
+                    if proj is None:
+                        raise RuntimeError(f"Vehicle {st.id!r} in neighborhood of {jid!r} failed projection.")
+                    vmap_j[st.id] = proj
+                step_vmap[jid] = vmap_j
             if step_cands:
                 raw_steps.append((step_idx, t_cur, step_cands, step_vmap))
 
             for vid, st in v2v.items():
                 av = sim._active[vid]
                 v_free_cap = min(float(av.eval_v_cap(av.s)), float(st.v_max), float(st.speed_limit))
-                # Minimum physical curve speed cap within the next 28m braking horizon
                 s_la = min(av.route.total_length, av.s + 28.0)
                 v_cap_ahead = min(
                     v_free_cap,
@@ -637,8 +646,10 @@ def generate_episode(
                         float(st.a),
                         v_free_cap,
                         v_cap_ahead,
+                        st.current_junction,
                         st.upcoming_movement_id,
                         float(st.dist_to_junction),
+                        st,
                     )
                 )
                 seen_movs: set[str] = set()
@@ -653,6 +664,7 @@ def generate_episode(
                         mov_prog.setdefault((vid, ref.movement_id), []).append(
                             (step_idx, t_cur, -float(ref.dist_to_junction))
                         )
+            wait_cache.prune(set(v2v.keys()))
 
         cmds = policy(sim)
         sim.step(cmds)
@@ -660,13 +672,34 @@ def generate_episode(
 
     sim_metrics = sim.episode_metrics()
 
-    # Build O(1) lookup from (vid, step_idx) -> index inside veh_traj[vid]
+    # Exact realized pedestrian finish & step-off times from completed trip records (if available)
+    ped_trip_step_off: dict[str, float] = {}
+    ped_trip_finish: dict[str, float] = {}
+    if sim._ped_manager is not None:
+        for rec in sim._ped_manager._completed:
+            ped_trip_step_off[rec.ped_id] = float(rec.t_step_off)
+            ped_trip_finish[rec.ped_id] = float(rec.t_finish)
+
+    # O(1) trajectory lookup tables
     veh_step_pos: dict[tuple[str, int], int] = {}
     for vid, traj in veh_traj.items():
         for pos_i, row in enumerate(traj):
             veh_step_pos[(vid, row[0])] = pos_i
 
-    # Cache static movement ref_s and realized crossing times
+    ped_step_pos: dict[tuple[str, int], int] = {}
+    for pid, ptraj in ped_traj.items():
+        for pos_i, prow in enumerate(ptraj):
+            ped_step_pos[(pid, prow[0])] = pos_i
+
+    # Precompute exact pedestrian midpoint crossing timestamp `t_ped_mid`
+    ped_mid_time: dict[str, float | None] = {}
+    for pid, cw_len in ped_cw_len.items():
+        if pid in ped_trip_step_off and pid in ped_trip_finish:
+            ped_mid_time[pid] = 0.5 * (ped_trip_step_off[pid] + ped_trip_finish[pid])
+        else:
+            prog = ped_cross_prog.get(pid)
+            ped_mid_time[pid] = _interpolate_crossing_time(prog, 0.5 * cw_len) if prog else None
+
     ref_s_cache: dict[str, float] = {}
     cross_time_cache: dict[tuple[str, str, float], float | None] = {}
 
@@ -687,9 +720,8 @@ def generate_episode(
         return t_c
 
     # Pass 2: Offline strictly retrospective target extraction
-    action_horizon_steps = max(1, int(round(1.0 / dt_ctrl)))  # 1.0 s lookahead for realized action
+    action_horizon_steps = max(1, int(round(1.0 / dt_ctrl)))
     min_action_steps = max(1, int(round(0.3 / dt_ctrl)))
-
     episode_timesteps: list[tuple[JunctionStepSample, ...]] = []
 
     for s_idx, t_cur, step_cands, step_vmap in raw_steps:
@@ -702,19 +734,54 @@ def generate_episode(
 
             y_action = np.full((n,), ACTION_CRUISE, dtype=np.int64)
             y_action_mask = np.zeros((n,), dtype=bool)
-            y_time_bin = np.full((n,), 2, dtype=np.int64)  # 0.0 s center bin default
+            y_time_bin = np.full((n,), 2, dtype=np.int64)
             y_time_mask = np.zeros((n,), dtype=bool)
             y_yield = np.zeros((n,), dtype=np.float32)
             y_yield_mask = np.zeros((n,), dtype=bool)
 
-            for i, vid in enumerate(cand.node_ids):
-                if int(cand.node_types[i]) != NODE_TYPE_VEHICLE:
+            for i, nid in enumerate(cand.node_ids):
+                ntype = int(cand.node_types[i])
+
+                # ---------------------------------------------------------------
+                # Pedestrian root-node supervision (y_action + y_time_bin!)
+                # ---------------------------------------------------------------
+                if ntype == NODE_TYPE_PEDESTRIAN:
+                    ptraj = ped_traj.get(nid)
+                    ppos = ped_step_pos.get((nid, s_idx))
+                    if ptraj is None or ppos is None:
+                        raise RuntimeError(f"Pedestrian {nid!r} at step {s_idx} missing from ped_traj.")
+                    _, _, p_state, u_along, cw_len, v_w, est_step_off = ptraj[ppos]
+                    y_action[i] = ACTION_CRUISE if p_state == "crossing" else ACTION_YIELD
+                    y_action_mask[i] = True
+
+                    u_mid = 0.5 * cw_len
+                    u_cur = max(0.0, u_along)
+                    v_walk_safe = max(0.5, v_w)
+                    t_mid = ped_mid_time.get(nid)
+                    if t_mid is not None and u_cur < u_mid and t_mid >= t_cur - 0.05:
+                        eta_nom = est_step_off + (u_mid - u_cur) / v_walk_safe
+                        delta_t_ped = (t_mid - t_cur) - eta_nom
+                        bin_idx = int(np.searchsorted(TIME_BIN_EDGES_S, delta_t_ped))
+                        y_time_bin[i] = max(0, min(N_TIME_BINS - 1, bin_idx))
+                        y_time_mask[i] = True
+                    elif p_state == "crossing":
+                        t_fin = ped_trip_finish.get(nid)
+                        if t_fin is not None and t_fin >= t_cur - 0.05:
+                            eta_nom_fin = max(0.0, cw_len - u_cur) / v_walk_safe
+                            delta_t_ped = (t_fin - t_cur) - eta_nom_fin
+                            bin_idx = int(np.searchsorted(TIME_BIN_EDGES_S, delta_t_ped))
+                            y_time_bin[i] = max(0, min(N_TIME_BINS - 1, bin_idx))
+                            y_time_mask[i] = True
                     continue
-                traj = veh_traj.get(vid)
-                pos = veh_step_pos.get((vid, s_idx))
-                st = vmap.get(vid)
+
+                if ntype != NODE_TYPE_VEHICLE:
+                    raise ValueError(f"Unknown node_type={ntype!r} for node {nid!r}.")
+
+                traj = veh_traj.get(nid)
+                pos = veh_step_pos.get((nid, s_idx))
+                st = vmap.get(nid)
                 if traj is None or pos is None or st is None:
-                    continue
+                    raise RuntimeError(f"Vehicle {nid!r} at step {s_idx} missing from veh_traj/vmap.")
 
                 # 1. Retrospective y_action over next 1.0 s
                 end_pos = min(len(traj) - 1, pos + action_horizon_steps)
@@ -736,31 +803,51 @@ def generate_episode(
                             y_action[i] = ACTION_CRUISE
                         y_action_mask[i] = True
 
-                # 2. Retrospective y_time_bin & y_yield prior to conflict entry
+                # 2. Retrospective y_time_bin & y_yield strictly conditional on arriving at junction `jid`'s approach
+                #    (eliminates multi-junction delay spillover where slowing at J1 was blamed on J2!)
                 mov_id = st.upcoming_movement_id
                 if mov_id is not None and math.isfinite(st.dist_to_junction):
                     s_ref = _get_ref_s(mov_id)
                     s_in_mov_now = -float(st.dist_to_junction)
                     if s_in_mov_now < s_ref - 0.1:
-                        t_real = _get_cross_time(vid, mov_id, s_ref)
+                        t_real = _get_cross_time(nid, mov_id, s_ref)
                         if t_real is not None and t_real >= t_cur - 0.05:
-                            eta_free = float(cand.free_conflict_eta[i])
-                            delta_t = (t_real - t_cur) - eta_free
+                            primary_junc_now = traj[pos][6]
+                            if primary_junc_now == jid:
+                                pos_start = pos
+                                t_start_j = t_cur
+                                eta_free_j = float(cand.free_conflict_eta[i])
+                            else:
+                                # Ego is still upstream of an earlier junction; find arrival onto `jid`'s approach
+                                pos_start = -1
+                                for k_arr in range(pos + 1, len(traj)):
+                                    if traj[k_arr][6] == jid:
+                                        pos_start = k_arr
+                                        break
+                                if pos_start < 0:
+                                    continue
+                                t_start_j = float(traj[pos_start][1])
+                                if t_real < t_start_j - 0.05:
+                                    continue
+                                st_arr = traj[pos_start][9]
+                                mov_obj = network.movements[mov_id]
+                                eta_free_j = compute_movement_free_eta_to_s(st_arr, mov_obj, s_ref)
+
+                            delta_t = (t_real - t_start_j) - eta_free_j
                             bin_idx = int(np.searchsorted(TIME_BIN_EDGES_S, delta_t))
                             y_time_bin[i] = max(0, min(N_TIME_BINS - 1, bin_idx))
                             y_time_mask[i] = True
 
-                            # Yield indicator prior to conflict: genuine traffic-induced slow/brake
-                            # prior to entering junction (excludes solo curve-apex jerk overshoot)
-                            t_end_y = min(t_real, t_cur + 8.0)
+                            t_end_y = min(t_real, t_start_j + 8.0)
                             yielded = delta_t > 0.50
                             if not yielded:
-                                for k in range(pos, len(traj)):
-                                    _, tk, vk, ak, vf_k, v_ahead_k, _, dj_k = traj[k]
+                                for k in range(pos_start, len(traj)):
+                                    _, tk, vk, ak, vf_k, v_ahead_k, pj_k, _, dj_k, _ = traj[k]
                                     if tk > t_end_y + 1e-6:
                                         break
+                                    if pj_k != jid:
+                                        continue
                                     if dj_k <= 0.5:
-                                        # Inside junction turn apex: only count true stopping/yielding
                                         if vk < 0.65 * max(vf_k, 1.0) and ak < 0.3:
                                             yielded = True
                                             break
@@ -799,14 +886,32 @@ def generate_episode(
                     if cc is None:
                         continue
                     tv = _get_cross_time(vid_v, mv, float(cc.s_enter_veh))
-                    p_ts = ped_cross_times.get(uid) or ped_active_times.get(uid)
-                    if tv is not None and p_ts:
-                        t_p0 = p_ts[0]
-                        t_p1 = p_ts[-1]
-                        if max(tv, t_p1) >= t_cur - 0.1:
-                            gap_s = max(0.0, t_p0 - tv, tv - t_p1)
+                    p_prog = ped_cross_prog.get(uid)
+                    if tv is None or not p_prog:
+                        continue
+                    direction_p = ped_dir[uid]
+                    if direction_p == 1:
+                        u_lo, u_hi = cc.u_enter_ped, cc.u_exit_ped
+                    else:
+                        u_lo = cc.crosswalk_len - cc.u_exit_ped
+                        u_hi = cc.crosswalk_len - cc.u_enter_ped
+                    t_p_in = _interpolate_crossing_time(p_prog, u_lo)
+                    t_p_out = _interpolate_crossing_time(p_prog, u_hi)
+                    if t_p_in is None:
+                        t_p_in = p_prog[0][1]
+                    if t_p_out is None:
+                        t_p_out = ped_trip_finish.get(uid, p_prog[-1][1])
+                    if max(tv, t_p_out) >= t_cur - 0.1:
+                        # Check if vehicle cleared BEFORE a waiting/approaching curb pedestrian stepped off
+                        ppos_e = ped_step_pos.get((uid, s_idx))
+                        ped_state_now = ped_traj[uid][ppos_e][2] if (uid in ped_traj and ppos_e is not None) else "crossing"
+                        t_step_off_p = ped_trip_step_off.get(uid, ped_first_cross_t.get(uid, t_p_in))
+                        if ped_state_now != "crossing" and tv < t_step_off_p - 0.25:
+                            y_inter[e] = 0.0
+                        else:
+                            gap_s = max(0.0, t_p_in - tv, tv - t_p_out)
                             y_inter[e] = 1.0 if gap_s <= 3.5 else 0.0
-                            y_inter_mask[e] = True
+                        y_inter_mask[e] = True
                     continue
 
                 if stu is None or stv is None:
@@ -817,7 +922,7 @@ def generate_episode(
                     mv = stv.upcoming_movement_id
                     if mu is None or mv is None:
                         continue
-                    cz = network.conflict_between(mu, mv)
+                    cz = ext_conflicts.get((mu, mv)) or network.conflict_between(mu, mv)
                     if cz is None:
                         continue
                     tu = _get_cross_time(uid, mu, cz.s_enter_a)
@@ -828,10 +933,11 @@ def generate_episode(
                         y_inter[e] = 1.0 if abs(tu - tv) <= 3.5 else 0.0
                         y_inter_mask[e] = True
                 elif etype == EDGE_TYPE_FOLLOW:
-                    # Physical leader u always precedes follower v; interaction holds if close headway
                     gap_t = float(cand.tau_in_v[e] - cand.tau_out_u[e])
                     y_inter[e] = 1.0 if gap_t <= 2.5 else 0.0
                     y_inter_mask[e] = True
+                else:
+                    raise ValueError(f"Unknown candidate edge type {etype!r} in dataset extraction.")
 
             j_samples.append(
                 JunctionStepSample(
@@ -888,6 +994,8 @@ def summarize_episodes(episodes: Sequence[EpisodeRecord]) -> dict[str, Any]:
     n_timesteps = 0
     n_junc_steps = 0
     n_nodes = 0
+    n_ped_nodes = 0
+    n_ped_supervised_time = 0
     n_pairs = 0
     action_counts = np.zeros((N_ACTION,), dtype=np.int64)
     time_counts = np.zeros((N_TIME_BINS,), dtype=np.int64)
@@ -902,6 +1010,9 @@ def summarize_episodes(episodes: Sequence[EpisodeRecord]) -> dict[str, Any]:
             for s in step_samples:
                 n_junc_steps += 1
                 n_nodes += s.cand.num_nodes
+                is_ped = s.cand.node_types == NODE_TYPE_PEDESTRIAN
+                n_ped_nodes += int(is_ped.sum())
+                n_ped_supervised_time += int((is_ped & s.y_time_mask).sum())
                 n_pairs += s.cand.num_pairs
                 if s.y_action_mask.any():
                     vals, cnts = np.unique(s.y_action[s.y_action_mask], return_counts=True)
@@ -921,10 +1032,13 @@ def summarize_episodes(episodes: Sequence[EpisodeRecord]) -> dict[str, Any]:
                     prec_pos += int((pm > 0.5).sum())
 
     return {
+        "schema_version": DBN_GRAPH_SCHEMA_VERSION,
         "num_episodes": len(episodes),
         "num_timesteps": n_timesteps,
         "num_junction_steps": n_junc_steps,
         "num_node_samples": n_nodes,
+        "num_ped_node_samples": n_ped_nodes,
+        "num_ped_supervised_time": n_ped_supervised_time,
         "num_pair_samples": n_pairs,
         "action_counts": action_counts.tolist(),
         "time_bin_counts": time_counts.tolist(),
@@ -939,7 +1053,10 @@ def save_episode_dataset(episodes: Sequence[EpisodeRecord], path: str | Path) ->
     """Save episode dataset as pure tensors/primitives (`weights_only=True` safe) and return SHA-256."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"episodes": [ep.to_tensor_dict() for ep in episodes]}
+    payload = {
+        "schema_version": DBN_GRAPH_SCHEMA_VERSION,
+        "episodes": [ep.to_tensor_dict() for ep in episodes],
+    }
     torch.save(payload, out_path)
     return file_sha256(out_path)
 
@@ -949,8 +1066,10 @@ def load_episode_dataset(
     *,
     expected_sha256: str | None = None,
 ) -> list[EpisodeRecord]:
-    """Load episode dataset safely with `torch.load(..., weights_only=True)` + optional SHA-256 check."""
+    """Load episode dataset safely with `torch.load(..., weights_only=True)` + strict schema/SHA-256 check."""
     in_path = Path(path)
+    if not in_path.exists():
+        raise FileNotFoundError(f"Dataset file not found: {in_path}")
     if expected_sha256 is not None:
         actual = file_sha256(in_path)
         if actual != expected_sha256:
@@ -958,6 +1077,11 @@ def load_episode_dataset(
                 f"Dataset SHA-256 mismatch for {in_path}: expected {expected_sha256}, got {actual}."
             )
     payload = torch.load(in_path, map_location="cpu", weights_only=True)
+    ver = payload.get("schema_version")
+    if ver != DBN_GRAPH_SCHEMA_VERSION:
+        raise ValueError(
+            f"Incompatible dataset schema_version={ver!r} in {in_path}; expected {DBN_GRAPH_SCHEMA_VERSION!r}."
+        )
     return [EpisodeRecord.from_tensor_dict(ep_d) for ep_d in payload["episodes"]]
 
 
@@ -968,13 +1092,9 @@ def generate_train_val_datasets(
     val_episodes_per_topology: int = 4,
     duration_s: float = 40.0,
     max_time_s: float = 65.0,
+    ped_rate_per_junction_s: float = 0.0,
 ) -> dict[str, Any]:
-    """Generate unbiased, diverse TRAIN and VAL datasets strictly honoring I-R2 split disjointness.
-
-    Sweeps densities across `[0.25, 0.80] veh/s` and rotates through all three behavioral
-    rollout policies (`gap_weave`, `cautious_yield`, `noisy_modulate`).
-    Saves `train_episodes.pt`, `val_episodes.pt`, and `manifest.json` with SHA-256 hashes.
-    """
+    """Generate unbiased, diverse TRAIN and VAL datasets strictly honoring I-R2 split disjointness."""
     assert_split_disjoint()
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -984,9 +1104,11 @@ def generate_train_val_datasets(
     net_cache: dict[str, RoadNetwork] = {}
 
     manifest: dict[str, Any] = {
+        "schema_version": DBN_GRAPH_SCHEMA_VERSION,
         "splits_disjoint_verified": True,
         "duration_s": float(duration_s),
         "max_time_s": float(max_time_s),
+        "ped_rate_per_junction_s": float(ped_rate_per_junction_s),
         "splits": {},
     }
 
@@ -994,14 +1116,12 @@ def generate_train_val_datasets(
         specs = SPLIT_TOPOLOGIES[split_name]
         episodes: list[EpisodeRecord] = []
         ep_meta: list[dict[str, Any]] = []
-        seed_cursor = specs[0].seed_min
 
         for t_idx, spec in enumerate(specs):
             stride = max(ep_per_topo, (spec.seed_max - spec.seed_min + 1) // max(1, len(specs)))
             for k in range(ep_per_topo):
                 seed = spec.seed_min + t_idx * stride + k
                 rate = densities_grid[(t_idx * ep_per_topo + k) % len(densities_grid)]
-                # Scale single-junction 1x1 gently within [0.25, 0.65] so it doesn't saturate fringe queues
                 if spec.num_junctions == 1:
                     rate = min(rate, 0.65)
                 pol = policies[(t_idx + k) % len(policies)]
@@ -1014,6 +1134,7 @@ def generate_train_val_datasets(
                     duration_s=duration_s,
                     max_time_s=max_time_s,
                     network_cache=net_cache,
+                    ped_rate_per_junction_s=ped_rate_per_junction_s,
                 )
                 episodes.append(ep)
                 ep_meta.append(
@@ -1021,11 +1142,12 @@ def generate_train_val_datasets(
                         "topology": spec.name,
                         "seed": seed,
                         "arrival_rate_veh_per_s": rate,
+                        "ped_rate_per_junction_s": ped_rate_per_junction_s,
                         "policy": pol,
                         "cohort_sha256": ep.cohort_sha256,
                         "num_timesteps": len(ep.timesteps),
-                        "collisions": ep.sim_metrics.get("collision_pairs", 0),
-                        "completion_rate": round(float(ep.sim_metrics.get("completion_rate", 0.0)), 4),
+                        "collisions": ep.sim_metrics["collision_pairs"],
+                        "completion_rate": round(float(ep.sim_metrics["completion_rate"]), 4),
                     }
                 )
 

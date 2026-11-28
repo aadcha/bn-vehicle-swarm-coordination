@@ -16,7 +16,7 @@ import weakref
 
 import numpy as np
 
-from nextgen.env.geometry import wrap_angle
+from nextgen.env.geometry import jerk_stopping_distance, wrap_angle
 from nextgen.env.network import Crosswalk, Junction, Movement, RoadNetwork, SignalPlan
 
 # =============================================================================
@@ -824,26 +824,6 @@ class PedestrianTripRecord:
 # =============================================================================
 
 
-def _jerk_stopping_distance_scalar(v: float, a0: float, a_min: float, j_max: float) -> float:
-    """Exact closed-form physical stopping distance under jerk limit `j_max` and braking `a_min`."""
-    v_pos = max(0.0, float(v))
-    if v_pos <= 1e-9:
-        return 0.0
-    a_m = min(-0.5, float(a_min))
-    jm = max(0.5, float(j_max))
-    a_init = max(a_m, float(a0))
-
-    t_r = (a_init - a_m) / jm
-    disc = max(0.0, a_init * a_init + 2.0 * jm * v_pos)
-    t_zero = (a_init + math.sqrt(disc)) / jm
-    if t_zero <= t_r:
-        return max(0.0, v_pos * t_zero + 0.5 * a_init * t_zero * t_zero - (jm / 6.0) * (t_zero ** 3))
-    v_after = max(0.0, v_pos + 0.5 * (a_init + a_m) * t_r)
-    d_ramp = v_pos * t_r + (a_init / 3.0 + a_m / 6.0) * t_r * t_r
-    d_const = (v_after * v_after) / (2.0 * abs(a_m))
-    return max(0.0, d_ramp + d_const)
-
-
 class _ActivePedestrian:
     """Mutable internal 50 Hz state for one active crosswalk pedestrian."""
 
@@ -1190,7 +1170,7 @@ class PedestrianManager:
 
             # Check exact jerk-limited emergency stopping distance, OR an actively moving/accelerating
             # vehicle inside the junction box clearing its exit crosswalk (V_in_box > P_curb)
-            d_emerg = _jerk_stopping_distance_scalar(
+            d_emerg = jerk_stopping_distance(
                 v_veh, a_veh, float(av.spec.a_min_mps2), float(av.spec.j_max_mps3)
             )
             speed_pad = min(0.6, 0.25 * v_veh)
