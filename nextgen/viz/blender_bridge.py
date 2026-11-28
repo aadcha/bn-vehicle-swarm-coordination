@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -28,6 +29,8 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy.interpolate import CubicSpline
 
 from nextgen.env.network import RoadNetwork
+
+logger = logging.getLogger(__name__)
 
 BLENDER_BRIDGE_SCHEMA_VERSION: int = 1
 
@@ -46,6 +49,16 @@ _ARCH_STYLES: tuple[str, ...] = (
     "modern_concrete",
     "curtain_glass",
     "anodized_bronze_tower",
+)
+
+# Alternating warm-masonry / glass-metal / stone palette for spatially stratified urban variety
+_STRATIFIED_ARCH_STYLES: tuple[str, ...] = (
+    "warm_brick",
+    "curtain_glass",
+    "terracotta_midrise",
+    "anodized_bronze_tower",
+    "limestone_classic",
+    "modern_concrete",
 )
 
 
@@ -184,29 +197,48 @@ def _ray_3d_clear_of_buildings(
     *,
     clearance_z_m: float = 2.0,
 ) -> bool:
-    cx, cy, cz = cam_xyz
-    tx, ty, tz = target_xyz
+    """Exact 3D ray vs extruded vertical building prism occlusion test (zero sampling blind spots)."""
+    cx, cy, cz = float(cam_xyz[0]), float(cam_xyz[1]), float(cam_xyz[2])
+    tx, ty, tz = float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2])
+    dx, dy, dz = tx - cx, ty - cy, tz - cz
     min_rx, max_rx = min(cx, tx) - 1.0, max(cx, tx) + 1.0
     min_ry, max_ry = min(cy, ty) - 1.0, max(cy, ty) + 1.0
+
     for bldg in buildings:
-        h_top = float(bldg.get("height_m", 12.0)) + float(bldg.get("parapet_height_m", 0.75)) + clearance_z_m
+        h_top = float(bldg.get("height_m", 12.0)) + float(bldg.get("parapet_height_m", 0.75)) + float(clearance_z_m)
         if min(cz, tz) > h_top:
             continue
         fp = bldg.get("footprint") or ()
-        if len(fp) < 3:
+        m = len(fp)
+        if m < 3:
             continue
         bxs = [float(p[0]) for p in fp]
         bys = [float(p[1]) for p in fp]
         if max(bxs) < min_rx or min(bxs) > max_rx or max(bys) < min_ry or min(bys) > max_ry:
             continue
-        for u in (0.0, 0.12, 0.24, 0.36, 0.48, 0.60, 0.72, 0.84, 0.94):
-            rz = cz + u * (tz - cz)
-            if rz > h_top:
+
+        # 1. Endpoint containment checks
+        if cz <= h_top and _point_in_polygon_2d(cx, cy, fp):
+            return False
+        if tz <= h_top and _point_in_polygon_2d(tx, ty, fp):
+            return False
+
+        # 2. Exact 2D ray-vs-polygon-edge intersection with interpolated Z check
+        for i in range(m):
+            x0, y0 = float(fp[i][0]), float(fp[i][1])
+            x1, y1 = float(fp[(i + 1) % m][0]), float(fp[(i + 1) % m][1])
+            ex, ey = x1 - x0, y1 - y0
+            denom = dx * ey - dy * ex
+            if abs(denom) <= 1e-12:
                 continue
-            rx = cx + u * (tx - cx)
-            ry = cy + u * (ty - cy)
-            if min(bxs) <= rx <= max(bxs) and min(bys) <= ry <= max(bys):
-                if _point_in_polygon_2d(rx, ry, fp):
+            qx, qy = x0 - cx, y0 - cy
+            u = (qx * ey - qy * ex) / denom
+            if u < -1e-6 or u > 1.0 + 1e-6:
+                continue
+            s = (qx * dy - qy * dx) / denom
+            if -1e-6 <= s <= 1.0 + 1e-6:
+                u_cl = max(0.0, min(1.0, u))
+                if cz + u_cl * dz <= h_top:
                     return False
     return True
 
@@ -501,7 +533,7 @@ def build_blender_city_scene(
             ex_a, ey_a = float(lane_a.path.xy[-1, 0]), float(lane_a.path.xy[-1, 1])
             yaw_a = float(lane_a.path.yaw[-1])
             tx_a, ty_a = math.cos(yaw_a), math.sin(yaw_a)
-            dists_back = (11.5, 31.0) if float(lane_a.length_m) >= 44.0 else (11.5,)
+            dists_back = (13.0, 44.0) if float(lane_a.length_m) >= 54.0 else (13.0,)
             for d_bk in dists_back:
                 if d_bk < float(lane_a.length_m) - 6.0:
                     lane_arrows_out.append(
@@ -513,18 +545,84 @@ def build_blender_city_scene(
                         }
                     )
 
-        for cw in junc.crosswalks:
-            crosswalks_out.append(
-                {
-                    "id": cw.crosswalk_id,
-                    "junction_id": cw.junction_id,
-                    "width_m": round(float(cw.width_m), 3),
-                    "shape": [
-                        [round(float(cw.start_xy[0]), 4), round(float(cw.start_xy[1]), 4)],
-                        [round(float(cw.end_xy[0]), 4), round(float(cw.end_xy[1]), 4)],
-                    ],
-                }
-            )
+        if junc.crosswalks:
+            for cw in junc.crosswalks:
+                crosswalks_out.append(
+                    {
+                        "id": cw.crosswalk_id,
+                        "junction_id": cw.junction_id,
+                        "width_m": round(float(cw.width_m), 3),
+                        "shape": [
+                            [round(float(cw.start_xy[0]), 4), round(float(cw.start_xy[1]), 4)],
+                            [round(float(cw.end_xy[0]), 4), round(float(cw.end_xy[1]), 4)],
+                        ],
+                    }
+                )
+        elif max_lanes_per_edge > 1:
+            # Synthesize strictly cosmetic painted zebra crosswalks across each multi-lane approach mouth
+            # (zero fake pedestrians — road markings only!)
+            arm_mouths: list[tuple[float, float, float, float]] = []
+            for lid in sorted(junc.incoming_lane_ids):
+                ln_m = network.lanes.get(lid)
+                if ln_m is None or ln_m.path.xy.shape[0] < 2:
+                    continue
+                mx, my = float(ln_m.path.xy[-1, 0]), float(ln_m.path.xy[-1, 1])
+                y_in = float(ln_m.path.yaw[-1])
+                yaw_away = math.atan2(-math.sin(y_in), -math.cos(y_in))
+                arm_mouths.append((yaw_away, mx, my, float(ln_m.width_m)))
+            for lid in sorted(junc.outgoing_lane_ids):
+                ln_m = network.lanes.get(lid)
+                if ln_m is None or ln_m.path.xy.shape[0] < 2:
+                    continue
+                mx, my = float(ln_m.path.xy[0, 0]), float(ln_m.path.xy[0, 1])
+                yaw_away = float(ln_m.path.yaw[0])
+                arm_mouths.append((yaw_away, mx, my, float(ln_m.width_m)))
+
+            arm_clusters: list[list[tuple[float, float, float, float]]] = []
+            for entry_m in sorted(arm_mouths, key=lambda item: item[0]):
+                placed_arm = False
+                for cl in arm_clusters:
+                    ref_ang = cl[0][0]
+                    ang_d = abs(math.atan2(math.sin(entry_m[0] - ref_ang), math.cos(entry_m[0] - ref_ang)))
+                    if ang_d <= 0.44:
+                        cl.append(entry_m)
+                        placed_arm = True
+                        break
+                if not placed_arm:
+                    arm_clusters.append([entry_m])
+
+            for arm_idx, cl in enumerate(arm_clusters):
+                ux_a = sum(math.cos(e[0]) for e in cl)
+                uy_a = sum(math.sin(e[0]) for e in cl)
+                unorm = math.hypot(ux_a, uy_a)
+                if unorm < 1e-6:
+                    continue
+                ux_a /= unorm
+                uy_a /= unorm
+                px_a, py_a = -uy_a, ux_a
+                alongs = [(e[1] - jx) * ux_a + (e[2] - jy) * uy_a for e in cl]
+                lat_lo = min((e[1] - jx) * px_a + (e[2] - jy) * py_a - 0.5 * e[3] for e in cl)
+                lat_hi = max((e[1] - jx) * px_a + (e[2] - jy) * py_a + 0.5 * e[3] for e in cl)
+                if (lat_hi - lat_lo) < 2.8:
+                    continue
+                cw_along = max(alongs) + 1.85
+                p_lo = lat_lo + 0.25
+                p_hi = lat_hi - 0.25
+                sx_cw = jx + cw_along * ux_a + p_lo * px_a
+                sy_cw = jy + cw_along * uy_a + p_lo * py_a
+                ex_cw = jx + cw_along * ux_a + p_hi * px_a
+                ey_cw = jy + cw_along * uy_a + p_hi * py_a
+                crosswalks_out.append(
+                    {
+                        "id": f"synth_cw_{junc.junction_id}_{arm_idx}",
+                        "junction_id": junc.junction_id,
+                        "width_m": 3.2,
+                        "shape": [
+                            [round(sx_cw, 4), round(sy_cw, 4)],
+                            [round(ex_cw, 4), round(ey_cw, 4)],
+                        ],
+                    }
+                )
 
         if not is_signal_free:
             plan_mov_ids = (
@@ -610,6 +708,7 @@ def build_blender_city_scene(
 
     # Synthesize setback-verified architectural urban buildings on city blocks
     buildings_out: list[dict[str, Any]] = []
+    bldg_meta: list[dict[str, Any]] = []
     synth_centers: list[tuple[float, float, float]] = []
 
     def _clear_of_buildings(px: float, py: float) -> bool:
@@ -617,6 +716,21 @@ def build_blender_city_scene(
             if _point_in_polygon_2d(px, py, b["footprint"]):
                 return False
         return True
+
+    def _nearest_junction_info(px: float, py: float) -> tuple[str, float, float, float]:
+        best_jid = ""
+        best_d = float("inf")
+        best_ang = 0.0
+        best_rad = 9.0
+        for ji in junctions_out:
+            jx_i, jy_i = float(ji["coord_xy"][0]), float(ji["coord_xy"][1])
+            d_i = math.hypot(px - jx_i, py - jy_i)
+            if d_i < best_d:
+                best_d = d_i
+                best_jid = str(ji["id"])
+                best_ang = math.atan2(py - jy_i, px - jx_i)
+                best_rad = junc_radii.get(best_jid, 9.0)
+        return best_jid, best_d, best_ang, best_rad
 
     for ln in lanes_out:
         if int(ln.get("lane_index", 0)) != 0:
@@ -667,50 +781,61 @@ def build_blender_city_scene(
                 ):
                     synth_centers.append((bcx, bcy, max(bw, bd)))
                     bid = f"urban_block_{edge_id}_{len(buildings_out)}"
-                    # Stepped urban skyline: 2-4 story corner mid-rises near junctions (open sightlines!)
-                    # and 3-5 story mid-block architectural massing
-                    min_j_dist = min(
-                        (math.hypot(bcx - float(ji["coord_xy"][0]), bcy - float(ji["coord_xy"][1])) for ji in junctions_out),
-                        default=50.0,
+                    nj_id, nj_d, nj_ang, nj_rad = _nearest_junction_info(bcx, bcy)
+                    bldg_meta.append(
+                        {
+                            "idx": len(buildings_out),
+                            "cx": bcx,
+                            "cy": bcy,
+                            "bid": bid,
+                            "nearest_jid": nj_id,
+                            "min_j_dist": nj_d,
+                            "polar_ang": nj_ang,
+                            "nearest_j_rad": nj_rad,
+                            "is_infill": False,
+                            "is_outer_infill": False,
+                        }
                     )
-                    if min_j_dist < 34.0:
-                        floors = 2 + int(_hash01(f"fl:{bid}") * 2.4)
-                    else:
-                        floors = 3 + int(_hash01(f"fl:{bid}") * 3.0)
-                    h_m = round(floors * 3.65, 2)
-                    style_name = _ARCH_STYLES[int(_hash01(f"arch:{bid}") * len(_ARCH_STYLES)) % len(_ARCH_STYLES)]
                     buildings_out.append(
                         {
                             "id": bid,
                             "footprint": cand_fp,
                             "triangles": [[0, 1, 2], [0, 2, 3]],
-                            "height_m": h_m,
-                            "arch_style": style_name,
+                            "height_m": 10.95,
+                            "arch_style": "warm_brick",
                             "floor_height_m": round(3.60 + 0.20 * _hash01(f"flh:{bid}"), 2),
                             "bay_width_m": round(2.85 + 0.55 * _hash01(f"bayw:{bid}"), 2),
                             "parapet_height_m": round(0.65 + 0.25 * _hash01(f"parh:{bid}"), 2),
                             "has_rooftop_hvac": _hash01(f"hvac:{bid}") > 0.25,
-                            "has_penthouse": h_m >= 13.0 and _hash01(f"pent:{bid}") > 0.45,
+                            "has_penthouse": False,
                             "has_solar_array": _hash01(f"solar:{bid}") > 0.55,
-                            "has_awnings": style_name in ("warm_brick", "terracotta_midrise", "limestone_classic")
-                            and _hash01(f"awn:{bid}") > 0.35,
+                            "has_awnings": False,
                         }
                     )
                 next_b_s += bw + 4.5
             cum_s += ds
 
-    # Second pass: Urban Block Interior Architectural Infill (eliminates barren concrete block interiors in wide drone shots!)
+    # Second pass: Urban Block Interior + Extended Perimeter (+120 m) Architectural Infill
+    # Eliminates barren concrete block interiors AND concrete-desert outer edges in wide corridor drone shots!
     min_nx, min_ny, max_nx, max_ny = network.bounds
+    perimeter_pad_m = 120.0
     gx_step, gy_step = 26.0, 26.0
-    ix_cur = min_nx + 18.0
-    while ix_cur < max_nx - 18.0:
-        iy_cur = min_ny + 18.0
-        while iy_cur < max_ny - 18.0:
+    ix_cur = min_nx - perimeter_pad_m + 14.0
+    while ix_cur <= max_nx + perimeter_pad_m - 14.0:
+        iy_cur = min_ny - perimeter_pad_m + 14.0
+        while iy_cur <= max_ny + perimeter_pad_m - 14.0:
+            is_outer = (
+                ix_cur < min_nx + 12.0
+                or ix_cur > max_nx - 12.0
+                or iy_cur < min_ny + 12.0
+                or iy_cur > max_ny - 12.0
+            )
             h_in = _hash01(f"infill:{round(ix_cur, 1)}:{round(iy_cur, 1)}")
-            # Leave ~22% of interior lots as landscaped green urban courtyards (populated below)
-            if h_in >= 0.22:
-                bw = 16.5 + 6.0 * _hash01(f"inw:{round(ix_cur, 1)}:{round(iy_cur, 1)}")
-                bd = 15.0 + 6.0 * _hash01(f"ind:{round(ix_cur, 1)}:{round(iy_cur, 1)}")
+            # Leave ~22% interior / ~16% outer lots as landscaped green urban courtyards
+            park_cutoff = 0.16 if is_outer else 0.22
+            if h_in >= park_cutoff:
+                bw = (17.5 if is_outer else 16.5) + 6.0 * _hash01(f"inw:{round(ix_cur, 1)}:{round(iy_cur, 1)}")
+                bd = (16.0 if is_outer else 15.0) + 6.0 * _hash01(f"ind:{round(ix_cur, 1)}:{round(iy_cur, 1)}")
                 hw_u, hd_u = 0.5 * bw, 0.5 * bd
                 cand_fp = [
                     [round(ix_cur - hw_u, 2), round(iy_cur - hd_u, 2)],
@@ -732,28 +857,112 @@ def build_blender_city_scene(
                     and all(_clear_of_buildings(sx, sy) for sx, sy in samples_chk)
                 ):
                     synth_centers.append((ix_cur, iy_cur, max(bw, bd)))
-                    bid = f"urban_infill_{len(buildings_out)}"
-                    floors = 2 + int(_hash01(f"fl_in:{bid}") * 3.5)
-                    h_m = round(floors * 3.65, 2)
-                    style_name = _ARCH_STYLES[int(_hash01(f"arch_in:{bid}") * len(_ARCH_STYLES)) % len(_ARCH_STYLES)]
+                    bid = f"urban_infill_{'bg_' if is_outer else ''}{len(buildings_out)}"
+                    nj_id, nj_d, nj_ang, nj_rad = _nearest_junction_info(ix_cur, iy_cur)
+                    bldg_meta.append(
+                        {
+                            "idx": len(buildings_out),
+                            "cx": ix_cur,
+                            "cy": iy_cur,
+                            "bid": bid,
+                            "nearest_jid": nj_id,
+                            "min_j_dist": nj_d,
+                            "polar_ang": nj_ang,
+                            "nearest_j_rad": nj_rad,
+                            "is_infill": True,
+                            "is_outer_infill": is_outer,
+                        }
+                    )
                     buildings_out.append(
                         {
                             "id": bid,
                             "footprint": cand_fp,
                             "triangles": [[0, 1, 2], [0, 2, 3]],
-                            "height_m": h_m,
-                            "arch_style": style_name,
+                            "height_m": 10.95,
+                            "arch_style": "modern_concrete",
                             "floor_height_m": round(3.60 + 0.20 * _hash01(f"flh:{bid}"), 2),
                             "bay_width_m": round(2.85 + 0.55 * _hash01(f"bayw:{bid}"), 2),
                             "parapet_height_m": round(0.65 + 0.25 * _hash01(f"parh:{bid}"), 2),
                             "has_rooftop_hvac": _hash01(f"hvac:{bid}") > 0.25,
-                            "has_penthouse": h_m >= 13.0 and _hash01(f"pent:{bid}") > 0.45,
+                            "has_penthouse": False,
                             "has_solar_array": _hash01(f"solar:{bid}") > 0.50,
                             "has_awnings": False,
                         }
                     )
             iy_cur += gy_step
         ix_cur += gx_step
+
+    # Spatially stratified architectural style & 2-8 story height diversity pass:
+    # Guarantees corner buildings around every hero junction cycle rich distinct styles & silhouettes
+    # (never rolling 6 identical white stucco cubes!).
+    assigned_style_pts: list[tuple[float, float, str]] = []
+    n_styles = len(_STRATIFIED_ARCH_STYLES)
+
+    # Order roadside corner/approach buildings by junction & polar angle around junction, then infill blocks
+    def _strat_sort_key(meta: Mapping[str, Any]) -> tuple[int, str, int, float, float]:
+        is_inf = 1 if meta["is_infill"] else 0
+        near_tier = 0 if float(meta["min_j_dist"]) <= max(46.0, float(meta["nearest_j_rad"]) + 30.0) else 1
+        return (is_inf, str(meta["nearest_jid"]), near_tier, float(meta["polar_ang"]), float(meta["min_j_dist"]))
+
+    junc_rank_counter: dict[str, int] = {}
+    for meta in sorted(bldg_meta, key=_strat_sort_key):
+        idx_b = int(meta["idx"])
+        bcx, bcy = float(meta["cx"]), float(meta["cy"])
+        bid = str(meta["bid"])
+        nj_id = str(meta["nearest_jid"])
+        nj_d = float(meta["min_j_dist"])
+        nj_rad = float(meta["nearest_j_rad"])
+        is_inf = bool(meta["is_infill"])
+        is_outer = bool(meta["is_outer_infill"])
+
+        rank_j = junc_rank_counter.get(nj_id, 0)
+        junc_rank_counter[nj_id] = rank_j + 1
+        base_off = int(_hash01(f"jarch:{nj_id}") * n_styles) % n_styles
+
+        # Avoid duplicating architectural styles of nearby assigned neighbors within 40 m
+        near_used = {
+            st_u
+            for ox_s, oy_s, st_u in assigned_style_pts
+            if (bcx - ox_s) ** 2 + (bcy - oy_s) ** 2 <= 40.0 * 40.0
+        }
+        chosen_style = _STRATIFIED_ARCH_STYLES[(base_off + rank_j) % n_styles]
+        for step_s in range(n_styles):
+            cand_st = _STRATIFIED_ARCH_STYLES[(base_off + rank_j + step_s) % n_styles]
+            if cand_st not in near_used:
+                chosen_style = cand_st
+                break
+        assigned_style_pts.append((bcx, bcy, chosen_style))
+
+        # Height stratification across 2-8 stories while keeping immediate single-lane corner sightlines open
+        if not is_inf and nj_rad <= 12.0 and nj_d < 34.0:
+            floor_cycle = (2, 4, 3, 5)
+            floors = floor_cycle[rank_j % len(floor_cycle)]
+        elif not is_inf and nj_rad > 12.0 and nj_d < 46.0:
+            # Wide multi-lane hero corners (e.g. Salt Lake 400S): varied 2-6 story skyline under ~50m camera
+            floor_cycle = (3, 5, 2, 6, 4, 5)
+            floors = floor_cycle[rank_j % len(floor_cycle)]
+        elif is_outer:
+            floor_cycle = (3, 5, 7, 4, 6, 2, 8)
+            floors = floor_cycle[(rank_j + int(_hash01(f"fl_out:{bid}") * 7)) % len(floor_cycle)]
+        else:
+            if chosen_style in ("curtain_glass", "anodized_bronze_tower"):
+                floor_cycle = (6, 8, 5, 7)
+            elif chosen_style in ("limestone_classic", "modern_concrete"):
+                floor_cycle = (4, 6, 3, 7, 5)
+            else:
+                floor_cycle = (3, 5, 2, 4, 6)
+            floors = floor_cycle[rank_j % len(floor_cycle)]
+
+        h_m = round(float(floors) * 3.65, 2)
+        b_rec = buildings_out[idx_b]
+        b_rec["arch_style"] = chosen_style
+        b_rec["height_m"] = h_m
+        b_rec["has_penthouse"] = h_m >= 13.0 and _hash01(f"pent:{bid}") > 0.45
+        b_rec["has_awnings"] = (
+            (not is_inf)
+            and chosen_style in ("warm_brick", "terracotta_midrise", "limestone_classic")
+            and _hash01(f"awn:{bid}") > 0.35
+        )
 
     # Place curbside street trees, streetlamps, bollards, and fire hydrants cleanly clear of roads & crosswalks
     trees_out: list[dict[str, Any]] = []
@@ -947,11 +1156,11 @@ def build_blender_city_scene(
                     }
                 )
 
-    # Interior urban block courtyard green parks (fills remaining open block interiors for lush city overview!)
-    ix_pk = min_nx + 32.0
-    while ix_pk < max_nx - 32.0:
-        iy_pk = min_ny + 32.0
-        while iy_pk < max_ny - 32.0:
+    # Interior & extended-perimeter urban courtyard green parks (fills remaining open lots for lush city overview!)
+    ix_pk = min_nx - 96.0
+    while ix_pk <= max_nx + 96.0:
+        iy_pk = min_ny - 96.0
+        while iy_pk <= max_ny + 96.0:
             pw, pd = 16.0, 16.0
             fp_ipk = [
                 [round(ix_pk - 0.5 * pw, 2), round(iy_pk - 0.5 * pd, 2)],
@@ -1154,7 +1363,7 @@ def resample_vehicle_track_c2(
     wheel_radius_m = max(0.12, float(veh_spec["wheel_radius_m"]))
 
     if k_len == 1:
-        brake0 = 1.0 if (a_knots[0] < -0.45 or v_knots[0] < 0.20) else 0.0
+        brake0 = 1.0 if (a_knots[0] < -0.85 or v_knots[0] < 0.20) else 0.0
         return [
             {
                 "frame_idx": int(f_i),
@@ -1231,7 +1440,7 @@ def resample_vehicle_track_c2(
 
     knot_lookup_idx = np.clip(np.searchsorted(t_knots, t_eval, side="right") - 1, 0, k_len - 1)
     a_interp = np.interp(t_eval, t_knots, a_knots)
-    kin_brake = _quintic_smoothstep((-np.minimum(accel_lon, a_interp) - 0.45) / 0.75)
+    kin_brake = _quintic_smoothstep((-np.minimum(accel_lon, a_interp) - 0.85) / 0.75)
     stopped_hold = _quintic_smoothstep((0.25 - speed_eval) / 0.20)
     brake_eval = np.clip(np.maximum(kin_brake, stopped_hold), 0.0, 1.0)
 
@@ -1463,15 +1672,21 @@ def select_peak_weaving_window(
     sim_dt = max(1e-3, float(np.median(np.diff(sim_times))))
     win_steps = max(2, int(round(clip_duration_s / sim_dt)))
 
-    cand_juncs = (
-        [network.junctions[focus_junction_id]]
-        if focus_junction_id is not None and focus_junction_id in network.junctions
-        else list(network.intersections)
-    )
+    if focus_junction_id is not None:
+        if focus_junction_id not in network.junctions:
+            msg = (
+                f"Unknown focus_junction_id {focus_junction_id!r}; "
+                f"available junctions: {sorted(network.junctions)}"
+            )
+            logger.error(msg)
+            raise ValueError(msg)
+        cand_juncs = [network.junctions[focus_junction_id]]
+    else:
+        cand_juncs = list(network.intersections)
     if not cand_juncs:
         raise ValueError("Network has no intersections.")
 
-    best_score = -1.0
+    best_score = -float("inf")
     best_jid = cand_juncs[0].junction_id
     best_i_start = 0
     best_t0 = float(sim_times[0])
@@ -1506,6 +1721,11 @@ def select_peak_weaving_window(
             score = 0.55 * near_v + 2.2 * core_v + 1.6 * moving_core_v
             if len(approach_quads) >= 2 and core_v >= 2:
                 score += 4.8 * len(approach_quads)
+            # Strongly penalize dead-air empty frames so 24s hero clips stay continuously active
+            if near_v == 0:
+                score -= 8.0
+            elif core_v == 0:
+                score -= 1.5
 
             if prefer_pedestrians:
                 peds = fr.get("pedestrians") or ()
@@ -1518,6 +1738,10 @@ def select_peak_weaving_window(
                         else:
                             curb_p += 1
                 score += 6.0 * crossing_p + 1.6 * curb_p + (6.5 if (crossing_p >= 1 and core_v >= 2) else 0.0)
+                if (crossing_p + curb_p) == 0:
+                    score -= 7.5
+                elif crossing_p == 0:
+                    score -= 1.0
 
             per_step_score[idx] = score
 
@@ -1641,13 +1865,14 @@ def select_city_corridor_window(
 
     # Discover collinear multi-intersection arterial lines (rows & columns of intersections!) so the drone
     # looks cleanly down an UNBROKEN street canyon spanning 2-3 consecutive intersections with zero building walls!
-    arterials: list[list[Any]] = []
+    # Strongly prefer INTERIOR arterials (flanked by city blocks on BOTH sides) over perimeter columns/rows.
+    arterials_tagged: list[tuple[list[Any], bool]] = []
     if len(juncs) == 1:
-        arterials.append([juncs[0]])
+        arterials_tagged.append(([juncs[0]], False))
     else:
         # Group by shared Y (East-West arterials) and shared X (North-South arterials) within 6m tolerance
         by_row: list[list[Any]] = []
-        for j in sorted(juncs, key=lambda item: (round(float(item.xy[1]) / 6.0), float(item.xy[0]))):
+        for j in sorted(juncs, key=lambda item: (float(item.xy[1]), float(item.xy[0]))):
             placed = False
             for grp in by_row:
                 if abs(float(j.xy[1]) - float(grp[0].xy[1])) <= 6.0:
@@ -1656,9 +1881,12 @@ def select_city_corridor_window(
                     break
             if not placed:
                 by_row.append([j])
+        for grp in by_row:
+            grp.sort(key=lambda item: float(item.xy[0]))
+        by_row.sort(key=lambda grp: float(np.mean([float(item.xy[1]) for item in grp])))
 
         by_col: list[list[Any]] = []
-        for j in sorted(juncs, key=lambda item: (round(float(item.xy[0]) / 6.0), float(item.xy[1]))):
+        for j in sorted(juncs, key=lambda item: (float(item.xy[0]), float(item.xy[1]))):
             placed = False
             for grp in by_col:
                 if abs(float(j.xy[0]) - float(grp[0].xy[0])) <= 6.0:
@@ -1667,17 +1895,29 @@ def select_city_corridor_window(
                     break
             if not placed:
                 by_col.append([j])
+        for grp in by_col:
+            grp.sort(key=lambda item: float(item.xy[1]))
+        by_col.sort(key=lambda grp: float(np.mean([float(item.xy[0]) for item in grp])))
 
-        for grp in by_row + by_col:
+        for r_idx, grp in enumerate(by_row):
             if len(grp) >= 2:
-                arterials.append(grp[:3])
+                is_int = (len(by_row) >= 3) and (0 < r_idx < len(by_row) - 1)
+                arterials_tagged.append((grp[:3], is_int))
                 if len(grp) > 3:
-                    arterials.append(grp[-3:])
-        if not arterials:
+                    arterials_tagged.append((grp[-3:], is_int))
+
+        for c_idx, grp in enumerate(by_col):
+            if len(grp) >= 2:
+                is_int = (len(by_col) >= 3) and (0 < c_idx < len(by_col) - 1)
+                arterials_tagged.append((grp[:3], is_int))
+                if len(grp) > 3:
+                    arterials_tagged.append((grp[-3:], is_int))
+
+        if not arterials_tagged:
             # General non-grid fallback: closest 2-3 adjacent intersections
             j0 = juncs[0]
             ordered = sorted(juncs, key=lambda item: math.hypot(item.xy[0] - j0.xy[0], item.xy[1] - j0.xy[1]))
-            arterials.append(ordered[: min(3, len(ordered))])
+            arterials_tagged.append((ordered[: min(3, len(ordered))], False))
 
     # Precompute per-junction per-step moving activity once
     junc_activity: dict[str, np.ndarray] = {}
@@ -1696,12 +1936,21 @@ def select_city_corridor_window(
             arr[idx] = 0.6 * near_n + 2.0 * moving_n
         junc_activity[j.junction_id] = arr
 
-    best_score = -1.0
-    best_line = arterials[0]
+    # Restrict strictly to interior arterials whenever any interior arterial exists with active traffic
+    interior_cands = [
+        (line, is_int)
+        for line, is_int in arterials_tagged
+        if is_int and sum(float(np.sum(junc_activity[j.junction_id])) for j in line) > 0.0
+    ]
+    eval_arterials = interior_cands if interior_cands else arterials_tagged
+
+    best_score = -float("inf")
+    best_line = eval_arterials[0][0]
+    best_is_interior = eval_arterials[0][1]
     best_t0 = float(sim_times[0])
     best_peak_t = float(sim_times[min(len(sim_times) - 1, win_steps // 2)])
 
-    for line in arterials:
+    for line, is_int in eval_arterials:
         stack = np.vstack([junc_activity[j.junction_id] for j in line])
         n_active_j = np.sum(stack >= 2.5, axis=0)
         # Strongly reward moments where MULTIPLE intersections along the corridor weave simultaneously!
@@ -1714,6 +1963,7 @@ def select_city_corridor_window(
             if tot > best_score:
                 best_score = tot
                 best_line = line
+                best_is_interior = is_int
                 best_t0 = float(sim_times[0])
                 best_peak_t = float(sim_times[int(np.argmax(step_s))])
         else:
@@ -1725,12 +1975,13 @@ def select_city_corridor_window(
             if tot > best_score:
                 best_score = tot
                 best_line = line
+                best_is_interior = is_int
                 best_t0 = float(sim_times[best_i])
                 sub = step_s[best_i : best_i + win_steps]
                 best_peak_t = float(sim_times[best_i + int(np.argmax(sub))])
 
-    # Orient corridor so camera looks obliquely (~15 deg off-axis) right down the open arterial canyon
-    # from the compact-spacing end (placing J0 in lower-third, J1 in center, J2 in upper-third!)
+    # Orient corridor so camera looks obliquely (~13 deg off-axis) right down the open arterial canyon
+    # from the compact-spacing end (placing J0 comfortably above bottom HUD, J1 center, J2 upper-third!)
     j_first = best_line[0]
     j_last = best_line[-1]
     if len(best_line) >= 3:
@@ -1745,46 +1996,57 @@ def select_city_corridor_window(
     cor_len = max(1.0, math.hypot(fx1 - fx0, fy1 - fy0))
     ux, uy = (fx1 - fx0) / cor_len, (fy1 - fy0) / cor_len
     axis_az = math.atan2(uy, ux)
-    # Camera sits behind j_first along (-ux, -uy) with slight oblique offset (±16 deg) for rich 3D architectural depth!
+    # Camera sits behind j_first along (-ux, -uy) with slight oblique offset (±13 deg) for rich 3D depth!
     back_az = math.atan2(-uy, -ux)
 
     if len(best_line) >= 2:
         d_first_pair = math.hypot(best_line[1].xy[0] - fx0, best_line[1].xy[1] - fy0)
-        # Aim slightly past midpoint between J0 & J1 so J0 sits in lower-third, J1 center, J2 upper-third!
-        tgt_along = min(cor_len * 0.55, d_first_pair * 0.72)
+        # Keep J0 (including near crosswalk) strictly above the bottom HUD bar across the entire pan while
+        # keeping altitude ~63-68m (vs 90m) and hugging the open boulevard axis so NO corner building hides J0!
+        tgt_along = min(cor_len * 0.36, d_first_pair * 0.40)
         tx = fx0 + tgt_along * ux
         ty = fy0 + tgt_along * uy
-        cor_standoff = max(112.0, min(148.0, tgt_along + 66.0))
-        cor_height = round(cor_standoff * math.tan(math.radians(31.5)) + 1.2, 2)
+        cor_standoff = max(108.0, min(136.0, tgt_along + 76.0))
+        cor_height = round(cor_standoff * math.tan(math.radians(28.0)) + 1.2, 2)
     else:
         tx, ty = fx0, fy0
         cor_standoff = 88.0
         cor_height = 56.0
 
-    cor_sweep_deg = 10.0
+    cor_sweep_deg = 8.0
     buildings = list(city_scene.get("buildings") or ())
     cand_azs = (
-        back_az + math.radians(16.0),
-        back_az - math.radians(16.0),
-        back_az + math.radians(22.0),
-        back_az - math.radians(22.0),
+        back_az + math.radians(5.0),
+        back_az - math.radians(5.0),
+        back_az + math.radians(8.5),
+        back_az - math.radians(8.5),
+        back_az,
     )
-    best_az = min(
-        cand_azs,
-        key=lambda az: _score_camera_sweep_occlusion(
+
+    def _score_corridor_az(az: float) -> tuple[int, int, float]:
+        occ_sw, pen_sw = _score_camera_sweep_occlusion(
             (tx, ty),
             1.2,
-            (az - math.radians(5.0), az, az + math.radians(5.0)),
+            (az - math.radians(4.0), az, az + math.radians(4.0)),
             cor_standoff,
             cor_height,
             buildings,
-            lower_margin_deg=7.0,
-        ),
-    )
+            lower_margin_deg=7.5,
+        )
+        # Explicitly verify J0 intersection core is 100% unoccluded across the sweep!
+        j0_blocked = 0
+        for d_ang in (math.radians(-4.0), 0.0, math.radians(4.0)):
+            c_az = az + d_ang
+            cam_p = (tx + cor_standoff * math.cos(c_az), ty + cor_standoff * math.sin(c_az), cor_height)
+            if not _ray_3d_clear_of_buildings(cam_p, (fx0, fy0, 1.0), buildings, clearance_z_m=1.0):
+                j0_blocked += 1
+        return (j0_blocked, occ_sw, round(pen_sw, 3))
 
-    # Subtle 12m slow architectural crane pan along the corridor axis
-    pan_dx = ux * 7.0
-    pan_dy = uy * 7.0
+    best_az = min(cand_azs, key=_score_corridor_az)
+
+    # Subtle 10m slow architectural crane pan along the corridor axis
+    pan_dx = ux * 5.0
+    pan_dy = uy * 5.0
     world_cx = 0.5 * (fx0 + fx1)
     world_cy = 0.5 * (fy0 + fy1)
 
@@ -1794,6 +2056,7 @@ def select_city_corridor_window(
     return {
         "junction_id": best_line[0].junction_id,
         "corridor_junction_ids": [j.junction_id for j in best_line],
+        "is_interior_arterial": bool(best_is_interior),
         "center_xy": [round(world_cx, 3), round(world_cy, 3)],
         "corridor_center_xy": [round(tx, 3), round(ty, 3)],
         "corridor_pan_start_xy": [round(tx - pan_dx, 3), round(ty - pan_dy, 3)],
@@ -1816,6 +2079,121 @@ def select_city_corridor_window(
     }
 
 
+def _junc_approach_tls_links(
+    junc: Any,
+    network: RoadNetwork,
+) -> list[tuple[str, float, float, float, int]]:
+    """Return `(lane_id, up_az_rad, ux_up, uy_up, tls_link_index)` for each incoming curb approach of `junc`."""
+    plan_mov_ids = (
+        tuple(junc.signal_plan.movement_ids)
+        if junc.signal_plan is not None
+        else tuple(sorted(junc.movement_ids))
+    )
+    mov_to_idx = {m: i for i, m in enumerate(plan_mov_ids)}
+
+    curb_lanes = [
+        lid
+        for lid in sorted(junc.incoming_lane_ids)
+        if lid in network.lanes and int(network.lanes[lid].lane_index) == 0
+    ]
+    if not curb_lanes:
+        curb_lanes = [lid for lid in sorted(junc.incoming_lane_ids) if lid in network.lanes]
+
+    out: list[tuple[str, float, float, float, int]] = []
+    for lid in curb_lanes:
+        ln = network.lanes[lid]
+        if ln.path.xy.shape[0] < 2:
+            continue
+        yaw_in = float(ln.path.yaw[-1])
+        up_az = math.atan2(-math.sin(yaw_in), -math.cos(yaw_in))
+        cand_movs = [
+            network.movements[mid]
+            for mid in junc.movement_ids
+            if mid in network.movements and network.movements[mid].from_lane_id == lid
+        ]
+        straight_m = [m for m in cand_movs if m.turn == "S"]
+        rep_mov = straight_m[0] if straight_m else (cand_movs[0] if cand_movs else None)
+        link_idx = mov_to_idx.get(rep_mov.movement_id, 0) if rep_mov is not None else 0
+        out.append((lid, up_az, math.cos(up_az), math.sin(up_az), int(link_idx)))
+    return out
+
+
+def _tls_aspect_char(frame: Mapping[str, Any], jid: str, link_idx: int) -> str:
+    """Classify one TLS link state in `frame` as `'G'`, `'Y'`, `'R'`, or `''` (missing)."""
+    tls_map = frame.get("tls")
+    if not tls_map or jid not in tls_map:
+        return ""
+    s = str(tls_map[jid])
+    if not (0 <= link_idx < len(s)):
+        return ""
+    ch = s[link_idx]
+    if ch in ("r", "R"):
+        return "R"
+    if ch in ("y", "Y"):
+        return "Y"
+    return "G"
+
+
+def _compute_gyr_window_mask(
+    aspects: Sequence[str],
+    win_steps: int,
+    *,
+    min_green_steps: int = 10,
+    min_red_steps: int = 15,
+) -> np.ndarray:
+    """Boolean mask over candidate window starts `i` where `[i, i + win_steps)` has a real G -> Y -> R cycle."""
+    n = len(aspects)
+    n_wins = max(1, n - win_steps + 1)
+    mask = np.zeros((n_wins,), dtype=bool)
+    if n < 3:
+        return mask
+
+    # Find every contiguous yellow block preceded by G and followed by R
+    events: list[tuple[int, int]] = []
+    k = 0
+    while k < n:
+        if aspects[k] != "Y":
+            k += 1
+            continue
+        y_start = k
+        while k < n and aspects[k] == "Y":
+            k += 1
+        y_end = k - 1
+        # Check preceding non-empty aspect is G and following non-empty aspect is R
+        prev_k = y_start - 1
+        while prev_k >= 0 and aspects[prev_k] == "":
+            prev_k -= 1
+        next_k = y_end + 1
+        while next_k < n and aspects[next_k] == "":
+            next_k += 1
+        if prev_k >= 0 and next_k < n and aspects[prev_k] == "G" and aspects[next_k] == "R":
+            # Measure available green before y_start and red after y_end
+            g_lo = prev_k
+            while g_lo > 0 and aspects[g_lo - 1] == "G":
+                g_lo -= 1
+            r_hi = next_k
+            while r_hi + 1 < n and aspects[r_hi + 1] == "R":
+                r_hi += 1
+            req_g_k = max(g_lo, prev_k - max(0, min_green_steps - 1))
+            req_r_k = min(r_hi, next_k + max(0, min_red_steps - 1))
+            events.append((req_g_k, req_r_k))
+
+    if not events:
+        return mask
+
+    if n <= win_steps:
+        mask[0] = True
+        return mask
+
+    for req_g_k, req_r_k in events:
+        # Window [i, i + win_steps - 1] contains [req_g_k, req_r_k] iff req_r_k - win_steps + 1 <= i <= req_g_k
+        i_lo = max(0, req_r_k - win_steps + 1)
+        i_hi = min(n_wins - 1, req_g_k)
+        if i_lo <= i_hi:
+            mask[i_lo : i_hi + 1] = True
+    return mask
+
+
 def select_synchronized_split_window(
     signal_trace: Mapping[str, Any],
     dbn_trace: Mapping[str, Any],
@@ -1826,7 +2204,7 @@ def select_synchronized_split_window(
     aerial_standoff_m: float = 48.0,
     aerial_height_m: float = 35.0,
 ) -> dict[str, Any]:
-    """Pick the best shared `(junction_id, t_start_s)` + lower 34-38 deg angle down the busiest queued arterial."""
+    """Pick the best shared `(junction_id, t_start_s)` + lower 34-38 deg angle with a real G->Y->R cycle."""
     frames_s = list(signal_trace.get("frames") or ())
     frames_d = list(dbn_trace.get("frames") or ())
     sim_times_s = np.array([float(fr["t"]) for fr in frames_s], dtype=np.float64)
@@ -1840,28 +2218,55 @@ def select_synchronized_split_window(
     idx_s = np.clip(np.searchsorted(sim_times_s, t_grid), 0, len(frames_s) - 1)
     idx_d = np.clip(np.searchsorted(sim_times_d, t_grid), 0, len(frames_d) - 1)
 
-    best_score = -1.0
-    best_jid = network.intersections[0].junction_id
-    best_i_start = 0
-    best_t0 = t_common_lo
-    best_peak_t = t_common_lo + 0.5 * clip_duration_s
+    min_green_steps = max(2, int(round(min(1.5, 0.12 * clip_duration_s) / dt)))
+    min_red_steps = max(2, int(round(min(2.0, 0.15 * clip_duration_s) / dt)))
+
+    best_gyr_score = -float("inf")
+    best_gyr_pick: tuple[str, int, float, float, float, int] | None = None
+    best_any_score = -float("inf")
+    best_any_pick: tuple[str, int, float, float, float, int] | None = None
+
+    # Cache per-(junction, approach) G->Y->R masks so we can also lock camera orientation to cycling approaches
+    gyr_masks_by_junc: dict[str, list[tuple[float, int, np.ndarray]]] = {}
 
     for junc in sorted(network.intersections, key=lambda j: j.junction_id):
         jx, jy = float(junc.xy[0]), float(junc.xy[1])
-        scores = np.zeros((t_grid.size,), dtype=np.float64)
+        approaches = _junc_approach_tls_links(junc, network)
+        if not approaches:
+            continue
+        n_app = len(approaches)
+
+        # Per-step junction-wide DBN & signal scores + per-approach queued/moving counts
+        d_scores = np.zeros((t_grid.size,), dtype=np.float64)
+        s_junc_scores = np.zeros((t_grid.size,), dtype=np.float64)
+        app_stopped = np.zeros((n_app, t_grid.size), dtype=np.float64)
+        app_moving = np.zeros((n_app, t_grid.size), dtype=np.float64)
+
         for k in range(t_grid.size):
-            # Signal side: reward visible queuing / red-light waiting + active vehicles near junction
             vehs_s = frames_s[int(idx_s[k])].get("vehicles") or ()
             near_s = 0
             stopped_s = 0
             for v in vehs_s:
-                d = math.hypot(float(v["x"]) - jx, float(v["y"]) - jy)
+                dx = float(v["x"]) - jx
+                dy = float(v["y"]) - jy
+                d = math.hypot(dx, dy)
                 if d <= 62.0:
                     near_s += 1
-                    if float(v.get("v", 0.0)) < 1.5:
+                    spd = float(v.get("v", 0.0))
+                    if spd < 1.5:
                         stopped_s += 1
+                    if d >= 5.0:
+                        vyaw = float(v.get("yaw", 0.0))
+                        to_j_dot = (-dx * math.cos(vyaw) - dy * math.sin(vyaw)) / max(d, 1e-6)
+                        if to_j_dot >= 0.45:
+                            ux_v, uy_v = dx / d, dy / d
+                            best_a = max(range(n_app), key=lambda a_i: ux_v * approaches[a_i][2] + uy_v * approaches[a_i][3])
+                            if ux_v * approaches[best_a][2] + uy_v * approaches[best_a][3] > 0.72:
+                                if spd < 1.8:
+                                    app_stopped[best_a, k] += 1.0
+                                else:
+                                    app_moving[best_a, k] += 1.0
 
-            # DBN side: reward flowing multi-stream weaving near junction
             vehs_d = frames_d[int(idx_d[k])].get("vehicles") or ()
             near_d = 0
             moving_d = 0
@@ -1872,47 +2277,99 @@ def select_synchronized_split_window(
                     if d <= 28.0 and float(v.get("v", 0.0)) >= 3.0:
                         moving_d += 1
 
-            s_term = 0.65 * near_s + 2.0 * stopped_s
-            d_term = 0.85 * near_d + 2.5 * moving_d
-            scores[k] = math.sqrt(max(0.0, s_term) * max(0.0, d_term)) + 0.35 * (s_term + d_term)
+            s_junc_scores[k] = 0.55 * near_s + 1.4 * stopped_s
+            d_scores[k] = 0.85 * near_d + 2.5 * moving_d
 
-        if t_grid.size <= win_steps:
-            tot = float(np.sum(scores))
-            if tot > best_score:
-                best_score = tot
-                best_jid = junc.junction_id
-                best_i_start = 0
-                best_t0 = float(t_grid[0])
-                best_peak_t = float(t_grid[int(np.argmax(scores))])
-        else:
-            csum = np.concatenate([[0.0], np.cumsum(scores)])
-            win_sums = csum[win_steps:] - csum[:-win_steps]
-            start_min = int(np.searchsorted(t_grid, t_common_lo + 8.0))
-            if start_min < win_sums.size - 1:
-                best_i = start_min + int(np.argmax(win_sums[start_min:]))
+        j_masks: list[tuple[float, int, np.ndarray]] = []
+        for a_i, (_, up_az, _, _, link_idx) in enumerate(approaches):
+            aspects = [_tls_aspect_char(frames_s[int(idx_s[k])], junc.junction_id, link_idx) for k in range(t_grid.size)]
+            gyr_mask = _compute_gyr_window_mask(
+                aspects,
+                win_steps,
+                min_green_steps=min_green_steps,
+                min_red_steps=min_red_steps,
+            )
+            j_masks.append((up_az, link_idx, gyr_mask))
+
+            # Reward active foreground approach traffic (both stopped queue AND flowing discharge) + live DBN flow
+            s_term = s_junc_scores + 2.2 * app_stopped[a_i] + 1.1 * app_moving[a_i]
+            scores = np.sqrt(np.maximum(0.0, s_term) * np.maximum(0.0, d_scores)) + 0.35 * (s_term + d_scores)
+
+            if t_grid.size <= win_steps:
+                tot = float(np.sum(scores))
+                best_i = 0
+                pk_t = float(t_grid[int(np.argmax(scores))])
+                if bool(gyr_mask[0]) and tot > best_gyr_score:
+                    best_gyr_score = tot
+                    best_gyr_pick = (junc.junction_id, best_i, float(t_grid[0]), pk_t, up_az, link_idx)
+                if tot > best_any_score:
+                    best_any_score = tot
+                    best_any_pick = (junc.junction_id, best_i, float(t_grid[0]), pk_t, up_az, link_idx)
             else:
-                best_i = int(np.argmax(win_sums))
-            tot = float(win_sums[best_i])
-            if tot > best_score:
-                best_score = tot
-                best_jid = junc.junction_id
-                best_i_start = best_i
-                best_t0 = float(t_grid[best_i])
-                sub = scores[best_i : best_i + win_steps]
-                best_peak_t = float(t_grid[best_i + int(np.argmax(sub))])
+                csum = np.concatenate([[0.0], np.cumsum(scores)])
+                win_sums = csum[win_steps:] - csum[:-win_steps]
+                start_min = int(np.searchsorted(t_grid, t_common_lo + 6.0))
+                if start_min >= win_sums.size:
+                    start_min = 0
 
-    # Solve locked lower-elevation (34-38 deg) angle looking diagonally down the busiest QUEUED arterial!
+                # Best G->Y->R cycling window for this foreground approach
+                valid_gyr = np.nonzero(gyr_mask[start_min:])[0] + start_min
+                if valid_gyr.size == 0:
+                    valid_gyr = np.nonzero(gyr_mask)[0]
+                if valid_gyr.size > 0:
+                    best_i_g = int(valid_gyr[int(np.argmax(win_sums[valid_gyr]))])
+                    tot_g = float(win_sums[best_i_g])
+                    if tot_g > best_gyr_score:
+                        best_gyr_score = tot_g
+                        sub_g = scores[best_i_g : best_i_g + win_steps]
+                        pk_g = float(t_grid[best_i_g + int(np.argmax(sub_g))])
+                        best_gyr_pick = (junc.junction_id, best_i_g, float(t_grid[best_i_g]), pk_g, up_az, link_idx)
+
+                best_i_a = start_min + int(np.argmax(win_sums[start_min:]))
+                tot_a = float(win_sums[best_i_a])
+                if tot_a > best_any_score:
+                    best_any_score = tot_a
+                    sub_a = scores[best_i_a : best_i_a + win_steps]
+                    pk_a = float(t_grid[best_i_a + int(np.argmax(sub_a))])
+                    best_any_pick = (junc.junction_id, best_i_a, float(t_grid[best_i_a]), pk_a, up_az, link_idx)
+
+        gyr_masks_by_junc[junc.junction_id] = j_masks
+
+    # Enforce G -> Y -> R cycle requirement on foreground queued approach whenever any cycling window exists
+    has_gyr = best_gyr_pick is not None
+    if best_gyr_pick is not None:
+        best_jid, best_i_start, best_t0, best_peak_t, queued_up_az, best_link_idx = best_gyr_pick
+        best_score = best_gyr_score
+    elif best_any_pick is not None:
+        if clip_duration_s >= 18.0:
+            any_tls = any(bool(fr.get("tls")) for fr in frames_s)
+            if any_tls:
+                msg = (
+                    f"select_synchronized_split_window: no {clip_duration_s:.1f}s window contains a "
+                    "green->yellow->red phase transition on any foreground approach!"
+                )
+                logger.error(msg)
+                raise RuntimeError(msg)
+        best_jid, best_i_start, best_t0, best_peak_t, queued_up_az, best_link_idx = best_any_pick
+        best_score = best_any_score
+    else:
+        raise ValueError("Unable to select split-screen window: network has no valid intersection approaches.")
+
+    # Solve locked lower-elevation (34-38 deg) angle looking diagonally down the foreground cycling approach!
     j_sel = network.junctions[best_jid]
     fx, fy = float(j_sel.xy[0]), float(j_sel.xy[1])
-    s_i0 = int(idx_s[min(best_i_start, idx_s.size - 1)])
-    s_i1 = int(idx_s[min(best_i_start + win_steps - 1, idx_s.size - 1)]) + 1
-    queued_up_az, _ = _find_busiest_incoming_approach(frames_s, j_sel, network, s_i0, s_i1, weight_stopped=True)
-    all_up_azs = []
-    for lid in sorted(j_sel.incoming_lane_ids):
-        ln = network.lanes.get(lid)
-        if ln is not None and ln.path.xy.shape[0] >= 2:
-            y_in = float(ln.path.yaw[-1])
-            all_up_azs.append(math.atan2(-math.sin(y_in), -math.cos(y_in)))
+
+    # Only permit alternative approach corridors that ALSO undergo a G->Y->R transition in [best_t0, best_t0 + clip_duration_s]
+    win_idx_clamped = min(best_i_start, max(0, len(t_grid) - win_steps))
+    if has_gyr:
+        cycling_up_azs = [
+            az
+            for az, _, g_mask in gyr_masks_by_junc.get(best_jid, ())
+            if win_idx_clamped < g_mask.size and bool(g_mask[win_idx_clamped])
+        ]
+        all_up_azs = cycling_up_azs if cycling_up_azs else [queued_up_az]
+    else:
+        all_up_azs = [queued_up_az]
 
     buildings = list(city_scene.get("buildings") or ())
     split_standoff = 47.0
@@ -1946,6 +2403,8 @@ def select_synchronized_split_window(
         "split_height_m": float(split_height),
         "split_elevation_deg": round(math.degrees(math.atan2(split_height - 1.0, split_standoff)), 2),
         "split_occluded_rays": int(split_occ),
+        "foreground_tls_link_index": int(best_link_idx),
+        "foreground_approach_has_gyr": bool(has_gyr),
         "recommended_window": {
             "t_start_s": round(best_t0, 4),
             "t_end_s": round(min(t_common_hi, best_t0 + clip_duration_s), 4),
@@ -1971,7 +2430,7 @@ class NextGenBlenderExportConfig:
     camera_mode: str = "approach"  # "approach" | "corridor" | "split" | "aerial"
     include_dbn_arcs: bool = True
     min_dbn_omega: float = 0.25
-    max_dbn_arcs_per_frame: int = 24
+    max_dbn_arcs_per_frame: int | None = None
     dbn_arc_radius_m: float | None = None
     is_signal_free: bool | None = None
     is_av_fleet: bool = True
@@ -1980,6 +2439,63 @@ class NextGenBlenderExportConfig:
     aerial_height_m: float = 38.0
     camera_azimuth_override_rad: float | None = None
     policy_name: str = "neural_dbn_meu"
+
+
+def _active_camera_xyz_for_frame(
+    hero_focus: Mapping[str, Any],
+    cam_mode: str,
+    frame_idx: int,
+    frame_count: int,
+    fps: int,
+) -> tuple[float, float, float]:
+    """Compute world-space 3D active hero camera pose at `frame_idx` matching `blender_render._setup_camera_rig`."""
+    center_xy = hero_focus.get("center_xy") or [0.0, 0.0]
+    fx, fy = float(center_xy[0]), float(center_xy[1])
+    u = float(frame_idx) / float(max(1, frame_count - 1))
+    u_sm = u * u * (3.0 - 2.0 * u)
+    clip_dur_s = float(frame_count) / float(max(1, fps))
+
+    if cam_mode == "corridor":
+        cor_start = hero_focus.get("corridor_pan_start_xy") or hero_focus.get("corridor_center_xy") or [fx, fy]
+        cor_end = hero_focus.get("corridor_pan_end_xy") or hero_focus.get("corridor_center_xy") or [fx, fy]
+        tx = float(cor_start[0]) + u_sm * (float(cor_end[0]) - float(cor_start[0]))
+        ty = float(cor_start[1]) + u_sm * (float(cor_end[1]) - float(cor_start[1]))
+        base_az = float(hero_focus.get("corridor_azimuth_rad", hero_focus.get("aerial_azimuth_rad", 0.7854)))
+        raw_sw = float(hero_focus.get("corridor_sweep_deg", 10.0))
+        eff_sw = math.radians(raw_sw if clip_dur_s >= 18.0 else max(5.0, raw_sw * (clip_dur_s / 24.0)))
+        az = base_az + (-0.5 * eff_sw + eff_sw * u_sm)
+        rad = float(hero_focus.get("corridor_standoff_m", 118.0)) - 3.5 * math.sin(math.pi * u)
+        cz = float(hero_focus.get("corridor_height_m", 56.0)) - 1.8 * math.sin(math.pi * u)
+        return (tx + rad * math.cos(az), ty + rad * math.sin(az), cz)
+
+    if cam_mode == "split":
+        sp_tgt = hero_focus.get("split_target_xy") or hero_focus.get("approach_target_xy") or [fx, fy]
+        tx, ty = float(sp_tgt[0]), float(sp_tgt[1])
+        base_az = float(hero_focus.get("split_azimuth_rad", hero_focus.get("aerial_azimuth_rad", 0.7854)))
+        lock_rad = math.radians(1.6)
+        az = base_az + (-0.5 * lock_rad + lock_rad * u_sm)
+        rad = float(hero_focus.get("split_standoff_m", 47.0))
+        cz = float(hero_focus.get("split_height_m", 34.5))
+        return (tx + rad * math.cos(az), ty + rad * math.sin(az), cz)
+
+    if cam_mode == "approach":
+        app_tgt = hero_focus.get("approach_target_xy") or [fx, fy]
+        tx0, ty0 = float(app_tgt[0]), float(app_tgt[1])
+        blend_t = 0.25 * math.sin(math.pi * u)
+        tx = tx0 + blend_t * (fx - tx0)
+        ty = ty0 + blend_t * (fy - ty0)
+        base_az = float(hero_focus.get("approach_azimuth_rad", hero_focus.get("aerial_azimuth_rad", 0.7854)))
+        raw_sw = float(hero_focus.get("orbit_sweep_deg", 20.0))
+        eff_sw = math.radians(raw_sw if clip_dur_s >= 18.0 else max(9.0, raw_sw * (clip_dur_s / 24.0)))
+        az = base_az + (-0.5 * eff_sw + eff_sw * u_sm)
+        rad = float(hero_focus.get("approach_standoff_m", 45.5)) - 2.2 * math.sin(math.pi * u)
+        cz = float(hero_focus.get("approach_height_m", 32.5)) - 1.1 * math.sin(math.pi * u)
+        return (tx + rad * math.cos(az), ty + rad * math.sin(az), cz)
+
+    base_az = float(hero_focus.get("aerial_azimuth_rad", hero_focus.get("best_corner_azimuth_rad", 0.7854)))
+    rad = float(hero_focus.get("aerial_standoff_m", 46.0))
+    cz = float(hero_focus.get("aerial_height_m", 38.0))
+    return (fx + rad * math.cos(base_az), fy + rad * math.sin(base_az), cz)
 
 
 def compute_live_trace_hud_timeline(
@@ -2406,15 +2922,32 @@ def export_nextgen_blender_package(
     focus_cx, focus_cy = float(hero_focus["center_xy"][0]), float(hero_focus["center_xy"][1])
     focus_junc_obj = network.junctions.get(str(hero_focus.get("junction_id", "")))
     focus_j_rad = float(focus_junc_obj.radius_m) if focus_junc_obj is not None else 9.0
-    default_arc_r = 33.0 if focus_j_rad <= 12.0 else max(33.0, 2.8 * focus_j_rad)
-    max_arc_span = 27.0 if focus_j_rad <= 12.0 else max(27.0, 2.2 * focus_j_rad)
+    focus_edge_lanes: dict[str, int] = {}
+    if focus_junc_obj is not None:
+        for lid in (*focus_junc_obj.incoming_lane_ids, *focus_junc_obj.outgoing_lane_ids):
+            ln_f = network.lanes.get(lid)
+            if ln_f is not None:
+                focus_edge_lanes[ln_f.edge_id] = focus_edge_lanes.get(ln_f.edge_id, 0) + 1
+    is_dense_multilane = (focus_j_rad > 12.0) or (max(focus_edge_lanes.values(), default=1) > 1)
+    default_arc_r = 33.0 if not is_dense_multilane else max(33.0, 2.2 * focus_j_rad)
+    # Strictly cap arc span <= 25.0 m so multi-lane junctions show crisp core conflicts instead of long spaghetti
+    max_arc_span = 25.0
     arc_radius_m = (
         float(config.dbn_arc_radius_m)
         if config.dbn_arc_radius_m is not None
         else (185.0 if cam_mode == "corridor" else default_arc_r)
     )
-    max_arcs_cap = max(int(config.max_dbn_arcs_per_frame), 36 if cam_mode == "corridor" else int(config.max_dbn_arcs_per_frame))
-    max_follow_cap = 6 if cam_mode == "corridor" else 3
+    if config.max_dbn_arcs_per_frame is not None:
+        max_arcs_cap = int(config.max_dbn_arcs_per_frame)
+    elif cam_mode == "split":
+        max_arcs_cap = 5
+    elif cam_mode == "corridor":
+        max_arcs_cap = 24
+    elif is_dense_multilane:
+        max_arcs_cap = 6
+    else:
+        max_arcs_cap = 12
+    max_follow_cap = 0 if (is_dense_multilane or cam_mode == "split") else (6 if cam_mode == "corridor" else 2)
 
     if config.include_dbn_arcs and dbn_snapshots:
         snap_times = np.array([float(sn["t"]) for sn in dbn_snapshots], dtype=np.float64)
@@ -2427,6 +2960,7 @@ def export_nextgen_blender_package(
                 dbn_arcs_by_frame.append({"frame_idx": f_idx, "t": round(t_val, 5), "arcs": []})
                 continue
 
+            cam_xyz = _active_camera_xyz_for_frame(hero_focus, cam_mode, f_idx, n_render_frames, fps)
             snap = dbn_snapshots[s_idx]
             raw_edges: list[dict[str, Any]] = []
             for jid_s, j_snap in (snap.get("junctions") or {}).items():
@@ -2468,15 +3002,6 @@ def export_nextgen_blender_package(
                 if not _sightline_clear_of_buildings((p_src[0], p_src[1]), (p_dst[0], p_dst[1]), buildings):
                     continue
 
-                p_ov = float(edge.get("p_overlap", 0.0))
-                if etype == "PEDESTRIAN":
-                    color_heat = max(0.85, min(1.0, 0.70 + 0.30 * p_ov))
-                elif etype == "CONFLICT":
-                    color_heat = max(0.35, min(1.0, 0.30 + 0.70 * p_ov))
-                else:
-                    color_heat = min(0.25, 0.25 * p_ov)
-                    follow_count += 1
-
                 # Graceful low parabolic arch (prevents steep vertical projection spikes from 34 deg drone angle!)
                 apex_z = max(p_src[2], p_dst[2]) + min(2.35, max(0.85, 0.085 * span))
                 c1 = [
@@ -2489,6 +3014,28 @@ def export_nextgen_blender_package(
                     round(p_src[1] + 0.72 * (p_dst[1] - p_src[1]), 3),
                     round(apex_z, 3),
                 ]
+                # Exact 3D cubic Bezier midpoint & camera-ray occlusion guard: reject any arc visually behind buildings!
+                p_mid = (
+                    0.125 * p_src[0] + 0.375 * c1[0] + 0.375 * c2[0] + 0.125 * p_dst[0],
+                    0.125 * p_src[1] + 0.375 * c1[1] + 0.375 * c2[1] + 0.125 * p_dst[1],
+                    0.125 * p_src[2] + 0.375 * c1[2] + 0.375 * c2[2] + 0.125 * p_dst[2],
+                )
+                if not (
+                    _ray_3d_clear_of_buildings(cam_xyz, p_src, buildings, clearance_z_m=0.5)
+                    and _ray_3d_clear_of_buildings(cam_xyz, p_mid, buildings, clearance_z_m=0.5)
+                    and _ray_3d_clear_of_buildings(cam_xyz, p_dst, buildings, clearance_z_m=0.5)
+                ):
+                    continue
+
+                p_ov = float(edge.get("p_overlap", 0.0))
+                if etype == "PEDESTRIAN":
+                    color_heat = max(0.85, min(1.0, 0.70 + 0.30 * p_ov))
+                elif etype == "CONFLICT":
+                    color_heat = max(0.35, min(1.0, 0.30 + 0.70 * p_ov))
+                else:
+                    color_heat = min(0.25, 0.25 * p_ov)
+                    follow_count += 1
+
                 frame_arcs.append(
                     {
                         "src": src_id,
@@ -2669,7 +3216,7 @@ def overlay_single_view_hud_image(
     f_stat_val = _load_clean_font(max(18, int(round(25 * sf))), mono=True)
     f_stat_lbl = _load_clean_font(max(13, int(round(16 * sf))), bold=True)
     f_badge = _load_clean_font(max(17, int(round(22 * sf))), bold=True)
-    f_tiny = _load_clean_font(max(13, int(round(16 * sf))), mono=True)
+    f_tiny = _load_clean_font(max(14, int(round(17 * sf))), mono=True)
 
     # --- Top Bar: Sleek translucent dark-glass header ---
     top_h = int(round(88 * sf))
@@ -2723,13 +3270,13 @@ def overlay_single_view_hud_image(
         ("CLEARED", f"{cleared_v:2d}/{total_v}", (246, 250, 255, 250)),
         ("LIVE NONSTOP", f"{ns_pct:4.0f}%", (72, 232, 178, 250) if ns_pct >= 75.0 else (250, 194, 84, 250)),
         ("LIVE SPEED", f"{spd_mps:4.1f} m/s", (130, 220, 255, 250)),
-        ("AVG DELAY (EP)", f"{ep_delay:4.1f}s", (246, 250, 255, 250)),
+        ("EP DELAY", f"{ep_delay:4.1f}s", (246, 250, 255, 250)),
     ]
     if has_peds:
         ped_w = float(hud_frame.get("live_ped_mean_wait_s", 0.0))
         ped_c = int(hud_frame.get("ped_cleared", 0))
         ped_t = int(hud_frame.get("ped_total", 0))
-        stat_items.append(("PED WAIT", f"{ped_w:4.2f}s", (255, 168, 96, 250)))
+        stat_items.append(("LIVE PED WAIT", f"{ped_w:4.2f}s", (255, 168, 96, 250)))
         stat_items.append(("PEDS", f"{ped_c:2d}/{ped_t}", (255, 198, 146, 250)))
 
     cur_x = bot_box[0] + int(round(26 * sf))
@@ -2744,12 +3291,12 @@ def overlay_single_view_hud_image(
         vw_s, _ = _text_size(dr, val, f_stat_val)
         cur_x += max(lw_s, vw_s) + gap_stat
 
-    # Right side of bottom bar: optional sleek DBN arc color key + trace SHA-256 tag
+    # Right side of bottom bar: optional sleek DBN arc color key + high-contrast trace SHA-256 tag
     rx_end = bot_box[2] - int(round(22 * sf))
     if trace_sha256:
         sha_txt = f"sha {trace_sha256[:8]}"
         sw_t, sh_t = _text_size(dr, sha_txt, f_tiny)
-        dr.text((rx_end - sw_t, bot_box[3] - sh_t - int(round(11 * sf))), sha_txt, font=f_tiny, fill=(138, 154, 178, 200))
+        dr.text((rx_end - sw_t, bot_box[3] - sh_t - int(round(10 * sf))), sha_txt, font=f_tiny, fill=(216, 230, 248, 245))
         if show_dbn_legend:
             leg_y = bot_box[1] + int(round(11 * sf))
             leg_items = (
@@ -2844,10 +3391,10 @@ def compose_split_screen_image(
 
     sf = full_h / 720.0
     font_main = _load_clean_font(max(20, int(round(30 * sf))), bold=True)
-    font_sub = _load_clean_font(max(16, int(round(21 * sf))), mono=True)
+    font_sub = _load_clean_font(max(15, int(round(19 * sf))), mono=True)
     font_clk = _load_clean_font(max(20, int(round(28 * sf))), mono=True)
     font_badge = _load_clean_font(max(15, int(round(19 * sf))), bold=True)
-    font_tiny = _load_clean_font(max(13, int(round(15 * sf))), mono=True)
+    font_tiny = _load_clean_font(max(14, int(round(16 * sf))), mono=True)
 
     pad_x = int(round(20 * sf))
     pad_y = int(round(20 * sf))
@@ -2899,8 +3446,8 @@ def compose_split_screen_image(
             ns = 100.0 * float(hud_fr.get("live_nonstop_rate", 1.0))
             spd = float(hud_fr.get("live_mean_speed_mps", 0.0))
             ep_d = float(hud_fr.get("episode_mean_delay_s", 0.0))
-            live_line = f"Cleared {cl:2d}/{tot} · Nonstop {ns:3.0f}% · {spd:4.1f} m/s · Ep Delay {ep_d:.1f}s"
-            draw_2x.text((tx, pad_y + int(round(54 * sf))), live_line, font=font_sub, fill=(216, 230, 248, 242))
+            live_line = f"Cleared {cl:2d}/{tot} · Live Nonstop {ns:3.0f}% · {spd:4.1f} m/s · Ep Delay {ep_d:.1f}s"
+            draw_2x.text((tx, pad_y + int(round(56 * sf))), live_line, font=font_sub, fill=(216, 230, 248, 242))
 
             # Compact live collisions pill in top-right of panel card
             nc = int(hud_fr.get("live_total_collisions", 0))
@@ -2915,9 +3462,9 @@ def compose_split_screen_image(
             draw_2x.rounded_rectangle((cb_x0, cb_y0, cb_x1, cb_y1), radius=int(round(9 * sf)), fill=c_bg)
             draw_2x.text((cb_x0 + bp_x, cb_y0 + bp_y - int(round(2 * sf))), c_txt, font=font_badge, fill=(252, 255, 253, 255))
         elif sub_txt:
-            draw_2x.text((tx, pad_y + int(round(54 * sf))), sub_txt, font=font_sub, fill=(216, 230, 248, 238))
+            draw_2x.text((tx, pad_y + int(round(56 * sf))), sub_txt, font=font_sub, fill=(216, 230, 248, 238))
 
-        # Subtle bottom trace-SHA authenticity badge
+        # High-contrast bottom trace-SHA authenticity badge
         if sha_s:
             sh_txt = f"trace {sha_s[:8]}"
             sw, sh = _text_size(draw_2x, sh_txt, font_tiny)
@@ -2927,11 +3474,11 @@ def compose_split_screen_image(
                 draw_2x,
                 (bx_sh - int(round(10 * sf)), by_sh - int(round(6 * sf)), bx_sh + sw + int(round(10 * sf)), by_sh + sh + int(round(8 * sf))),
                 radius=int(round(8 * sf)),
-                fill=(10, 14, 22, 162),
-                outline=(255, 255, 255, 34),
+                fill=(10, 14, 22, 200),
+                outline=(255, 255, 255, 64),
                 width=1,
             )
-            draw_2x.text((bx_sh, by_sh), sh_txt, font=font_tiny, fill=(182, 198, 220, 220))
+            draw_2x.text((bx_sh, by_sh), sh_txt, font=font_tiny, fill=(220, 234, 250, 245))
 
     # Synchronized centered simulation clock pill straddling the center seam!
     if hud_left is not None and hud_right is not None:
