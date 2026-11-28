@@ -845,3 +845,100 @@ def test_m1_5_sumo_maps_zero_friction_and_jerk_violations() -> None:
     assert tested >= 1
 
 
+# =============================================================================
+# 9. v2.2 Canonical Physics Helpers & Extended Swept-OBB Conflict Zones
+# =============================================================================
+
+
+def test_v22_canonical_jerk_stopping_distance_and_vcap_profile() -> None:
+    """Verify canonical jerk_stopping_distance (scalar/array parity + fail-loud) & polyline vcap cache."""
+    from nextgen.env.geometry import (
+        compute_movement_conflict_zone,
+        compute_polyline_vcap_profile,
+        jerk_stopping_distance,
+    )
+
+    # 1. Exact scalar/vector parity across diverse initial states
+    vs = np.array([0.0, 4.0, 10.0, 13.89, 13.89, 8.5], dtype=np.float64)
+    a0s = np.array([0.0, 2.5, 0.0, 2.8, -5.5, -2.0], dtype=np.float64)
+    vec_d = jerk_stopping_distance(vs, a0s, -5.5, 4.0)
+    assert isinstance(vec_d, np.ndarray) and vec_d.shape == vs.shape
+    for k in range(vs.size):
+        sc_d = jerk_stopping_distance(float(vs[k]), float(a0s[k]), -5.5, 4.0)
+        assert isinstance(sc_d, float)
+        assert abs(sc_d - float(vec_d[k])) < 1e-12
+
+    # Zero speed -> 0 stopping distance; braking already (a0 = a_min) stops shorter than accelerating (a0 > 0)
+    assert jerk_stopping_distance(0.0, 0.0, -5.5, 4.0) == 0.0
+    d_already_braking = jerk_stopping_distance(12.0, -5.5, -5.5, 4.0)
+    d_accelerating = jerk_stopping_distance(12.0, 2.5, -5.5, 4.0)
+    assert d_already_braking < d_accelerating
+    assert abs(d_already_braking - (12.0 ** 2) / (2.0 * 5.5)) < 1e-9
+
+    # Fail-loud on invalid kinematics
+    with pytest.raises(ValueError):
+        jerk_stopping_distance(10.0, 0.0, 0.0, 4.0)
+    with pytest.raises(ValueError):
+        jerk_stopping_distance(-1.0, 0.0, -5.5, 4.0)
+
+    # 2. Polyline vcap profile: respects speed limit, drops on tight curve, isolates cache keys
+    straight = PolylinePath.from_points([(0.0, 0.0), (40.0, 0.0)], resample_ds=0.5, smooth=False)
+    curved = PolylinePath.from_points(
+        cubic_bezier_polyline((0.0, 0.0), (1.0, 0.0), (8.0, 8.0), (0.0, 1.0), n_samples=41),
+        resample_ds=0.25,
+        smooth=False,
+    )
+    vc_str = compute_polyline_vcap_profile(straight, v_limit_mps=11.0, a_curve_brk_mps2=3.0, mu_lat=0.65)
+    assert float(vc_str.max()) <= 11.0 + 1e-9
+    assert float(vc_str.min()) >= 11.0 - 1e-6
+
+    vc_curv = compute_polyline_vcap_profile(curved, v_limit_mps=13.89, a_curve_brk_mps2=3.0, mu_lat=0.65)
+    vc_curv_tight = compute_polyline_vcap_profile(
+        curved, v_limit_mps=13.89, a_curve_brk_mps2=3.0, mu_lat=0.65, lat_mu_fraction=0.40
+    )
+    assert float(vc_curv.min()) < 10.0
+    assert float(vc_curv_tight.min()) < float(vc_curv.min()) - 1.0
+
+    # 3. Extended ±L/2 swept-OBB conflict zone captures 0.2 m OSM short-stub overlaps & avoids parallel false positives
+    stub_from = PolylinePath.from_points([(-30.0, 0.0), (0.0, 0.0)], resample_ds=0.5, smooth=False)
+    stub_to_a = PolylinePath.from_points([(0.2, 0.0), (30.0, 0.0)], resample_ds=0.5, smooth=False)
+    stub_to_b = PolylinePath.from_points([(0.2, 0.1), (20.0, 8.0)], resample_ds=0.5, smooth=False)
+    stub_mov_a = PolylinePath.from_points([(0.0, 0.0), (0.2, 0.0)], resample_ds=0.1, smooth=False)
+    stub_mov_b = PolylinePath.from_points([(0.0, 0.0), (0.2, 0.1)], resample_ds=0.1, smooth=False)
+    cz_stub = compute_movement_conflict_zone(
+        "stub_a",
+        stub_mov_a,
+        "stub_b",
+        stub_mov_b,
+        conflict_type="diverging",
+        from_path_a=stub_from,
+        to_path_a=stub_to_a,
+        from_path_b=stub_from,
+        to_path_b=stub_to_b,
+    )
+    assert cz_stub is not None
+    assert cz_stub.s_enter_a < 0.0 and cz_stub.s_exit_a > stub_mov_a.total_length
+    assert cz_stub.s_enter_b < 0.0 and cz_stub.s_exit_b > stub_mov_b.total_length
+
+    # Parallel lanes separated by 3.5 m (> vehicle width 1.85 m) MUST produce zero false-positive conflict
+    par_from_a = PolylinePath.from_points([(-30.0, 0.0), (0.0, 0.0)], resample_ds=0.5, smooth=False)
+    par_to_a = PolylinePath.from_points([(12.0, 0.0), (40.0, 0.0)], resample_ds=0.5, smooth=False)
+    par_mov_a = PolylinePath.from_points([(0.0, 0.0), (12.0, 0.0)], resample_ds=0.25, smooth=False)
+    par_from_b = PolylinePath.from_points([(-30.0, 3.5), (0.0, 3.5)], resample_ds=0.5, smooth=False)
+    par_to_b = PolylinePath.from_points([(12.0, 3.5), (40.0, 3.5)], resample_ds=0.5, smooth=False)
+    par_mov_b = PolylinePath.from_points([(0.0, 3.5), (12.0, 3.5)], resample_ds=0.25, smooth=False)
+    cz_par = compute_movement_conflict_zone(
+        "par_a",
+        par_mov_a,
+        "par_b",
+        par_mov_b,
+        conflict_type="crossing",
+        from_path_a=par_from_a,
+        to_path_a=par_to_a,
+        from_path_b=par_from_b,
+        to_path_b=par_to_b,
+    )
+    assert cz_par is None
+
+
+

@@ -20,7 +20,9 @@ Architecture (`NeuralDBNUpdater`, ~145K parameters):
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import logging
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -36,6 +38,7 @@ from nextgen.dbn.cpd import (
 )
 from nextgen.dbn.graph import (
     CandidateGraph,
+    DBN_GRAPH_SCHEMA_VERSION,
     EDGE_FEAT_DIM,
     NODE_FEAT_DIM,
     N_TIME_BINS,
@@ -45,7 +48,11 @@ from nextgen.dbn.graph import (
     orient_candidate_graph,
 )
 from nextgen.env.network import RoadNetwork
+from nextgen.env.pedestrians import PedestrianV2XState
 from nextgen.env.simulator import VehicleV2VState
+
+logger = logging.getLogger(__name__)
+DBN_CHECKPOINT_SCHEMA_VERSION: str = DBN_GRAPH_SCHEMA_VERSION
 
 
 # =============================================================================
@@ -133,20 +140,30 @@ class EdgeAwareGATLayer(nn.Module):
 
 
 class NeuralDBNUpdater(nn.Module):
-    """Compact permutation-equivariant neural network updating explicit DBN structure & CPDs."""
+    """Compact permutation-equivariant neural network updating explicit DBN structure & CPDs (v2.2)."""
 
     def __init__(
         self,
         d_model: int = 64,
         n_heads: int = 4,
         pair_hidden: int = 48,
-        priority_residual_bound: float = 0.85,
+        priority_residual_bound: float = 3.0,
+        node_feat_dim: int = NODE_FEAT_DIM,
+        edge_feat_dim: int = EDGE_FEAT_DIM,
     ) -> None:
         super().__init__()
+        if int(node_feat_dim) != NODE_FEAT_DIM or int(edge_feat_dim) != EDGE_FEAT_DIM:
+            raise ValueError(
+                f"NeuralDBNUpdater ({DBN_CHECKPOINT_SCHEMA_VERSION}) requires "
+                f"node_feat_dim={NODE_FEAT_DIM}, edge_feat_dim={EDGE_FEAT_DIM}; "
+                f"got node_feat_dim={node_feat_dim}, edge_feat_dim={edge_feat_dim}."
+            )
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.pair_hidden = int(pair_hidden)
         self.priority_residual_bound = float(priority_residual_bound)
+        self.node_feat_dim = int(node_feat_dim)
+        self.edge_feat_dim = int(edge_feat_dim)
 
         # 1. Ego node encoder & causal GRUCell
         self.node_encoder = nn.Sequential(
@@ -241,14 +258,44 @@ class NeuralDBNUpdater(nn.Module):
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def config_dict(self) -> dict[str, int | float]:
+    def config_dict(self) -> dict[str, int | float | str]:
         return {
+            "schema_version": DBN_CHECKPOINT_SCHEMA_VERSION,
+            "node_feat_dim": self.node_feat_dim,
+            "edge_feat_dim": self.edge_feat_dim,
             "d_model": self.d_model,
             "n_heads": self.n_heads,
             "pair_hidden": self.pair_hidden,
             "priority_residual_bound": self.priority_residual_bound,
             "num_parameters": self.num_parameters,
         }
+
+    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):  # type: ignore[override]
+        """Fail loudly with structured diagnostics on incompatible v2.0/v2.1 checkpoint dimensions."""
+        if not strict:
+            raise ValueError("NeuralDBNUpdater.load_state_dict forbids strict=False (zero silent partial loads).")
+        w_node = state_dict.get("node_encoder.0.weight")
+        w_edge = state_dict.get("edge_encoder.0.weight")
+        expected_node = (self.d_model, self.node_feat_dim)
+        expected_edge = (self.d_model, self.edge_feat_dim + 1)
+        if w_node is None or tuple(w_node.shape) != expected_node:
+            got = None if w_node is None else tuple(w_node.shape)
+            msg = (
+                f"Incompatible NeuralDBNUpdater checkpoint ({DBN_CHECKPOINT_SCHEMA_VERSION} required): "
+                f"node_encoder.0.weight expected shape {expected_node}, got {got}. "
+                "Legacy v2.0/v2.1 checkpoints cannot be loaded silently; train a v2.2 checkpoint."
+            )
+            logger.error(msg)
+            raise ValueError(msg)
+        if w_edge is None or tuple(w_edge.shape) != expected_edge:
+            got = None if w_edge is None else tuple(w_edge.shape)
+            msg = (
+                f"Incompatible NeuralDBNUpdater checkpoint ({DBN_CHECKPOINT_SCHEMA_VERSION} required): "
+                f"edge_encoder.0.weight expected shape {expected_edge}, got {got}."
+            )
+            logger.error(msg)
+            raise ValueError(msg)
+        return super().load_state_dict(state_dict, strict=True, assign=assign)
 
     def _device_dtype(self) -> tuple[torch.device, torch.dtype]:
         p = next(self.parameters())
@@ -376,10 +423,10 @@ class NeuralDBNUpdater(nn.Module):
         z_t = self.gat1(h_t, bidir_src, bidir_dst, bidir_emb)
         z_t = self.gat2(z_t, bidir_src, bidir_dst, bidir_emb)
 
-        # 4. Priority prediction (kinematic urgency anchor + bounded learned residual) & strict DAG orientation
-        eta_anchor = -torch.as_tensor(cand.free_conflict_eta, dtype=dtype, device=device).clamp(-2.0, 20.0)
+        # 4. Priority prediction (monotonic progress/waiting-age anchor + bounded learned residual) & strict DAG orientation
+        anchor = torch.as_tensor(cand.priority_anchor, dtype=dtype, device=device)
         pi_res = self.priority_residual_bound * torch.tanh(self.priority_head(z_t).squeeze(-1))
-        raw_priority = eta_anchor + pi_res
+        raw_priority = anchor + pi_res
 
         graph, eff_pi_finite, eff_pi_with_inf = orient_candidate_graph(
             cand, raw_priority, verify_dag=verify_dag
@@ -459,7 +506,7 @@ class NeuralDBNUpdater(nn.Module):
         cache: DBNBeliefCache,
         *,
         timestamp: float = 0.0,
-        pedestrians_by_junction: Mapping[str, Sequence[PedestrianV2VState]] | None = None,
+        pedestrians_by_junction: Mapping[str, Sequence[PedestrianV2XState | PedestrianV2VState]] | None = None,
         r_comm_m: float = R_COMM_DEFAULT_M,
         ablation: AblationMode = "none",
         ablation_seed: int = 0,
@@ -472,7 +519,14 @@ class NeuralDBNUpdater(nn.Module):
         for jid in sorted(neighborhoods.keys()):
             vehs = neighborhoods[jid]
             peds = ped_map.get(jid, ())
-            cand = extract_candidate_graph(jid, vehs, network, pedestrians=peds, r_comm_m=r_comm_m)
+            cand = extract_candidate_graph(
+                jid,
+                vehs,
+                network,
+                pedestrians=peds,
+                r_comm_m=r_comm_m,
+                waiting_age_by_vid=cache.waiting_age_s,
+            )
             results[jid] = self.forward_junction(
                 cand,
                 cache,
@@ -581,8 +635,8 @@ class UnlearnedPriorDBN:
             dim=0,
         )
 
-        # Pure kinematic urgency priority (zero learned residual)
-        raw_priority = -torch.as_tensor(cand.free_conflict_eta, dtype=dtype, device=device).clamp(-2.0, 20.0)
+        # Pure monotonic progress/waiting-age priority anchor (zero learned residual)
+        raw_priority = torch.as_tensor(cand.priority_anchor, dtype=dtype, device=device)
         graph, eff_pi_finite, eff_pi_with_inf = orient_candidate_graph(cand, raw_priority, verify_dag=verify_dag)
 
         # Fixed sticky temporal CPDs & unlearned kinematic obs likelihoods

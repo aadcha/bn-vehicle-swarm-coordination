@@ -153,13 +153,15 @@ class IntersectionDBNPosteriors:
 
 @dataclass
 class DBNBeliefCache:
-    """Strictly causal temporal belief & neural hidden state cache keyed by entity ID."""
+    """Strictly causal temporal belief, waiting-age & neural hidden state cache keyed by entity ID."""
 
     prev_b_A: dict[str, torch.Tensor] = field(default_factory=dict)
     prev_b_T: dict[str, torch.Tensor] = field(default_factory=dict)
     prev_edge_prob: dict[tuple[str, str], torch.Tensor] = field(default_factory=dict)
     prev_hidden: dict[str, torch.Tensor] = field(default_factory=dict)
     prev_junction: dict[str, str] = field(default_factory=dict)
+    waiting_age_s: dict[str, float] = field(default_factory=dict)
+    last_wait_ts: dict[str, float] = field(default_factory=dict)
 
     def reset(self) -> None:
         self.prev_b_A.clear()
@@ -167,6 +169,8 @@ class DBNBeliefCache:
         self.prev_edge_prob.clear()
         self.prev_hidden.clear()
         self.prev_junction.clear()
+        self.waiting_age_s.clear()
+        self.last_wait_ts.clear()
 
     def detach(self) -> None:
         """Detach all cached tensors in-place for clean truncated BPTT boundaries."""
@@ -175,12 +179,31 @@ class DBNBeliefCache:
         self.prev_edge_prob = {k: v.detach() for k, v in self.prev_edge_prob.items()}
         self.prev_hidden = {k: v.detach() for k, v in self.prev_hidden.items()}
 
+    def update_waiting_ages(self, v2v_states: dict[str, Any] | Any, timestamp: float) -> dict[str, float]:
+        """Strictly causal per-vehicle waiting-age tracker for non-starving priority anchoring."""
+        t_now = float(timestamp)
+        for vid, st in v2v_states.items():
+            t_prev = self.last_wait_ts.get(vid)
+            dt = max(0.0, t_now - t_prev) if t_prev is not None else 0.0
+            self.last_wait_ts[vid] = t_now
+            v_nom = max(2.0, min(float(st.v_max), float(st.speed_limit)))
+            d_junc = float(st.dist_to_junction)
+            if math.isfinite(d_junc) and -2.0 <= d_junc <= 35.0 and float(st.v) < 0.35 * v_nom:
+                self.waiting_age_s[vid] = self.waiting_age_s.get(vid, 0.0) + dt
+            elif float(st.v) > 0.65 * v_nom or not math.isfinite(d_junc) or d_junc < -4.0:
+                self.waiting_age_s[vid] = 0.0
+            else:
+                self.waiting_age_s.setdefault(vid, 0.0)
+        return self.waiting_age_s
+
     def prune(self, active_ids: set[str]) -> None:
         """Drop departed vehicles/edges so long multi-intersection episodes stay O(active)."""
         self.prev_b_A = {k: v for k, v in self.prev_b_A.items() if k in active_ids}
         self.prev_b_T = {k: v for k, v in self.prev_b_T.items() if k in active_ids}
         self.prev_hidden = {k: v for k, v in self.prev_hidden.items() if k in active_ids}
         self.prev_junction = {k: v for k, v in self.prev_junction.items() if k in active_ids}
+        self.waiting_age_s = {k: v for k, v in self.waiting_age_s.items() if k in active_ids}
+        self.last_wait_ts = {k: v for k, v in self.last_wait_ts.items() if k in active_ids}
         self.prev_edge_prob = {
             k: v for k, v in self.prev_edge_prob.items() if k[0] in active_ids and k[1] in active_ids
         }
