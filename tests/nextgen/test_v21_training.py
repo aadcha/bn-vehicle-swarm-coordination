@@ -216,6 +216,15 @@ def test_ir2_strict_disjointness_with_v22_topologies_plans_and_mappo_credit() ->
     assert rms.std > 10.0
 
 
+def test_train_dbn_reuse_dataset_fails_loudly_on_missing_manifest(tmp_path: Path) -> None:
+    """Zero-fallbacks gate: `train_dbn --reuse-dataset` MUST fail loudly when manifest.json is missing."""
+    from nextgen.train.train_dbn import main as train_dbn_main
+
+    with pytest.raises(FileNotFoundError, match="manifest"):
+        train_dbn_main(["--dataset-dir", str(tmp_path), "--reuse-dataset"])
+    assert list(tmp_path.iterdir()) == []
+
+
 # =============================================================================
 # 3. V2.2 Checkpoints: weights_only=True, SHA-256, Portable Meta & I-D1 Causality
 # =============================================================================

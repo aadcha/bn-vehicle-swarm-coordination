@@ -871,7 +871,7 @@ def load_trained_dbn(
     return model, meta
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Generate v2.2 procedural datasets and train NeuralDBNUpdater.")
     parser.add_argument("--dataset-dir", type=str, default="outputs/nextgen/datasets_v22")
     parser.add_argument("--checkpoint", type=str, default="outputs/nextgen/models/dbn_updater_v22.pt")
@@ -886,11 +886,17 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=2.0e-3)
     parser.add_argument("--weight-decay", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     torch.set_num_threads(4)
     ds_dir = Path(args.dataset_dir)
-    if not (args.reuse_dataset and (ds_dir / "manifest.json").exists()):
+    manifest_path = ds_dir / "manifest.json"
+    if args.reuse_dataset:
+        if not manifest_path.exists():
+            msg = f"--reuse-dataset requested but dataset manifest not found: {manifest_path}"
+            logger.error(msg)
+            raise FileNotFoundError(msg)
+    else:
         generate_v22_datasets(output_dir=ds_dir, duration_s=args.duration_s, max_time_s=args.max_time_s, verbose=True)
     ds_groups, _, manifest_sha = load_v22_datasets(ds_dir)
     val_regimes = {k: v for k, v in ds_groups.items() if k != "train"}
