@@ -1,14 +1,10 @@
-"""Genuine FHWA NGSIM trajectory loader, SHA-256 verifier, and human IDM calibrator.
+"""FHWA NGSIM trajectory loader, SHA-256 verifier, and human IDM calibrator.
 
-Implements closed-loop car-following trajectory calibration (Kesting & Treiber 2008)
-and lagged stimulus-response reaction-delay identification strictly on FHWA NGSIM
-Lankershim Boulevard Period 1 (08:30-08:36 AM PDT) ONLY, then evaluates held-out
-car-following trajectory residuals (spacing RMSE/MAE, speed RMSE/MAE, acceleration
-RMSE/MAE) with ZERO refitting on:
-  1. Lankershim Period 2 (08:47-08:52 AM PDT, separated by 11.0 min)
-  2. Cross-city Peachtree Street, Atlanta GA (PM peak, 100% held-out city)
-
-Zero test leakage; zero legacy `swarm/` imports.
+Calibrates human car-following parameters (Kesting & Treiber 2008) and lagged
+stimulus-response reaction delay strictly on FHWA NGSIM Lankershim Blvd Period 1
+(08:30-08:36 AM PDT), then evaluates frozen parameters without refitting on:
+  1. Lankershim Period 2 (08:47-08:52 AM PDT, 11 min later)
+  2. Cross-city Peachtree Street, Atlanta GA (PM peak)
 """
 
 from __future__ import annotations
@@ -22,7 +18,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, TypeAlias
 
 import numpy as np
 from scipy.optimize import minimize
@@ -30,28 +26,31 @@ from scipy.signal import savgol_filter
 
 FT_TO_M: float = 0.3048
 NGSIM_DT_S: float = 0.10
-DEFAULT_REPO_DATA_FALLBACK = Path(
-    "/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/data/realworld"
-)
+
+_VehTraj: TypeAlias = tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]
+_FrameLookup: TypeAlias = dict[tuple[int, int], tuple[float, float]]
+_PreloadedTrajectories: TypeAlias = tuple[dict[int, _VehTraj], _FrameLookup, int, float, float]
 
 
 def repo_root() -> Path:
-    """Return the root directory of the current git worktree / repository."""
+    """Return the root directory of the current repository / worktree."""
     return Path(__file__).resolve().parents[2]
 
 
 def configs_realworld_dir() -> Path:
-    """Return `configs/realworld` directory inside the current repository."""
+    """Return `configs/realworld` inside the current repository."""
     return repo_root() / "configs" / "realworld"
 
 
 def default_calibrated_json_path() -> Path:
-    """Canonical path for cached NGSIM P1-calibrated human IDM summary JSON."""
+    """Canonical path for the cached NGSIM P1-calibrated human IDM JSON."""
     return configs_realworld_dir() / "ngsim_human_idm_calibrated.json"
 
 
 def resolve_realworld_data_root(data_root: str | Path | None = None) -> Path:
-    """Resolve `data/realworld` cleanly across both main repo and git worktrees."""
+    """Resolve `data/realworld` across a main checkout, git worktree, or env override."""
     candidates: list[Path] = []
     if data_root is not None:
         candidates.append(Path(data_root))
@@ -60,6 +59,7 @@ def resolve_realworld_data_root(data_root: str | Path | None = None) -> Path:
         candidates.append(Path(env_dir))
     candidates.append(repo_root() / "data" / "realworld")
 
+    # Worktrees share the parent repo's untracked data/ directory via git common-dir
     try:
         res = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"],
@@ -75,10 +75,8 @@ def resolve_realworld_data_root(data_root: str | Path | None = None) -> Path:
         else:
             common_git = common_git.resolve()
         candidates.append(common_git.parent / "data" / "realworld")
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
-
-    candidates.append(DEFAULT_REPO_DATA_FALLBACK)
 
     for cand in candidates:
         if cand.exists() and cand.is_dir():
@@ -89,13 +87,10 @@ def resolve_realworld_data_root(data_root: str | Path | None = None) -> Path:
 
 
 def compute_file_sha256(path: Path, chunk_size: int = 1 << 20) -> str:
-    """Stream-compute exact SHA-256 hex digest of a file."""
+    """Stream-compute the SHA-256 hex digest of a file."""
     h = hashlib.sha256()
     with path.open("rb") as f:
-        while True:
-            chunk = f.read(chunk_size)
-            if not chunk:
-                break
+        while chunk := f.read(chunk_size):
             h.update(chunk)
     return h.hexdigest()
 
@@ -127,13 +122,15 @@ def verify_manifest_sha256(
     if target_set is not None:
         missing = target_set - set(verified.keys())
         if missing:
-            raise ValueError(f"Requested files not listed in {manifest_path.name}: {sorted(missing)}")
+            raise ValueError(
+                f"Requested files not listed in {manifest_path.name}: {sorted(missing)}"
+            )
     return verified
 
 
 @dataclass(frozen=True)
 class PackedCarFollowingEpisodes:
-    """Padded 2D arrays `[E, T]` of contiguous NGSIM car-following episodes for fast vectorized rollout."""
+    """Padded `[E, T]` arrays of contiguous NGSIM car-following episodes for vectorized rollout."""
 
     split_name: str
     csv_filename: str
@@ -152,7 +149,7 @@ class PackedCarFollowingEpisodes:
 
 @dataclass(frozen=True)
 class NGSIMEvalMetrics:
-    """Held-out closed-loop car-following residual evaluation metrics for one NGSIM split."""
+    """Closed-loop car-following residual metrics for one NGSIM split."""
 
     split_name: str
     csv_filename: str
@@ -175,7 +172,7 @@ class NGSIMEvalMetrics:
 
 @dataclass(frozen=True)
 class NGSIMCalibrationResult:
-    """Calibrated human IDM parameters fit strictly on Lankershim P1 + held-out evals."""
+    """Calibrated human IDM parameters fit on Lankershim P1 plus held-out evaluations."""
 
     desired_headway_s: float
     min_gap_m: float
@@ -219,19 +216,11 @@ class NGSIMCalibrationResult:
         )
 
 
-def _load_denoised_ngsim_trajectories(
-    csv_path: Path,
-) -> tuple[
-    dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-    dict[tuple[int, int], tuple[float, float]],
-    int,
-    float,
-    float,
-]:
+def _load_denoised_ngsim_trajectories(csv_path: Path) -> _PreloadedTrajectories:
     """Read NGSIM CSV and apply 15-frame (1.5 s) cubic Savitzky-Golay velocity denoising.
 
-    Standard NGSIM trajectory reconstruction (Montanino & Punzo 2015) removes 1 Hz camera
-    differentiation spikes cleanly before extracting offline car-following episodes.
+    Follows standard NGSIM reconstruction (Montanino & Punzo 2015) to strip 1 Hz camera
+    differentiation spikes before extracting car-following episodes.
     """
     raw_by_veh: dict[int, list[tuple[int, int, float, float, int, int, float]]] = {}
     free_speeds: list[float] = []
@@ -252,8 +241,8 @@ def _load_denoised_ngsim_trajectories(
             if vc == 2 and iid == 0 and prec == 0 and v_mps > 4.0:
                 free_speeds.append(v_mps)
 
-    frame_lookup: dict[tuple[int, int], tuple[float, float]] = {}
-    trajs: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    frame_lookup: _FrameLookup = {}
+    trajs: dict[int, _VehTraj] = {}
 
     for vid, recs in raw_by_veh.items():
         recs.sort(key=lambda r: r[0])
@@ -305,11 +294,11 @@ def _load_denoised_ngsim_trajectories(
 
 
 def _estimate_reaction_delay_from_trajs(
-    trajs: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-    frame_lookup: dict[tuple[int, int], tuple[float, float]],
+    trajs: dict[int, _VehTraj],
+    frame_lookup: _FrameLookup,
     candidate_lags: Sequence[int] = (0, 2, 4, 6, 8, 10),
 ) -> tuple[int, dict[str, float]]:
-    """Identify human reaction delay strictly via lagged stimulus-response correlation."""
+    """Identify human reaction delay via lagged stimulus-response correlation."""
     corrs: dict[str, float] = {}
     best_lag = 4
     best_corr = -2.0
@@ -340,12 +329,8 @@ def _estimate_reaction_delay_from_trajs(
                     continue
                 dv_l.append(v_ld - float(vs[j]))
                 a_l.append(av)
-        if len(dv_l) >= 50:
-            c = float(np.corrcoef(np.asarray(dv_l), np.asarray(a_l))[0, 1])
-        else:
-            c = 0.0
-        key = f"{lag * NGSIM_DT_S:.1f}s"
-        corrs[key] = round(c, 5)
+        c = float(np.corrcoef(np.asarray(dv_l), np.asarray(a_l))[0, 1]) if len(dv_l) >= 50 else 0.0
+        corrs[f"{lag * NGSIM_DT_S:.1f}s"] = round(c, 5)
         if lag > 0 and c > best_corr:
             best_corr = c
             best_lag = int(lag)
@@ -361,18 +346,13 @@ def extract_packed_car_following_episodes(
     min_len_frames: int = 60,
     max_len_frames: int = 100,
     max_episodes: int = 180,
-    preloaded: tuple[
-        dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-        dict[tuple[int, int], tuple[float, float]],
-        int,
-        float,
-        float,
-    ]
-    | None = None,
+    preloaded: _PreloadedTrajectories | None = None,
 ) -> PackedCarFollowingEpisodes:
     """Extract contiguous non-trivial car-following episodes packed into `[E, T]` arrays."""
     if preloaded is None:
-        trajs, frame_lookup, n_rows, v_free_p95, s0_med = _load_denoised_ngsim_trajectories(csv_path)
+        trajs, frame_lookup, n_rows, v_free_p95, s0_med = _load_denoised_ngsim_trajectories(
+            csv_path
+        )
     else:
         trajs, frame_lookup, n_rows, v_free_p95, s0_med = preloaded
 
@@ -390,7 +370,11 @@ def extract_packed_car_following_episodes(
             vl_list: list[float] = []
             gap_list: list[float] = []
             while j < n - 5:
-                if (j > i and fids[j] != fids[j - 1] + 1) or int(prec[j]) != pid or iid[j] != 0:
+                if (
+                    (j > i and fids[j] != fids[j - 1] + 1)
+                    or int(prec[j]) != pid
+                    or iid[j] != 0
+                ):
                     break
                 if not math.isfinite(float(as_[j])):
                     break
@@ -406,11 +390,11 @@ def extract_packed_car_following_episodes(
                 j += 1
             run_len = j - i
             if run_len >= min_len_frames:
-                L_ep = min(run_len, max_len_frames)
-                ve = vs[i : i + L_ep].copy()
-                vl = np.asarray(vl_list[:L_ep], dtype=np.float64)
-                gp = np.asarray(gap_list[:L_ep], dtype=np.float64)
-                ao = as_[i : i + L_ep].copy()
+                ep_len = min(run_len, max_len_frames)
+                ve = vs[i : i + ep_len].copy()
+                vl = np.asarray(vl_list[:ep_len], dtype=np.float64)
+                gp = np.asarray(gap_list[:ep_len], dtype=np.float64)
+                ao = as_[i : i + ep_len].copy()
                 if float(ve.max()) > 3.0 and float(ve.std()) > 0.6:
                     episodes.append((ve, vl, gp, ao))
             i = max(j, i + 1)
@@ -479,11 +463,11 @@ def rollout_idm_episodes(
     x_l = packed.gap[:, 0].copy()
     v_cur = packed.v_ego[:, 0].copy()
 
-    # Constant-velocity zero-acceleration baseline for honest comparison
+    # Constant-velocity reference baseline
     x_e0 = np.zeros(e_cnt, dtype=np.float64)
     v_const = packed.v_ego[:, 0].copy()
 
-    # Causal ring buffer for leader perception delay tau
+    # Causal ring buffer for leader perception lag
     buf_len = lag + 1
     g_buf = np.repeat(packed.gap[:, 0:1], buf_len, axis=1)
     vl_buf = np.repeat(packed.v_lead[:, 0:1], buf_len, axis=1)
@@ -555,7 +539,9 @@ def rollout_idm_episodes(
         accel_mae_mps2=round(abs_a / denom_n, 5),
         baseline_gap_rmse_m=round(base_gap_rmse, 5),
         baseline_speed_rmse_mps=round(base_speed_rmse, 5),
-        gap_rmse_improvement_pct=round(100.0 * (base_gap_rmse - gap_rmse) / max(base_gap_rmse, 1e-9), 3),
+        gap_rmse_improvement_pct=round(
+            100.0 * (base_gap_rmse - gap_rmse) / max(base_gap_rmse, 1e-9), 3
+        ),
         speed_rmse_improvement_pct=round(
             100.0 * (base_speed_rmse - speed_rmse) / max(base_speed_rmse, 1e-9), 3
         ),
@@ -570,69 +556,62 @@ def calibrate_human_idm_from_ngsim(
     save_json_path: str | Path | None = None,
     max_episodes: int = 180,
 ) -> NGSIMCalibrationResult:
-    """Verify SHA-256 hashes, fit human IDM strictly on Lankershim P1, evaluate on P2 & Peachtree.
+    """Verify SHA-256 hashes, fit human IDM on Lankershim P1, and evaluate on P2 & Peachtree.
 
-    ZERO test leakage:
-    - Reaction delay `reaction_delay_s`, IDM parameters `(desired_headway_s, min_gap_m,
-      a_max, b_comf, v_cruise_ratio)`, and noise statistics are fitted EXCLUSIVELY on
-      `lankershim_period1_train_0830_0836.csv`.
-    - Held-out `lankershim_period2_test_0847_0852.csv` and cross-city
-      `peachtree_pm_test_0402_0407.csv` are loaded and evaluated ONLY after all parameters
-      are frozen.
+    Held-out Lankershim P2 and cross-city Peachtree CSVs are only touched after all parameters
+    and noise statistics are frozen.
     """
     droot = resolve_realworld_data_root(data_root)
     cfg_dir = configs_realworld_dir()
 
-    lank_manifest = cfg_dir / "ngsim_lankershim_manifest.json"
-    peach_manifest = cfg_dir / "ngsim_peachtree_manifest.json"
     lank_raw_dir = droot / "ngsim_lankershim" / "raw"
     peach_raw_dir = droot / "ngsim_peachtree" / "raw"
-
-    lank_hashes = verify_manifest_sha256(lank_manifest, lank_raw_dir)
-    peach_hashes = verify_manifest_sha256(peach_manifest, peach_raw_dir)
+    lank_hashes = verify_manifest_sha256(cfg_dir / "ngsim_lankershim_manifest.json", lank_raw_dir)
+    peach_hashes = verify_manifest_sha256(cfg_dir / "ngsim_peachtree_manifest.json", peach_raw_dir)
 
     p1_name = "lankershim_period1_train_0830_0836.csv"
     p2_name = "lankershim_period2_test_0847_0852.csv"
     pt_name = "peachtree_pm_test_0402_0407.csv"
 
-    p1_path = lank_raw_dir / p1_name
-    p2_path = lank_raw_dir / p2_name
-    pt_path = peach_raw_dir / pt_name
-
-    # === STAGE 1: STRICTLY LANKERSHIM PERIOD 1 TRAIN ONLY ===
-    p1_preloaded = _load_denoised_ngsim_trajectories(p1_path)
+    # Fit strictly on Lankershim Period 1
+    p1_preloaded = _load_denoised_ngsim_trajectories(lank_raw_dir / p1_name)
     p1_trajs, p1_lookup, _, _, p1_s0_med = p1_preloaded
 
     best_lag_steps, delay_corrs = _estimate_reaction_delay_from_trajs(p1_trajs, p1_lookup)
     reaction_delay_s = round(best_lag_steps * NGSIM_DT_S, 4)
 
     p1_episodes = extract_packed_car_following_episodes(
-        p1_path,
+        lank_raw_dir / p1_name,
         split_name="lankershim_p1_train",
         csv_sha256=lank_hashes[p1_name],
         max_episodes=max_episodes,
         preloaded=p1_preloaded,
     )
 
-    # Empirical P1 anchors (computed strictly on Lankershim P1 ONLY for MAP identifiability)
+    # Empirical P1 MAP anchors for identifiability
     m_hw = p1_episodes.valid_mask & (p1_episodes.v_ego > 3.0) & (p1_episodes.gap < 30.0)
-    emp_th_p1 = float(np.median(p1_episodes.gap[m_hw] / p1_episodes.v_ego[m_hw])) if np.any(m_hw) else 1.50
+    emp_th_p1 = (
+        float(np.median(p1_episodes.gap[m_hw] / p1_episodes.v_ego[m_hw])) if np.any(m_hw) else 1.50
+    )
     a_valid_p1 = p1_episodes.a_obs[p1_episodes.valid_mask]
-    emp_b_p1 = float(np.median(np.abs(a_valid_p1[a_valid_p1 < -0.5]))) if np.any(a_valid_p1 < -0.5) else 1.75
+    emp_b_p1 = (
+        float(np.median(np.abs(a_valid_p1[a_valid_p1 < -0.5])))
+        if np.any(a_valid_p1 < -0.5)
+        else 1.75
+    )
 
-    # Unimpeded free-flow speeds on P1 (prec == 0, int_id == 0, v > 5 m/s)
     unimpeded_v_p1: list[float] = []
     for _, vs, _, prec, iid, _ in p1_trajs.values():
         mask_u = (prec == 0) & (iid == 0) & (vs > 5.0)
         if np.any(mask_u):
             unimpeded_v_p1.extend(vs[mask_u].tolist())
-    if len(unimpeded_v_p1) >= 30:
-        emp_vrat_p1 = float(np.clip(np.median(unimpeded_v_p1) / p1_episodes.v_free_p95_mps, 0.78, 0.98))
-    else:
-        emp_vrat_p1 = 0.90
+    emp_vrat_p1 = (
+        float(np.clip(np.median(unimpeded_v_p1) / p1_episodes.v_free_p95_mps, 0.78, 0.98))
+        if len(unimpeded_v_p1) >= 30
+        else 0.90
+    )
 
     delta = 4.0
-    # Wide physical bounds so optimum lies strictly in the interior (zero artificial clamping)
     bounds = [
         (0.80, 3.00),  # desired_headway_s
         (1.00, 4.50),  # min_gap_m
@@ -651,24 +630,30 @@ def calibrate_human_idm_from_ngsim(
         dtype=np.float64,
     )
 
-    def _p1_objective(theta: np.ndarray) -> float:
-        t_hw, s0, amax, bcomf, v_rat = (float(v) for v in theta)
-        m = rollout_idm_episodes(
-            p1_episodes,
-            desired_headway_s=t_hw,
-            min_gap_m=s0,
-            a_max=amax,
-            b_comf=bcomf,
-            v_cruise_ratio=v_rat,
+    def _eval_split(
+        episodes: PackedCarFollowingEpisodes,
+        theta: tuple[float, float, float, float, float],
+    ) -> NGSIMEvalMetrics:
+        t_hw_, s0_, amax_, bcomf_, v_rat_ = theta
+        return rollout_idm_episodes(
+            episodes,
+            desired_headway_s=t_hw_,
+            min_gap_m=s0_,
+            a_max=amax_,
+            b_comf=bcomf_,
+            v_cruise_ratio=v_rat_,
             reaction_delay_steps=best_lag_steps,
             delta=delta,
         )
-        # Kesting-Treiber trajectory fidelity + pure P1 empirical MAP identifiability anchors
+
+    def _p1_objective(theta: np.ndarray) -> float:
+        t_hw_, s0_, amax_, bcomf_, v_rat_ = (float(v) for v in theta)
+        m = _eval_split(p1_episodes, (t_hw_, s0_, amax_, bcomf_, v_rat_))
         loss_traj = (m.gap_rmse_m / 4.0) ** 2 + (m.speed_rmse_mps / 1.5) ** 2
-        loss_s0 = 0.25 * ((s0 - p1_s0_med) / 0.40) ** 2
-        loss_th = 0.25 * ((t_hw - emp_th_p1) / 0.30) ** 2
-        loss_b = 0.25 * ((bcomf - emp_b_p1) / 0.40) ** 2
-        loss_v = 0.15 * ((v_rat - emp_vrat_p1) / 0.10) ** 2
+        loss_s0 = 0.25 * ((s0_ - p1_s0_med) / 0.40) ** 2
+        loss_th = 0.25 * ((t_hw_ - emp_th_p1) / 0.30) ** 2
+        loss_b = 0.25 * ((bcomf_ - emp_b_p1) / 0.40) ** 2
+        loss_v = 0.15 * ((v_rat_ - emp_vrat_p1) / 0.10) ** 2
         return loss_traj + loss_s0 + loss_th + loss_b + loss_v
 
     opt = minimize(
@@ -678,61 +663,36 @@ def calibrate_human_idm_from_ngsim(
         bounds=bounds,
         options={"maxiter": 80, "ftol": 1e-4, "xtol": 1e-3},
     )
-    t_hw, s0, amax, bcomf, v_rat = (float(v) for v in opt.x)
+    fitted = tuple(float(v) for v in opt.x)
+    t_hw, s0, amax, bcomf, v_rat = fitted
+    train_metrics = _eval_split(p1_episodes, (t_hw, s0, amax, bcomf, v_rat))
 
-    train_metrics = rollout_idm_episodes(
-        p1_episodes,
-        desired_headway_s=t_hw,
-        min_gap_m=s0,
-        a_max=amax,
-        b_comf=bcomf,
-        v_cruise_ratio=v_rat,
-        reaction_delay_steps=best_lag_steps,
-        delta=delta,
+    free_v = p1_episodes.v_ego[
+        p1_episodes.valid_mask & (p1_episodes.gap > 20.0) & (p1_episodes.v_ego > 5.0)
+    ]
+    speed_noise_std = (
+        round(float(np.clip(0.25 * (np.std(free_v) / np.mean(free_v)), 0.03, 0.07)), 4)
+        if free_v.size >= 30
+        else 0.05
     )
-
-    # Mild realistic speed & accel dispersion estimated strictly on P1
-    free_v = p1_episodes.v_ego[p1_episodes.valid_mask & (p1_episodes.gap > 20.0) & (p1_episodes.v_ego > 5.0)]
-    if free_v.size >= 30:
-        speed_noise_std = round(float(np.clip(0.25 * (np.std(free_v) / np.mean(free_v)), 0.03, 0.07)), 4)
-    else:
-        speed_noise_std = 0.05
     accel_noise_std = round(float(np.clip(0.10 * train_metrics.accel_mae_mps2, 0.08, 0.20)), 4)
 
-    # === STAGE 2: FROZEN PARAMETERS EVALUATED ON HELD-OUT P2 & CROSS-CITY PEACHTREE ===
+    # Evaluate frozen parameters on held-out P2 and cross-city Peachtree
     p2_episodes = extract_packed_car_following_episodes(
-        p2_path,
+        lank_raw_dir / p2_name,
         split_name="lankershim_p2_heldout",
         csv_sha256=lank_hashes[p2_name],
         max_episodes=max_episodes,
     )
-    p2_metrics = rollout_idm_episodes(
-        p2_episodes,
-        desired_headway_s=t_hw,
-        min_gap_m=s0,
-        a_max=amax,
-        b_comf=bcomf,
-        v_cruise_ratio=v_rat,
-        reaction_delay_steps=best_lag_steps,
-        delta=delta,
-    )
+    p2_metrics = _eval_split(p2_episodes, (t_hw, s0, amax, bcomf, v_rat))
 
     pt_episodes = extract_packed_car_following_episodes(
-        pt_path,
+        peach_raw_dir / pt_name,
         split_name="peachtree_cross_city_heldout",
         csv_sha256=peach_hashes[pt_name],
         max_episodes=max_episodes,
     )
-    pt_metrics = rollout_idm_episodes(
-        pt_episodes,
-        desired_headway_s=t_hw,
-        min_gap_m=s0,
-        a_max=amax,
-        b_comf=bcomf,
-        v_cruise_ratio=v_rat,
-        reaction_delay_steps=best_lag_steps,
-        delta=delta,
-    )
+    pt_metrics = _eval_split(pt_episodes, (t_hw, s0, amax, bcomf, v_rat))
 
     result = NGSIMCalibrationResult(
         desired_headway_s=round(t_hw, 4),
@@ -761,7 +721,9 @@ def calibrate_human_idm_from_ngsim(
     if save_json_path is not None:
         out_p = Path(save_json_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        out_p.write_text(
+            json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
 
     return result
 

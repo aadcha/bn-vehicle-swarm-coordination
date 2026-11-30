@@ -1,32 +1,25 @@
-"""Honest signal-free all-way-stop / FIFO stop-line yield baseline (NO V2V anticipation / weaving).
-
-Vehicles approach each conflicting intersection stop-line, decelerate to check cross-traffic,
-enter a local FIFO stop-line queue, and claim entry only once all conflicting movements inside
-the junction are clear and downstream exit space is available.
-
-Pure NumPy + Python stdlib; zero legacy `swarm/` imports.
-"""
+"""Signal-free all-way-stop / FIFO stop-line yield baseline (no V2V anticipation or weaving)."""
 
 from __future__ import annotations
-
-from collections.abc import Mapping
 
 from nextgen.baselines.idm import (
     IDMDriverEngine,
     IDMParams,
     MATCHED_AV_IDM,
     StepSpatialIndex,
+    _BaseIDMController,
+    build_conflict_adjacency,
 )
 from nextgen.env.network import RoadNetwork, RouteSegment
 from nextgen.env.simulator import TrafficSimulator, VehicleV2VState
 
 
 class UnsignalizedFIFOManager:
-    """Local per-junction all-way-stop / FIFO stop-line yield arbiter.
+    """Per-junction all-way-stop / FIFO stop-line yield arbiter.
 
-    Used both by `UnsignalizedYieldController` (managing all conflicting intersections in
-    `signal_mode="none"`) and by municipal signal baselines for unsignalized side-street
-    intersections (`junc.signal_plan is None`) present in real-world SUMO maps.
+    Used by `UnsignalizedYieldController` (managing all conflicting intersections under
+    `signal_mode="none"`) and by signal controllers for unsignalized side-street junctions
+    on real-world SUMO maps.
     """
 
     def __init__(
@@ -53,11 +46,9 @@ class UnsignalizedFIFOManager:
         self._network: RoadNetwork | None = None
         self._managed_juncs: set[str] = set()
         self._cross_merge_adj: dict[str, set[str]] = {}
-        # Per-junction FIFO queue: list of (veh_id, mov_id, t_arrived)
+        # Per-junction FIFO queue: (veh_id, mov_id, t_arrived)
         self._waiting: dict[str, list[tuple[str, str, float]]] = {}
-        # Per-junction active entry grants: {veh_id: mov_id}
         self._granted: dict[str, dict[str, str]] = {}
-        # Last timestamp at which the junction box was occupied (for HCM all-way-stop clearance headway)
         self._last_busy_t: dict[str, float] = {}
 
     def reset(self, network: RoadNetwork) -> None:
@@ -69,16 +60,16 @@ class UnsignalizedFIFOManager:
         self._granted.clear()
         self._last_busy_t.clear()
 
-        # Include ALL junctions (including 2-into-1 Y-merge nodes where is_intersection=False)
+        # Include all junctions (even 2-into-1 Y-merge nodes where is_intersection=False)
         for junc in network.junctions.values():
             if not self.manage_signalized and junc.signal_plan is not None:
                 continue
+            adj = build_conflict_adjacency(junc, include_merging=True)
             has_cm = False
-            for cz in junc.conflicts:
-                if cz.conflict_type in ("crossing", "merging"):
+            for mid, neighbors in adj.items():
+                if neighbors:
                     has_cm = True
-                    self._cross_merge_adj.setdefault(cz.movement_a, set()).add(cz.movement_b)
-                    self._cross_merge_adj.setdefault(cz.movement_b, set()).add(cz.movement_a)
+                    self._cross_merge_adj.setdefault(mid, set()).update(neighbors)
             if has_cm:
                 self._managed_juncs.add(junc.junction_id)
                 self._waiting[junc.junction_id] = []
@@ -90,28 +81,23 @@ class UnsignalizedFIFOManager:
 
     def _conflicts_with_any(self, mov_id: str, mov_set: set[str]) -> bool:
         adj = self._cross_merge_adj.get(mov_id)
-        if not adj:
-            return False
-        return not adj.isdisjoint(mov_set)
+        return bool(adj) and not adj.isdisjoint(mov_set)
 
     @staticmethod
     def _vehicle_still_before_or_on_movement(
         vid: str,
         mov_id: str,
-        st: VehicleV2VState,
         sidx: StepSpatialIndex,
     ) -> bool:
         route = sidx.routes[vid]
         seg_idx = sidx.seg_indices[vid]
-        for k in range(seg_idx, len(route.segments)):
-            seg = route.segments[k]
-            if seg.kind == "movement" and seg.seg_id == mov_id:
-                return True
-        return False
+        return any(
+            seg.kind == "movement" and seg.seg_id == mov_id
+            for seg in route.segments[seg_idx:]
+        )
 
     @staticmethod
     def _has_exit_room(
-        sim: TrafficSimulator,
         vid: str,
         mov_id: str,
         st: VehicleV2VState,
@@ -143,55 +129,43 @@ class UnsignalizedFIFOManager:
                 return True
         return True
 
-    def update(self, sim: TrafficSimulator, sidx: StepSpatialIndex) -> None:
-        """Update stop-line FIFO queues and grant collision-free entry slots for all managed junctions."""
-        if self._network is not sim.network:
-            self.reset(sim.network)
-        if not self._managed_juncs:
-            return
-
+    def _prune_stale_entries(self, sidx: StepSpatialIndex) -> None:
         states = sidx.states
-        now_t = sim.t
-
-        # Precompute currently occupied movements per managed junction
-        occupied_by_junc: dict[str, set[str]] = {jid: set() for jid in self._managed_juncs}
-        for vid, st in states.items():
-            if st.current_movement_id is not None and st.current_junction in occupied_by_junc:
-                occupied_by_junc[st.current_junction].add(st.current_movement_id)
-
-        # 1. Prune stale grants & stale waiters (vehicles retired or already past the movement)
         for jid in self._managed_juncs:
             gmap = self._granted[jid]
             for vid in list(gmap.keys()):
-                st = states.get(vid)
-                if st is None or not self._vehicle_still_before_or_on_movement(vid, gmap[vid], st, sidx):
+                if vid not in states or not self._vehicle_still_before_or_on_movement(
+                    vid, gmap[vid], sidx
+                ):
                     del gmap[vid]
 
-            wlist = self._waiting[jid]
             self._waiting[jid] = [
                 (vid, mid, t_arr)
-                for (vid, mid, t_arr) in wlist
+                for (vid, mid, t_arr) in self._waiting[jid]
                 if (
                     vid in states
                     and vid not in gmap
-                    and self._vehicle_still_before_or_on_movement(vid, mid, states[vid], sidx)
+                    and self._vehicle_still_before_or_on_movement(vid, mid, sidx)
                 )
             ]
 
-        # 2. Enroll vehicles that have arrived at a managed junction stop-line and slowed to check
-        waiting_sets: dict[str, set[str]] = {
+    def _enroll_approaching(
+        self,
+        now_t: float,
+        sidx: StepSpatialIndex,
+    ) -> tuple[dict[str, set[str]], dict[str, list[tuple[float, str, str]]]]:
+        waiting_sets = {
             jid: {vid for vid, _, _ in self._waiting[jid]} for jid in self._managed_juncs
         }
-        # Track approaching vehicles within 35 m per (jid, mov_id) for optional free-flow yield on empty minor junctions
         approaching_movs: dict[str, set[str]] = {jid: set() for jid in self._managed_juncs}
-        ff_candidates: dict[str, list[tuple[float, str, str]]] = {jid: [] for jid in self._managed_juncs}
+        ff_candidates: dict[str, list[tuple[float, str, str]]] = {
+            jid: [] for jid in self._managed_juncs
+        }
 
-        for vid, st in states.items():
+        for vid, st in sidx.states.items():
             route = sidx.routes[vid]
             seg_idx = sidx.seg_indices[vid]
-            # Check the very first upcoming movement ahead of the vehicle
-            for k in range(seg_idx, len(route.segments)):
-                seg_k = route.segments[k]
+            for seg_k in route.segments[seg_idx:]:
                 if seg_k.kind != "movement":
                     continue
                 dist_to_mov = seg_k.s_start - st.s_route
@@ -207,18 +181,39 @@ class UnsignalizedFIFOManager:
                         if d_line <= self.stop_zone_m and st.v <= self.yield_check_speed_mps:
                             self._waiting[jid].append((vid, seg_k.seg_id, now_t))
                             waiting_sets[jid].add(vid)
-                        elif self.free_flow_when_clear and not self.strict_single_vehicle and d_line <= 16.0:
+                        elif (
+                            self.free_flow_when_clear
+                            and not self.strict_single_vehicle
+                            and d_line <= 16.0
+                        ):
                             ff_candidates[jid].append((d_line, vid, seg_k.seg_id))
-                break  # Only enroll for the immediate next movement
+                break  # only enroll for the immediate next movement
 
-        # 3. Grant FIFO slots without allowing starvation or conflicting simultaneous entries
+        return approaching_movs, ff_candidates
+
+    def update(self, sim: TrafficSimulator, sidx: StepSpatialIndex) -> None:
+        """Update stop-line FIFO queues and grant collision-free entry slots."""
+        if self._network is not sim.network:
+            self.reset(sim.network)
+        if not self._managed_juncs:
+            return
+
+        states = sidx.states
+        now_t = sim.t
+        occupied_by_junc: dict[str, set[str]] = {jid: set() for jid in self._managed_juncs}
+        for st in states.values():
+            if st.current_movement_id is not None and st.current_junction in occupied_by_junc:
+                occupied_by_junc[st.current_junction].add(st.current_movement_id)
+
+        self._prune_stale_entries(sidx)
+        approaching_movs, ff_candidates = self._enroll_approaching(now_t, sidx)
+
         for jid in self._managed_juncs:
             gmap = self._granted[jid]
             active_movs = set(occupied_by_junc[jid]) | set(gmap.values())
             if active_movs:
                 self._last_busy_t[jid] = now_t
             clear_ready = (now_t - self._last_busy_t[jid]) >= self.clear_headway_s - 1e-9
-            # Track lanes already holding a grant so two cars from the same lane enter cleanly one-by-one
             granted_from_lanes = {
                 sim.network.movements[mid].from_lane_id for mid in gmap.values()
             }
@@ -229,18 +224,24 @@ class UnsignalizedFIFOManager:
                 st = states[vid]
                 from_lane = sim.network.movements[mid].from_lane_id
                 dwelled = (now_t - t_arr) >= self.stop_dwell_s - 1e-9
-                exit_ok = self._has_exit_room(sim, vid, mid, st, sidx, self.spillback_margin_m)
+                exit_ok = self._has_exit_room(vid, mid, st, sidx, self.spillback_margin_m)
                 if self.strict_single_vehicle:
-                    # Honest HCM Ch. 21 all-way-stop FIFO turn-taking: 1 vehicle clears + perception headway
+                    # HCM Ch. 21 all-way-stop turn-taking: 1 vehicle clears + perception headway
                     box_busy = bool(active_movs) or bool(priority_blocked_movs)
                     can_go = dwelled and clear_ready and exit_ok and not box_busy
                 else:
-                    conflict_active = self._conflicts_with_any(mid, active_movs) or (
-                        mid in active_movs and from_lane in granted_from_lanes and not self.free_flow_when_clear
-                    )
+                    conflict_active = self._conflicts_with_any(mid, active_movs)
                     conflict_prio = self._conflicts_with_any(mid, priority_blocked_movs)
-                    same_lane_blocked = (from_lane in granted_from_lanes) and (not self.free_flow_when_clear)
-                    can_go = dwelled and exit_ok and not conflict_active and not conflict_prio and not same_lane_blocked
+                    same_lane_blocked = (from_lane in granted_from_lanes) and (
+                        not self.free_flow_when_clear
+                    )
+                    can_go = (
+                        dwelled
+                        and exit_ok
+                        and not conflict_active
+                        and not conflict_prio
+                        and not same_lane_blocked
+                    )
 
                 if can_go:
                     gmap[vid] = mid
@@ -249,16 +250,19 @@ class UnsignalizedFIFOManager:
                     self._last_busy_t[jid] = now_t
                 else:
                     remaining.append((vid, mid, t_arr))
-                    # Reserve FIFO priority for unblocked earlier waiters so cross-traffic never starves them
+                    # Hold FIFO priority for unblocked earlier waiters so cross-traffic can't starve them
                     if exit_ok:
                         priority_blocked_movs.add(mid)
 
             self._waiting[jid] = remaining
 
-            # 4. Optional free-flow yield for minor unsignalized side-street junctions in signalized cities:
-            # if ZERO conflicting vehicles are in the box, waiting, or approaching within 35 m, allow
-            # mainline vehicles to glide through without artificial stop-sign dead-stops!
-            if self.free_flow_when_clear and not self.strict_single_vehicle and ff_candidates[jid]:
+            # For minor side-street junctions in signalized cities, let mainline cars glide through
+            # when no conflicting vehicle is in the box, waiting, or approaching within 35 m
+            if (
+                self.free_flow_when_clear
+                and not self.strict_single_vehicle
+                and ff_candidates[jid]
+            ):
                 waiting_movs_rem = {mid for _, mid, _ in self._waiting[jid]}
                 ff_candidates[jid].sort(key=lambda tup: tup[0])
                 for _, vid, mid in ff_candidates[jid]:
@@ -270,7 +274,7 @@ class UnsignalizedFIFOManager:
                         or self._conflicts_with_any(mid, approaching_movs[jid])
                     ):
                         continue
-                    if self._has_exit_room(sim, vid, mid, states[vid], sidx, self.spillback_margin_m):
+                    if self._has_exit_room(vid, mid, states[vid], sidx, self.spillback_margin_m):
                         gmap[vid] = mid
                         active_movs.add(mid)
                         self._last_busy_t[jid] = now_t
@@ -283,20 +287,17 @@ class UnsignalizedFIFOManager:
         st: VehicleV2VState,
         sidx: StepSpatialIndex,
     ) -> bool:
-        """Return True iff `vid` must stop behind `mov_seg` stop-line awaiting FIFO clearance."""
+        """True if `vid` must stop behind `mov_seg` awaiting FIFO clearance."""
+        del st, sidx
         if not self.is_managed_movement(junc_id, mov_seg.seg_id):
             return False
-        if self._granted.get(junc_id, {}).get(vid) == mov_seg.seg_id:
-            return False
-        return True
+        return self._granted.get(junc_id, {}).get(vid) != mov_seg.seg_id
 
 
-class UnsignalizedYieldController:
-    """Honest signal-free all-way-stop / FIFO stop-line yield baseline (signal_mode='none').
+class UnsignalizedYieldController(_BaseIDMController):
+    """Signal-free all-way-stop / FIFO stop-line yield baseline (`signal_mode="none"`).
 
-    - Uses matched AV vehicle kinematics (`MATCHED_AV_IDM`) for apples-to-apples comparison.
-    - Performs ZERO upstream V2V speed anticipation and ZERO DBN weaving.
-    - Achieves strictly 0 collisions on both procedural grids and real-world networks.
+    Uses matched AV kinematics (`MATCHED_AV_IDM`) with no upstream V2V speed anticipation.
     """
 
     def __init__(
@@ -309,6 +310,7 @@ class UnsignalizedYieldController:
         strict_single_vehicle: bool = True,
         seed: int = 0,
     ) -> None:
+        super().__init__()
         self.params = params
         self.engine = IDMDriverEngine(params=params, seed=seed)
         self.fifo = UnsignalizedFIFOManager(
@@ -319,24 +321,16 @@ class UnsignalizedYieldController:
             yield_check_speed_mps=yield_check_speed_mps,
             spillback_margin_m=params.spillback_margin_m,
         )
-        self._last_sim_id: int | None = None
-        self._last_t: float = -1.0
 
     def reset(self, network: RoadNetwork) -> None:
         """Reset controller state for a fresh episode on `network`."""
         self.engine.reset(network)
         self.fifo.reset(network)
-        self._last_sim_id = None
-        self._last_t = -1.0
+        super().reset(network)
 
     def act(self, sim: TrafficSimulator) -> dict[str, float]:
         """Compute acceleration commands `a_cmd` for all active vehicles in `sim`."""
-        sim_id = id(sim)
-        if self._last_sim_id != sim_id or sim.t < self._last_t - 1e-9:
-            self.reset(sim.network)
-            self._last_sim_id = sim_id
-        self._last_t = sim.t
-
+        self._sync_episode(sim)
         states = sim.get_v2v_states()
         if not states:
             return {}
@@ -348,9 +342,6 @@ class UnsignalizedYieldController:
             junction_stop_hook=self.fifo.should_stop,
             idx=sidx,
         )
-
-    def __call__(self, sim: TrafficSimulator) -> dict[str, float]:
-        return self.act(sim)
 
 
 __all__ = [

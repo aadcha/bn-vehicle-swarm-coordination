@@ -1,17 +1,13 @@
-"""Milestone 2 verification tests for `nextgen/baselines/` and `nextgen/realworld/`.
+"""Tests for `nextgen/baselines/` and `nextgen/realworld/`.
 
-Covers all Stage 2 audit gates:
-- Zero legacy `swarm/` imports (AST check).
-- I-B1: Matched-AV kinematics parity (`v_max, a_max=2.8, a_min=-5.5, L=4.5, W=1.85`) vs
-  FHWA NGSIM Lankershim P1-calibrated realistic human driving (`HUMAN_NGSIM_IDM`).
-- I-B2: Valid protected signal plans (`validate_signal_plan(..., allow_permissive_g=False)`
-  passing with 3 s yellow + 1 s all-red), Max-Pressure mandatory inter-green enforcement,
-  rejection of broken/dummy 5 s RESCO catalogs, and 0 collisions across ALL baselines.
-- I-R3: Strictly disjoint non-overlapping real-world time windows with distinct `cohort_sha256`s
-  across all 4 municipal benchmarks (`berlin_doerpfeldstr`, `ingolstadt7`, `cologne8`,
-  `saltlake2_udot`) plus honest provenance metadata.
-- Zero-leakage NGSIM calibration: SHA-256 verification, P1-only fit -> held-out P2 & cross-city
-  Peachtree evaluation.
+Covers:
+- Clean package isolation (zero legacy `swarm/` imports).
+- Matched-AV kinematics parity vs. FHWA NGSIM Lankershim P1-calibrated human driving.
+- Protected signal plan builder, Max-Pressure inter-green clearance, dummy catalog rejection,
+  and zero-collision closed-loop runs across all baselines.
+- Strictly disjoint non-overlapping real-world time windows with unique `cohort_sha256`s
+  across all four municipal benchmarks plus honest provenance metadata.
+- Zero-leakage NGSIM calibration (SHA-256 verification, P1-only fit -> held-out P2 & Peachtree).
 """
 
 from __future__ import annotations
@@ -53,9 +49,11 @@ from nextgen.realworld import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-# =============================================================================
-# 0. Clean Isolation: Zero Legacy `swarm/` Imports
-# =============================================================================
+def _require_realworld_data_root() -> Path:
+    try:
+        return resolve_realworld_data_root()
+    except FileNotFoundError:
+        pytest.skip("Real-world datasets not downloaded under data/realworld/")
 
 
 def test_baselines_and_realworld_have_zero_legacy_swarm_imports() -> None:
@@ -78,11 +76,6 @@ def test_baselines_and_realworld_have_zero_legacy_swarm_imports() -> None:
                     )
 
 
-# =============================================================================
-# 1. I-B1: Matched-AV Preset Parity & Realistic Human Preset Separation
-# =============================================================================
-
-
 def test_matched_av_and_human_ngsim_presets_ib1() -> None:
     assert MATCHED_AV_IDM.a_max == pytest.approx(2.8)
     assert MATCHED_AV_IDM.a_min == pytest.approx(-5.5)
@@ -99,7 +92,7 @@ def test_matched_av_and_human_ngsim_presets_ib1() -> None:
     assert HUMAN_NGSIM_IDM.b_comf == pytest.approx(cached.b_comf)
     assert HUMAN_NGSIM_IDM.reaction_delay_s == pytest.approx(cached.reaction_delay_s)
 
-    # Human drivers are genuinely more conservative than matched AVs
+    # Human drivers should be genuinely more conservative than matched AVs
     assert HUMAN_NGSIM_IDM.desired_headway_s > MATCHED_AV_IDM.desired_headway_s
     assert HUMAN_NGSIM_IDM.min_gap_m > MATCHED_AV_IDM.min_gap_m
     assert HUMAN_NGSIM_IDM.reaction_delay_s > 0.0
@@ -107,23 +100,17 @@ def test_matched_av_and_human_ngsim_presets_ib1() -> None:
     assert HUMAN_NGSIM_IDM.v_cruise_ratio < 1.0
 
 
-# =============================================================================
-# 2. FHWA NGSIM Zero-Leakage Calibration & SHA-256 Verification
-# =============================================================================
-
-
 def test_ngsim_calibration_sha256_zero_leakage_and_heldout_eval(tmp_path: Path) -> None:
-    droot = resolve_realworld_data_root()
+    droot = _require_realworld_data_root()
     lank_manifest = REPO_ROOT / "configs" / "realworld" / "ngsim_lankershim_manifest.json"
     peach_manifest = REPO_ROOT / "configs" / "realworld" / "ngsim_peachtree_manifest.json"
 
-    # Authentic SHA-256 hashes verify cleanly
     h_lank = verify_manifest_sha256(lank_manifest, droot / "ngsim_lankershim" / "raw")
     h_peach = verify_manifest_sha256(peach_manifest, droot / "ngsim_peachtree" / "raw")
     assert len(h_lank) == 2
     assert len(h_peach) == 1
 
-    # Tampered manifest hash MUST raise ValueError
+    # Tampered manifest hash must fail loud
     bad_manifest = json.loads(peach_manifest.read_text(encoding="utf-8"))
     bad_manifest["files"][0]["sha256"] = "0" * 64
     bad_path = tmp_path / "bad_manifest.json"
@@ -131,7 +118,7 @@ def test_ngsim_calibration_sha256_zero_leakage_and_heldout_eval(tmp_path: Path) 
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_manifest_sha256(bad_path, droot / "ngsim_peachtree" / "raw")
 
-    # Deterministic calibration fit strictly on Lankershim P1 ONLY -> evaluate P2 & Peachtree
+    # Deterministic calibration fit on Lankershim P1 -> held-out P2 & Peachtree
     cal = calibrate_human_idm_from_ngsim(data_root=droot)
     cached = load_calibrated_human_idm(default_calibrated_json_path())
 
@@ -140,14 +127,12 @@ def test_ngsim_calibration_sha256_zero_leakage_and_heldout_eval(tmp_path: Path) 
     assert cal.train_metrics.csv_sha256 != cal.val_peachtree_metrics.csv_sha256
     assert cal.val_lankershim_p2_metrics.csv_sha256 != cal.val_peachtree_metrics.csv_sha256
 
-    # Exact deterministic match to cached JSON summary
     assert cal.desired_headway_s == pytest.approx(cached.desired_headway_s, abs=1e-4)
     assert cal.min_gap_m == pytest.approx(cached.min_gap_m, abs=1e-4)
     assert cal.a_max == pytest.approx(cached.a_max, abs=1e-4)
     assert cal.b_comf == pytest.approx(cached.b_comf, abs=1e-4)
     assert cal.reaction_delay_s == pytest.approx(cached.reaction_delay_s, abs=1e-4)
 
-    # Strong out-of-sample car-following improvement on BOTH held-out P2 and cross-city Peachtree
     for split_m in (cal.train_metrics, cal.val_lankershim_p2_metrics, cal.val_peachtree_metrics):
         assert split_m.n_episodes >= 100
         assert split_m.gap_rmse_m < split_m.baseline_gap_rmse_m
@@ -156,24 +141,18 @@ def test_ngsim_calibration_sha256_zero_leakage_and_heldout_eval(tmp_path: Path) 
         assert split_m.speed_rmse_improvement_pct > 60.0
 
 
-# =============================================================================
-# 3. I-B2: Signal Plan Builder & Invalid-Plan Rejection
-# =============================================================================
-
-
 def test_signal_plan_builder_replaces_dummy_resco_and_rejects_invalid_ib2() -> None:
-    droot = resolve_realworld_data_root()
+    droot = _require_realworld_data_root()
     raw_slc = load_sumo_network(
         droot / "saltlake2_400sX200w" / "raw" / "saltlake2_400sX200w.net.xml",
         name="raw_slc",
         allow_permissive_g=False,
     )
-    # Raw RESCO saltlake2 plan is invalid (5 s zero-yellow RL catalog) -> MatchedFixed MUST refuse!
+    # Raw RESCO saltlake2 plan is a 5 s zero-yellow RL catalog -> fixed controller must refuse
     assert any(j.signal_plan is not None and not j.signal_plan.is_valid for j in raw_slc.intersections)
-    with pytest.raises(ValueError, match="I-B2"):
+    with pytest.raises(ValueError, match="invalid SignalPlan"):
         MatchedFixedSignalController().reset(raw_slc)
 
-    # Protected builder cleanly upgrades every junction to strictly valid 3s yellow + 1s all-red NEMA
     for junc in raw_slc.intersections:
         plan, log = build_valid_protected_signal_plan(junc, raw_slc, preserve_valid_raw=False)
         assert plan.is_valid is True
@@ -187,11 +166,6 @@ def test_signal_plan_builder_replaces_dummy_resco_and_rejects_invalid_ib2() -> N
         )
         assert ok is True and errs == []
         assert log["action"] == "replaced_dummy_rl_catalog_with_engineered_nema_protected"
-
-
-# =============================================================================
-# 4. Procedural 2x2 & 3x3 Dense Grids: All 4 Baselines (0 Collisions, Ranking)
-# =============================================================================
 
 
 @pytest.mark.parametrize(
@@ -249,7 +223,6 @@ def test_procedural_grids_all_four_baselines_zero_collisions_and_ranking(
         m = sim.run(ctrl, max_time_s=duration_s + 440.0)
         results[name] = m
 
-        # Universal safety, parity, completion, and kinematic feasibility gates
         assert m["cohort_sha256"] == demand.cohort_sha256
         assert m["collision_pairs"] == 0, f"{name} on {rows}x{cols} had {m['collision_pairs']} collisions!"
         assert m["collision_events"] == 0
@@ -260,7 +233,6 @@ def test_procedural_grids_all_four_baselines_zero_collisions_and_ranking(
         assert m["nan_detected"] is False
         assert m["teleport_count"] == 0
 
-    # Verify Max-Pressure strictly respected 3.0 s yellow + 1.0 s all-red + >= 8.0 s min green
     assert len(max_p_ctrl.transition_log) > 0
     for tr in max_p_ctrl.transition_log:
         if tr["from_mode"] == "GREEN":
@@ -270,21 +242,14 @@ def test_procedural_grids_all_four_baselines_zero_collisions_and_ranking(
         elif tr["from_mode"] == "ALL_RED":
             assert tr["elapsed_s"] >= 1.0 - 1e-4
 
-    # Honest traffic-engineering ordering on dense grids:
-    # 1. Both MatchedMaxPressure and MatchedFixed beat UnsignalizedYield
+    # Expected traffic-engineering ordering on dense grids
     assert results["MatchedMaxPressure"]["mean_delay_all_s"] < results["UnsignalizedYield"]["mean_delay_all_s"]
     assert results["MatchedFixed"]["mean_delay_all_s"] < results["UnsignalizedYield"]["mean_delay_all_s"]
-    # 2. Matched-AV (MatchedFixed) is strictly faster than Realistic Human (NGSIM) under identical signals
     assert results["MatchedFixed"]["mean_delay_all_s"] < results["RealisticHuman"]["mean_delay_all_s"]
 
 
-# =============================================================================
-# 4b. Strict Prefix Causality Across All 4 Baselines (Gate M2-3)
-# =============================================================================
-
-
 def test_all_four_baselines_strict_prefix_causality() -> None:
-    """Mutating/truncating future arrivals (t > 15 s) MUST produce bit-for-bit identical actions at t <= 15 s."""
+    """Truncating future arrivals (t > 15 s) must yield bit-for-bit identical actions for t <= 15 s."""
     net = build_grid_network(
         2,
         2,
@@ -329,20 +294,17 @@ def test_all_four_baselines_strict_prefix_causality() -> None:
         assert max_diff == 0.0, f"{name} violated prefix causality: max |da| = {max_diff}"
 
 
-# =============================================================================
-# 5. All 4 Verified Real-World Municipal Benchmarks (I-R3, I-B2, 0 Collisions)
-# =============================================================================
-
-
 @pytest.mark.parametrize(
     "benchmark_id",
     ["berlin_doerpfeldstr", "ingolstadt7", "cologne8", "saltlake2_udot"],
 )
 def test_realworld_municipal_disjoint_windows_and_zero_collisions(benchmark_id: str) -> None:
     assert benchmark_id in REALWORLD_BENCHMARKS
-    bundle = load_municipal_benchmark(benchmark_id, verify_sha256=True, ensure_valid_protected_signals=True)
+    droot = _require_realworld_data_root()
+    bundle = load_municipal_benchmark(
+        benchmark_id, data_root=droot, verify_sha256=True, ensure_valid_protected_signals=True
+    )
 
-    # Provenance honesty check for saltlake2_udot
     if benchmark_id == "saltlake2_udot":
         prov = bundle.spec.provenance_summary.lower()
         assert "udot" in prov and "2023-02-03" in prov
@@ -352,17 +314,15 @@ def test_realworld_municipal_disjoint_windows_and_zero_collisions(benchmark_id: 
                 "replaced_dummy_rl_catalog_with_engineered_nema_protected"
             )
 
-    # Audit Gate I-R3: 5 truly disjoint windows with 5 unique cohort_sha256s
     assert len(bundle.windows) == 5
     ok_disj, errs_disj = verify_windows_disjoint(bundle.windows)
-    assert ok_disj is True, f"{benchmark_id} failed I-R3 disjointness: {errs_disj}"
+    assert ok_disj is True, f"{benchmark_id} failed window disjointness: {errs_disj}"
     hashes = [w.cohort.cohort_sha256 for w in bundle.windows]
     assert len(set(hashes)) == 5
     for w in bundle.windows:
         assert w.n_routed_vehicles >= 20
         assert w.cohort.verify_integrity() is True
 
-    # Audit Gate I-B2: every signalized junction passes strict protected validation (3s yellow + 1s all-red)
     sig_juncs = [j for j in bundle.network.intersections if j.signal_plan is not None]
     assert len(sig_juncs) >= 2
     for junc in sig_juncs:
@@ -378,8 +338,6 @@ def test_realworld_municipal_disjoint_windows_and_zero_collisions(benchmark_id: 
         )
         assert ok is True and errs == []
 
-    # Closed-loop 0-collision verification across multiple disjoint windows (W0, W1, W4 — plus W2 for
-    # ingolstadt7) under MatchedFixed, MatchedMaxPressure, AND RealisticHuman!
     eval_indices = (0, 1, 2, 4) if benchmark_id == "ingolstadt7" else (0, 1, 4)
     for w_idx in eval_indices:
         win = bundle.windows[w_idx]
@@ -406,12 +364,18 @@ def test_realworld_municipal_disjoint_windows_and_zero_collisions(benchmark_id: 
             assert m["teleport_count"] == 0
             assert m["n_completed"] > 0
 
-        # Adaptive Max-Pressure must genuinely drain better than fixed-time signals (no stub-lane deadlock!)
-        assert win_res["MatchedMaxPressure"]["completion_rate"] > win_res["MatchedFixed"]["completion_rate"], (
+        # Max-Pressure should drain better than fixed-time (catches stub-lane starvation bugs)
+        assert (
+            win_res["MatchedMaxPressure"]["completion_rate"]
+            > win_res["MatchedFixed"]["completion_rate"]
+        ), (
             f"{benchmark_id} W{w_idx}: MP comp={win_res['MatchedMaxPressure']['completion_rate']:.3f} "
             f"<= Fix comp={win_res['MatchedFixed']['completion_rate']:.3f}"
         )
-        assert win_res["MatchedMaxPressure"]["mean_delay_all_s"] < win_res["MatchedFixed"]["mean_delay_all_s"], (
+        assert (
+            win_res["MatchedMaxPressure"]["mean_delay_all_s"]
+            < win_res["MatchedFixed"]["mean_delay_all_s"]
+        ), (
             f"{benchmark_id} W{w_idx}: MP delay={win_res['MatchedMaxPressure']['mean_delay_all_s']:.2f} "
             f">= Fix delay={win_res['MatchedFixed']['mean_delay_all_s']:.2f}"
         )

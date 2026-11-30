@@ -1,22 +1,16 @@
-"""Verified real-world municipal road network & disjoint time-window demand loaders.
+"""Verified real-world municipal road network and disjoint time-window demand loaders.
 
-Supports 4 verified real-world urban traffic benchmarks:
+Supports four urban traffic benchmarks:
   1. `berlin_doerpfeldstr` — DLR Berlin-Adlershof 9-junction corridor + empirical demand + crosswalks
-  2. `ingolstadt7`         — InTAS City of Ingolstadt 7-junction arterial + morning/afternoon rush demand
+  2. `ingolstadt7`         — InTAS City of Ingolstadt 7-junction arterial + peak-hour demand
   3. `cologne8`            — TAPAS City of Cologne 8-junction urban district + morning rush demand
-  4. `saltlake2_udot`      — Real UDOT ATSPM 2023-02-03 5-min empirical arrival counts (Signals 7241 & 7242)
-                             on idealized 2-junction corridor with engineered NEMA protected signals
-                             (explicitly NEVER citing RESCO's dummy 5s zero-yellow RL catalog as a real UDOT plan!)
+  4. `saltlake2_udot`      — Real UDOT ATSPM 2023-02-03 5-min empirical arrival counts (Signals
+                             7241 & 7242) on idealized 2-junction corridor with engineered NEMA
+                             protected signals (discarding RESCO's dummy 5s zero-yellow RL catalog)
 
-Enforces:
-- SHA-256 verification of all raw files against `configs/realworld/*_manifest.json`.
-- Audit Gate I-R3 (Anti-Pseudo-Replication): extracts 5 truly disjoint, non-overlapping time windows
-  across the full 1-hour real demand file with unique `cohort_sha256` per window.
-- Audit Gate I-B2: every loaded municipal network has strictly validated protected signal plans
-  (`validate_signal_plan(..., allow_permissive_g=False)` passing with 3 s yellow + 1 s all-red),
-  with every signal adaptation logged transparently.
-
-Pure NumPy + Python stdlib (+ `sumolib` via `load_sumo_network`); zero legacy `swarm/` imports.
+All raw files are SHA-256 verified against `configs/realworld/*_manifest.json`, demand is sliced
+into strictly disjoint time windows with unique `cohort_sha256`s, and signalized junctions are
+upgraded to strictly validated protected plans with every adaptation logged transparently.
 """
 
 from __future__ import annotations
@@ -24,7 +18,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -60,7 +54,7 @@ DemandSourceType = Literal["sumo_routes", "sumo_trips", "udot_atspm_csv"]
 
 @dataclass(frozen=True)
 class RealWorldBenchmarkSpec:
-    """Honest provenance & metadata registry entry for a real-world municipal benchmark."""
+    """Provenance and metadata registry entry for a real-world municipal benchmark."""
 
     benchmark_id: str
     display_name: str
@@ -113,7 +107,7 @@ REALWORLD_BENCHMARKS: dict[str, RealWorldBenchmarkSpec] = {
             "Perimeter-entry route prefixing for mid-corridor DLR trips so all spawns occur on true entry lanes",
             "Protected signal adaptation converting permissive 'g' conflicts to safe protected splits "
             "with 3.0 s yellow + 1.0 s all-red (allow_permissive_g=False) and full movement coverage",
-            "Uniform matched kinematic VehicleSpec envelope (I-B1) for apples-to-apples baseline comparison",
+            "Uniform matched kinematic VehicleSpec envelope for apples-to-apples baseline comparison",
         ),
         provenance_summary=(
             "Genuine DLR Berlin-Adlershof municipal topology, crosswalks, municipal signal timing structure, "
@@ -149,7 +143,7 @@ REALWORLD_BENCHMARKS: dict[str, RealWorldBenchmarkSpec] = {
             "Connected passenger-lane shortest-path routing in RoadNetwork (bus-only trips excluded)",
             "Protected signal adaptation converting permissive 'g' overlaps to strict protected splits "
             "with 3.0 s yellow + 1.0 s all-red (allow_permissive_g=False)",
-            "Uniform matched kinematic VehicleSpec envelope (I-B1)",
+            "Uniform matched kinematic VehicleSpec envelope",
         ),
         provenance_summary=(
             "Genuine InTAS City of Ingolstadt 7-signal corridor network and loop-calibrated peak-hour O-D "
@@ -184,7 +178,7 @@ REALWORLD_BENCHMARKS: dict[str, RealWorldBenchmarkSpec] = {
             "Connected passenger-lane shortest-path routing in RoadNetwork",
             "Protected signal adaptation converting permissive 'g' overlaps to strict protected splits "
             "with 3.0 s yellow + 1.0 s all-red (allow_permissive_g=False)",
-            "Uniform matched kinematic VehicleSpec envelope (I-B1)",
+            "Uniform matched kinematic VehicleSpec envelope",
         ),
         provenance_summary=(
             "Genuine TAPAS City of Cologne 8-signal district topology and morning-rush O-D demand; "
@@ -224,10 +218,10 @@ REALWORLD_BENCHMARKS: dict[str, RealWorldBenchmarkSpec] = {
         derived_or_engineered_components=(
             "Idealized 2-junction 200 m-link corridor geometry (saltlake2_400sX200w.net.xml)",
             "Engineered 4-phase NEMA protected signal plans (3.0 s yellow + 1.0 s all-red) explicitly "
-            "replacing RESCO's dummy 5 s zero-yellow RL action catalog (NEVER cited as a real UDOT plan)",
+            "replacing RESCO's dummy 5 s zero-yellow RL action catalog (never cited as a real UDOT plan)",
             "Deterministic within-5-min empirical arrival timestamps matching exact UDOT 5-min counts "
             "routed onto connected corridor lanes",
-            "Uniform matched kinematic VehicleSpec envelope (I-B1)",
+            "Uniform matched kinematic VehicleSpec envelope",
         ),
         provenance_summary=(
             "Real UDOT 2023-02-03 5-min empirical arrival counts on idealized 2-junction corridor with "
@@ -272,7 +266,7 @@ class MunicipalWindowCohort:
 
 @dataclass(frozen=True)
 class MunicipalScenarioBundle:
-    """Complete verified municipal benchmark: validated RoadNetwork + disjoint DemandCohorts."""
+    """Verified municipal benchmark: validated RoadNetwork + disjoint DemandCohorts."""
 
     spec: RealWorldBenchmarkSpec
     network: RoadNetwork
@@ -284,16 +278,18 @@ class MunicipalScenarioBundle:
 def verify_windows_disjoint(
     windows: Sequence[MunicipalWindowCohort],
 ) -> tuple[bool, list[str]]:
-    """Audit Gate I-R3: verify windows are strictly disjoint with unique `cohort_sha256`s."""
+    """Verify windows are strictly non-overlapping with unique `cohort_sha256`s."""
     errors: list[str] = []
     if len(windows) < 2:
         return True, errors
 
     ordered = sorted(windows, key=lambda w: (w.source_t_start_s, w.source_t_end_s))
-    for i in range(len(ordered)):
-        w = ordered[i]
+    for i, w in enumerate(ordered):
         if w.source_t_end_s <= w.source_t_start_s:
-            errors.append(f"Window {w.window_index} has invalid interval [{w.source_t_start_s}, {w.source_t_end_s}].")
+            errors.append(
+                f"Window {w.window_index} has invalid interval "
+                f"[{w.source_t_start_s}, {w.source_t_end_s}]."
+            )
         if not w.cohort.verify_integrity():
             errors.append(f"Window {w.window_index} failed cohort SHA-256 integrity verification.")
         if i + 1 < len(ordered):
@@ -301,20 +297,21 @@ def verify_windows_disjoint(
             if w.source_t_end_s > nxt.source_t_start_s + 1e-9:
                 errors.append(
                     f"Overlapping source intervals: window {w.window_index} "
-                    f"[{w.source_t_start_s}, {w.source_t_end_s}) overlaps window {nxt.window_index} "
-                    f"[{nxt.source_t_start_s}, {nxt.source_t_end_s})."
+                    f"[{w.source_t_start_s}, {w.source_t_end_s}) overlaps window "
+                    f"{nxt.window_index} [{nxt.source_t_start_s}, {nxt.source_t_end_s})."
                 )
 
     hashes = [w.cohort.cohort_sha256 for w in windows]
     if len(set(hashes)) != len(hashes):
-        errors.append("Duplicate cohort_sha256 detected across windows (pseudo-replication I-R3!).")
+        errors.append("Duplicate cohort_sha256 detected across windows (pseudo-replication).")
 
     seen_src_ids: set[str] = set()
     for w in windows:
         overlap = seen_src_ids.intersection(w.source_veh_ids)
         if overlap:
             errors.append(
-                f"Window {w.window_index} shares {len(overlap)} source vehicle IDs with an earlier window."
+                f"Window {w.window_index} shares {len(overlap)} source vehicle IDs "
+                "with an earlier window."
             )
         seen_src_ids.update(w.source_veh_ids)
 
@@ -338,7 +335,7 @@ def _connected_lane_chains_for_edges(
     edge_to_lanes: dict[str, tuple[str, ...]],
     edges: Sequence[str],
 ) -> list[tuple[str, ...]]:
-    """Find all valid connected lane paths traversing the exact `edges` sequence."""
+    """Find connected lane paths traversing the exact `edges` sequence."""
     if len(edges) < 2 or any(e not in edge_to_lanes for e in edges):
         return []
     cur: dict[str, tuple[str, ...]] = {lid: (lid,) for lid in edge_to_lanes[edges[0]]}
@@ -360,7 +357,7 @@ def _shortest_lane_paths_between_edges(
     from_edge: str,
     to_edge: str,
 ) -> list[tuple[str, ...]]:
-    """Find shortest connected lane paths (one per distinct reachable start lane) from `from_edge` to `to_edge`."""
+    """Find shortest connected lane paths (one per reachable start lane) from `from_edge` to `to_edge`."""
     if from_edge not in edge_to_lanes or to_edge not in edge_to_lanes or from_edge == to_edge:
         return []
     cand_paths: list[tuple[int, float, tuple[str, ...]]] = []
@@ -378,7 +375,7 @@ def _shortest_lane_paths_between_edges(
     if not cand_paths:
         return []
     min_hops = min(c[0] for c in cand_paths)
-    # Keep all parallel lane paths within +1 hop of minimum length so multi-lane approaches spread naturally
+    # Keep parallel paths within +1 hop so multi-lane approaches distribute traffic naturally
     return [c[2] for c in sorted(cand_paths) if c[0] <= min_hops + 1]
 
 
@@ -392,9 +389,8 @@ def _extract_raw_sumo_route_trips(
     network: RoadNetwork,
     edge_to_lanes: dict[str, tuple[str, ...]],
 ) -> list[tuple[float, str, tuple[str, ...]]]:
-    """Parse `<vehicle depart=...><route edges=.../></vehicle>` into `(depart_s, src_id, route_lanes)`."""
-    tree = ET.parse(rou_path)
-    root = tree.getroot()
+    """Parse `<vehicle depart=...><route edges=.../></vehicle>` into `(depart_s, src_id, lanes)`."""
+    root = ET.parse(rou_path).getroot()
     cache_exact: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
     cache_od: dict[tuple[str, str], list[tuple[str, ...]]] = {}
     rr_counter: dict[tuple[str, ...], int] = {}
@@ -421,7 +417,9 @@ def _extract_raw_sumo_route_trips(
             od_key = (edges[0], edges[-1])
             paths = cache_od.get(od_key)
             if paths is None:
-                paths = _shortest_lane_paths_between_edges(network, edge_to_lanes, edges[0], edges[-1])
+                paths = _shortest_lane_paths_between_edges(
+                    network, edge_to_lanes, edges[0], edges[-1]
+                )
                 cache_od[od_key] = paths
 
         if not paths:
@@ -439,9 +437,8 @@ def _extract_raw_sumo_od_trips(
     network: RoadNetwork,
     edge_to_lanes: dict[str, tuple[str, ...]],
 ) -> list[tuple[float, str, tuple[str, ...]]]:
-    """Parse `<trip id=... depart=... from=... to=.../>` into `(depart_s, src_id, route_lanes)`."""
-    tree = ET.parse(rou_path)
-    root = tree.getroot()
+    """Parse `<trip id=... depart=... from=... to=.../>` into `(depart_s, src_id, lanes)`."""
+    root = ET.parse(rou_path).getroot()
     cache_od: dict[tuple[str, str], list[tuple[str, ...]]] = {}
     rr_counter: dict[tuple[str, str], int] = {}
     out: list[tuple[float, str, tuple[str, ...]]] = []
@@ -454,12 +451,10 @@ def _extract_raw_sumo_od_trips(
             continue
         dep = float(child.attrib["depart"])
         src_id = str(child.attrib["id"])
-        e0 = str(child.attrib["from"])
-        e1 = str(child.attrib["to"])
-        od_key = (e0, e1)
+        od_key = (str(child.attrib["from"]), str(child.attrib["to"]))
         paths = cache_od.get(od_key)
         if paths is None:
-            paths = _shortest_lane_paths_between_edges(network, edge_to_lanes, e0, e1)
+            paths = _shortest_lane_paths_between_edges(network, edge_to_lanes, *od_key)
             cache_od[od_key] = paths
         if not paths:
             continue
@@ -481,14 +476,15 @@ def _parse_udot_0800_0900_rows(csv_path: Path) -> list[tuple[int, list[int]]]:
         for row in csv.reader(f):
             if not row or not row[0].startswith("2023-02-03 08:"):
                 continue
-            minute = int(row[0].split(":")[1])
-            bin_idx = minute // 5
+            bin_idx = int(row[0].split(":")[1]) // 5
             counts = [max(0, int(v)) for v in row[1:13]]
             if len(counts) == 12:
                 rows.append((bin_idx, counts))
     rows.sort(key=lambda pair: pair[0])
     if len(rows) != 12:
-        raise ValueError(f"Expected 12 5-min rows (08:00-09:00) in {csv_path.name}, got {len(rows)}.")
+        raise ValueError(
+            f"Expected 12 5-min rows (08:00-09:00) in {csv_path.name}, got {len(rows)}."
+        )
     return rows
 
 
@@ -497,18 +493,15 @@ def _extract_raw_udot_empirical_trips(
     network: RoadNetwork,
     edge_to_lanes: dict[str, tuple[str, ...]],
 ) -> list[tuple[float, str, tuple[str, ...]]]:
-    """Synthesize the 1-hour (08:00-09:00) corridor arrival stream directly from verified UDOT CSVs.
+    """Synthesize the 08:00-09:00 corridor arrival stream from verified UDOT ATSPM CSVs.
 
-    Uses ONLY the 12 genuine 5-minute UDOT ATSPM rows from Signals 7241 (`A3`) and 7242 (`B3`)
-    on 2023-02-03 and the corridor route templates in `saltlake2_400sX200w.flo.xml`. Each vehicle
-    enters from an external boundary approach once (zero double-counting on internal links
-    `A3B3`/`B3A3`), with through-corridor turns split proportionally to the downstream signal's
-    empirical 5-minute counts in that exact same 5-minute bin.
+    Each vehicle enters once from an external boundary approach (avoiding double-counting on
+    internal links `A3B3`/`B3A3`), with through-corridor splits weighted by the downstream
+    signal's empirical counts in that same 5-minute bin.
     """
     rows_7241 = dict(_parse_udot_0800_0900_rows(raw_dir / "udot_7241_2023-02-03.csv"))
     rows_7242 = dict(_parse_udot_0800_0900_rows(raw_dir / "udot_7242_2023-02-03.csv"))
 
-    # Parse canonical route edge templates from flo.xml
     flo_root = ET.parse(raw_dir / "saltlake2_400sX200w.flo.xml").getroot()
     route_lanes_map: dict[str, list[tuple[str, ...]]] = {}
     for r_el in flo_root.findall("route"):
@@ -527,21 +520,14 @@ def _extract_raw_udot_empirical_trips(
         if s <= 0:
             a = total // 2
             return a, total - a
-        a = int(round(total * (w_a / s)))
-        a = max(0, min(total, a))
+        a = max(0, min(total, int(round(total * (w_a / s)))))
         return a, total - a
 
     for bin_idx in range(12):
         t0 = bin_idx * 300.0
-        c1 = rows_7241[bin_idx]  # [EL, ET, ER, WL, WT, WR, NL, NT, NR, SL, ST, SR] at 7241 (A3)
-        c2 = rows_7242[bin_idx]  # [EL, ET, ER, WL, WT, WR, NL, NT, NR, SL, ST, SR] at 7242 (B3)
+        el1, et1, er1, _wl1, wt1, wr1, nl1, nt1, nr1, sl1, st1, sr1 = rows_7241[bin_idx]
+        _el2, et2, er2, wl2, wt2, wr2, nl2, nt2, nr2, sl2, st2, sr2 = rows_7242[bin_idx]
 
-        # Unpack empirical 5-minute counts at Signal 7241 (A3)
-        el1, et1, er1, _wl1, wt1, wr1, nl1, nt1, nr1, sl1, st1, sr1 = c1
-        # Unpack empirical 5-minute counts at Signal 7242 (B3)
-        _el2, et2, er2, wl2, wt2, wr2, nl2, nt2, nr2, sl2, st2, sr2 = c2
-
-        # Split corridor-traversing movements across connected downstream routes using same-bin empirical splits
         ett_n, etr_n = _split_count(et1, et2, er2)
         nrt_n, nrr_n = _split_count(nr1, et2, er2)
         wtt_n, wtr_n = _split_count(wt2, wt1, wr1)
@@ -579,7 +565,7 @@ def _extract_raw_udot_empirical_trips(
             if cnt <= 0 or rid not in route_lanes_map:
                 continue
             paths = route_lanes_map[rid]
-            # Stratified jittered arrival timestamps within [t0, t0 + 300) preserving exact count `cnt`
+            # Stratified jittered timestamps within [t0, t0 + 300) preserving exact bin count
             step = 300.0 / cnt
             offsets = (np.arange(cnt, dtype=np.float64) + rng.uniform(0.05, 0.95, size=cnt)) * step
             for k_idx, off in enumerate(offsets):
@@ -592,7 +578,7 @@ def _extract_raw_udot_empirical_trips(
 
 
 # =============================================================================
-# Geometry Rectification (Zero-Offset Opposing Lanes) & Perimeter Entry Routing
+# SUMO Geometry Rectification & Perimeter Entry Routing
 # =============================================================================
 
 
@@ -605,11 +591,10 @@ def _rectify_overlapping_opposing_lanes(
 ) -> tuple[RoadNetwork, list[tuple[str, str]]]:
     """Separate SUMO `spreadType='center'` opposing lanes whose centerlines overlap (< W + 0.35 m).
 
-    In some OSM-derived SUMO maps (notably Berlin-Adlershof Doerpfeldstrasse tram-shared road),
-    SUMO places opposing directions (`+e_2` and `-e_2`) on the exact same `(x, y)` centerline
-    (`0.00 m` apart), which 1D SUMO ignores but causes inevitable head-on collisions under unshrunk
-    2D OBB physics. Shifting overlapping antiparallel lanes rightward by `0.5 * target_center_sep_m`
-    restores physical 3.20 m right-hand-traffic geometry cleanly while preserving road connectivity.
+    On tram-shared OSM roads (notably Berlin Doerpfeldstrasse), SUMO lays `+e` and `-e` on the
+    exact same `(x, y)` centerline, which 1D SUMO ignores but causes head-on 2D OBB overlaps.
+    Shifting overlapping antiparallel carriageways rightward by `0.5 * target_center_sep_m`
+    restores 3.20 m right-hand traffic separation while keeping lane spacing and connectivity.
     """
     lids = sorted(network.lanes.keys())
     pts_map: dict[str, np.ndarray] = {}
@@ -631,8 +616,7 @@ def _rectify_overlapping_opposing_lanes(
     thresh = float(vehicle_width_m) + 0.35
     overlapping_pairs: list[tuple[str, str]] = []
     shift_lanes: set[str] = set()
-    for i in range(len(lids)):
-        l1 = lids[i]
+    for i, l1 in enumerate(lids):
         p1 = pts_map[l1]
         y1 = yaws_map[l1]
         c1 = p1.mean(axis=0)
@@ -656,8 +640,7 @@ def _rectify_overlapping_opposing_lanes(
     if not shift_lanes:
         return network, []
 
-    # Shift the entire carriageway (all lanes sharing edge_id) rigidly rightward together so
-    # adjacent same-direction lanes preserve their exact original 3.20 m lateral spacing!
+    # Shift the entire carriageway (all lanes sharing edge_id) rigidly to preserve lane spacing
     shift_edges = {network.lanes[lid].edge_id for lid in shift_lanes}
     shift_lanes = {lid for lid, lane in network.lanes.items() if lane.edge_id in shift_edges}
 
@@ -670,27 +653,15 @@ def _rectify_overlapping_opposing_lanes(
         lane = network.lanes[lid]
         xy = lane.path.xy
         yaw = lane.path.yaw
-        # Right-hand offset perpendicular to travel heading: (sin(yaw), -cos(yaw))
-        rx = np.sin(yaw) * half_sep
-        ry = -np.cos(yaw) * half_sep
-        shifted_xy = np.column_stack([xy[:, 0] + rx, xy[:, 1] + ry])
+        # Right-hand perpendicular offset: (sin(yaw), -cos(yaw))
+        shifted_xy = np.column_stack(
+            [xy[:, 0] + np.sin(yaw) * half_sep, xy[:, 1] - np.cos(yaw) * half_sep]
+        )
         new_path = PolylinePath.from_points(shifted_xy, resample_ds=0.5, smooth=False)
         start_shift[lid] = new_path.xy[0] - xy[0]
         end_shift[lid] = new_path.xy[-1] - xy[-1]
-        new_lanes[lid] = ApproachLane(
-            lane_id=lane.lane_id,
-            edge_id=lane.edge_id,
-            from_junction=lane.from_junction,
-            to_junction=lane.to_junction,
-            lane_index=lane.lane_index,
-            width_m=lane.width_m,
-            speed_limit_mps=lane.speed_limit_mps,
-            path=new_path,
-            is_entry=lane.is_entry,
-            is_exit=lane.is_exit,
-        )
+        new_lanes[lid] = replace(lane, path=new_path)
 
-    # Smoothly re-anchor incident movements so route polylines remain continuous
     new_movs: dict[str, Movement] = dict(network.movements)
     affected_juncs: set[str] = set()
     for mid, mov in network.movements.items():
@@ -704,20 +675,8 @@ def _rectify_overlapping_opposing_lanes(
         u = mov.path.s / max(1e-6, mov.path.total_length)
         new_xy = mov.path.xy + (1.0 - u)[:, None] * d0_v[None, :] + u[:, None] * d1_v[None, :]
         new_mpath = PolylinePath.from_points(new_xy, resample_ds=0.25, smooth=False)
-        new_movs[mid] = Movement(
-            movement_id=mov.movement_id,
-            junction_id=mov.junction_id,
-            from_lane_id=mov.from_lane_id,
-            to_lane_id=mov.to_lane_id,
-            from_edge_id=mov.from_edge_id,
-            to_edge_id=mov.to_edge_id,
-            turn=mov.turn,
-            speed_limit_mps=mov.speed_limit_mps,
-            path=new_mpath,
-            tl_link_index=mov.tl_link_index,
-        )
+        new_movs[mid] = replace(mov, path=new_mpath)
 
-    # Recompute exact swept-OBB conflict zones for affected junctions
     new_juncs: dict[str, Junction] = dict(network.junctions)
     for jid in affected_juncs:
         junc = network.junctions[jid]
@@ -745,18 +704,7 @@ def _rectify_overlapping_opposing_lanes(
                 )
                 if cz is not None:
                     confs.append(cz)
-        new_juncs[jid] = Junction(
-            junction_id=junc.junction_id,
-            xy=junc.xy,
-            radius_m=junc.radius_m,
-            incoming_lane_ids=junc.incoming_lane_ids,
-            outgoing_lane_ids=junc.outgoing_lane_ids,
-            movement_ids=junc.movement_ids,
-            conflicts=tuple(confs),
-            signal_plan=junc.signal_plan,
-            crosswalks=junc.crosswalks,
-            is_intersection=junc.is_intersection,
-        )
+        new_juncs[jid] = replace(junc, conflicts=tuple(confs))
 
     rectified = RoadNetwork(
         name=network.name,
@@ -772,13 +720,11 @@ def _rectify_overlapping_opposing_lanes(
 def _rectify_backward_tiny_movements(
     network: RoadNetwork,
 ) -> tuple[RoadNetwork, list[dict[str, Any]]]:
-    """Fix 1 cm SUMO XML rounding artifacts where a tiny straight connector points 180 deg backward.
+    """Fix 1 cm SUMO XML rounding glitches where a tiny straight connector flips 180 deg backward.
 
-    In `cologne8` (`133081987#3_0 -> 133081985#0_0`), XML 2-decimal rounding places `to_lane.xy[0]`
-    1 cm behind `from_lane.xy[-1]`, causing the 0.01 m movement polyline to flip 180 deg backward
-    (`yaw=-1.57` between two `+1.66` north-bound lanes) and momentarily spin traversing vehicles
-    sideways across the opposing lane. Trimming 0.10 m off `from_lane`'s end restores a smooth
-    0.09 m forward connector with continuous heading.
+    In `cologne8` (`133081987#3_0 -> 133081985#0_0`), 2-decimal XML rounding puts `to_lane.xy[0]`
+    1 cm behind `from_lane.xy[-1]`, flipping the 0.01 m connector yaw by 180 deg and spinning
+    vehicles sideways for one step. Pulling `from_lane` back by 0.10 m restores forward heading.
     """
     bad_movs: list[Movement] = []
     for mov in network.movements.values():
@@ -803,7 +749,6 @@ def _rectify_backward_tiny_movements(
     for mov in bad_movs:
         fl = new_lanes[mov.from_lane_id]
         tl = new_lanes[mov.to_lane_id]
-        # Pull from_lane endpoint back by 0.10 m along its incoming tangent so from_end -> to_start points forward
         s_cut = max(0.5, fl.length_m - 0.10)
         keep_mask = fl.path.s < s_cut - 1e-6
         old_end = fl.path.xy[-1].copy()
@@ -812,53 +757,19 @@ def _rectify_backward_tiny_movements(
         new_fl_xy = np.vstack([fl.path.xy[keep_mask], new_end[None, :]])
         new_fl_path = PolylinePath.from_points(new_fl_xy, resample_ds=0.5, smooth=False)
         end_delta = new_fl_path.xy[-1] - old_end
-        new_lanes[fl.lane_id] = ApproachLane(
-            lane_id=fl.lane_id,
-            edge_id=fl.edge_id,
-            from_junction=fl.from_junction,
-            to_junction=fl.to_junction,
-            lane_index=fl.lane_index,
-            width_m=fl.width_m,
-            speed_limit_mps=fl.speed_limit_mps,
-            path=new_fl_path,
-            is_entry=fl.is_entry,
-            is_exit=fl.is_exit,
-        )
+        new_lanes[fl.lane_id] = replace(fl, path=new_fl_path)
 
-        # Replace the flipped connector with a clean forward segment from new_fl_end to to_lane_start
         conn_xy = np.vstack([new_fl_path.xy[-1], tl.path.xy[0]])
         conn_path = PolylinePath.from_points(conn_xy, resample_ds=0.05, smooth=False)
-        new_movs[mov.movement_id] = Movement(
-            movement_id=mov.movement_id,
-            junction_id=mov.junction_id,
-            from_lane_id=mov.from_lane_id,
-            to_lane_id=mov.to_lane_id,
-            from_edge_id=mov.from_edge_id,
-            to_edge_id=mov.to_edge_id,
-            turn=mov.turn,
-            speed_limit_mps=mov.speed_limit_mps,
-            path=conn_path,
-            tl_link_index=mov.tl_link_index,
-        )
-        # Re-anchor any other outgoing movement from the same lane smoothly
+        new_movs[mov.movement_id] = replace(mov, path=conn_path)
+
         for omid, omov in list(new_movs.items()):
             if omid in bad_ids or omov.from_lane_id != fl.lane_id:
                 continue
             u = omov.path.s / max(1e-6, omov.path.total_length)
             re_xy = omov.path.xy + (1.0 - u)[:, None] * end_delta[None, :]
             re_path = PolylinePath.from_points(re_xy, resample_ds=0.25, smooth=False)
-            new_movs[omid] = Movement(
-                movement_id=omov.movement_id,
-                junction_id=omov.junction_id,
-                from_lane_id=omov.from_lane_id,
-                to_lane_id=omov.to_lane_id,
-                from_edge_id=omov.from_edge_id,
-                to_edge_id=omov.to_edge_id,
-                turn=omov.turn,
-                speed_limit_mps=omov.speed_limit_mps,
-                path=re_path,
-                tl_link_index=omov.tl_link_index,
-            )
+            new_movs[omid] = replace(omov, path=re_path)
 
         fixed_log.append(
             {
@@ -881,6 +792,36 @@ def _rectify_backward_tiny_movements(
     return updated, fixed_log
 
 
+def _min_obb_clearance_to_polyline(
+    x0: float,
+    y0: float,
+    yaw0: float,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    yaws: np.ndarray,
+    length_m: float,
+    width_m: float,
+) -> float:
+    d2 = (xs - x0) ** 2 + (ys - y0) ** 2
+    if float(d2.min()) > 36.0:
+        return float("inf")
+    min_sd = float("inf")
+    for idx in np.where(d2 <= 36.0)[0]:
+        _, sd = obb_signed_distance(
+            (x0, y0),
+            yaw0,
+            length_m,
+            width_m,
+            (float(xs[idx]), float(ys[idx])),
+            float(yaws[idx]),
+            length_m,
+            width_m,
+        )
+        if sd < min_sd:
+            min_sd = float(sd)
+    return min_sd
+
+
 def _trim_overlapping_entry_spawns(
     network: RoadNetwork,
     *,
@@ -892,23 +833,18 @@ def _trim_overlapping_entry_spawns(
 ) -> tuple[RoadNetwork, list[dict[str, Any]], set[str]]:
     """Trim start of any `is_entry` lane whose `s=0` spawn OBB overlaps active traffic.
 
-    In imported SUMO maps (e.g., `ingolstadt7:124812856#0_2`, `cologne8:132042183_0`), a
-    dead-end-start lane has zero incoming movements (`is_entry=True`), yet its `s=0` spawn
-    pose sits right at an interior junction where another active movement or exiting lane
-    overlaps the spawning vehicle's rear bumper. Because entry lanes have zero incoming
-    movements, trimming `2–5 m` from the upstream start pulls the spawn OBB cleanly clear
-    without breaking any movement continuity or dropping empirical trips.
-
-    Returns `(updated_network, trim_log, unsafe_entry_ids)`.
+    In imported SUMO maps (e.g. `ingolstadt7:124812856#0_2`, `cologne8:132042183_0`), a lane
+    with no incoming movements can still begin right inside an interior junction where passing
+    traffic clips a newly spawned car's rear bumper. Trimming 2-5 m upstream pulls the spawn
+    clear without breaking connectivity or dropping trips.
     """
     incoming_counts: dict[str, int] = {}
     for mov in network.movements.values():
         incoming_counts[mov.to_lane_id] = incoming_counts.get(mov.to_lane_id, 0) + 1
 
-    # Pre-cache movement & lane arrays for fast spatial prefiltering
     mov_arrays = [
-        (mid, mov.from_lane_id, mov.to_lane_id, mov.path.xy[:, 0], mov.path.xy[:, 1], mov.path.yaw)
-        for mid, mov in network.movements.items()
+        (mov.from_lane_id, mov.to_lane_id, mov.path.xy[:, 0], mov.path.xy[:, 1], mov.path.yaw)
+        for mov in network.movements.values()
     ]
     lane_arrays = [
         (olid, oln.path.xy[:, 0], oln.path.xy[:, 1], oln.path.yaw)
@@ -917,32 +853,22 @@ def _trim_overlapping_entry_spawns(
 
     def _min_spawn_clearance(lid: str, x0: float, y0: float, yaw0: float) -> float:
         min_sd = float("inf")
-        for _, from_l, to_l, xs, ys, yaws in mov_arrays:
+        for from_l, to_l, xs, ys, yaws in mov_arrays:
             if from_l == lid or to_l == lid:
                 continue
-            d2 = (xs - x0) ** 2 + (ys - y0) ** 2
-            if float(d2.min()) > 36.0:
-                continue
-            for idx in np.where(d2 <= 36.0)[0]:
-                _, sd = obb_signed_distance(
-                    (x0, y0), yaw0, vehicle_length_m, vehicle_width_m,
-                    (float(xs[idx]), float(ys[idx])), float(yaws[idx]), vehicle_length_m, vehicle_width_m,
-                )
-                if sd < min_sd:
-                    min_sd = float(sd)
+            sd = _min_obb_clearance_to_polyline(
+                x0, y0, yaw0, xs, ys, yaws, vehicle_length_m, vehicle_width_m
+            )
+            if sd < min_sd:
+                min_sd = sd
         for olid, xs, ys, yaws in lane_arrays:
             if olid == lid:
                 continue
-            d2 = (xs - x0) ** 2 + (ys - y0) ** 2
-            if float(d2.min()) > 36.0:
-                continue
-            for idx in np.where(d2 <= 36.0)[0]:
-                _, sd = obb_signed_distance(
-                    (x0, y0), yaw0, vehicle_length_m, vehicle_width_m,
-                    (float(xs[idx]), float(ys[idx])), float(yaws[idx]), vehicle_length_m, vehicle_width_m,
-                )
-                if sd < min_sd:
-                    min_sd = float(sd)
+            sd = _min_obb_clearance_to_polyline(
+                x0, y0, yaw0, xs, ys, yaws, vehicle_length_m, vehicle_width_m
+            )
+            if sd < min_sd:
+                min_sd = sd
         return min_sd
 
     new_lanes: dict[str, ApproachLane] = dict(network.lanes)
@@ -957,7 +883,6 @@ def _trim_overlapping_entry_spawns(
         if sd0 >= trigger_clearance_m:
             continue
 
-        # Must have zero incoming movements to trim upstream safely
         if incoming_counts.get(lid, 0) > 0:
             unsafe_entries.add(lid)
             continue
@@ -966,8 +891,7 @@ def _trim_overlapping_entry_spawns(
         chosen_idx: int | None = None
         chosen_sd = sd0
         for idx in range(1, len(s_arr)):
-            s_val = float(s_arr[idx])
-            if lane.length_m - s_val < min_remaining_length_m:
+            if lane.length_m - float(s_arr[idx]) < min_remaining_length_m:
                 break
             sd_k = _min_spawn_clearance(
                 lid,
@@ -984,26 +908,13 @@ def _trim_overlapping_entry_spawns(
             unsafe_entries.add(lid)
             continue
 
-        tail_xy = lane.path.xy[chosen_idx:]
-        new_path = PolylinePath.from_points(tail_xy, resample_ds=0.5, smooth=False)
-        trim_m = float(s_arr[chosen_idx])
-        new_lanes[lid] = ApproachLane(
-            lane_id=lane.lane_id,
-            edge_id=lane.edge_id,
-            from_junction=lane.from_junction,
-            to_junction=lane.to_junction,
-            lane_index=lane.lane_index,
-            width_m=lane.width_m,
-            speed_limit_mps=lane.speed_limit_mps,
-            path=new_path,
-            is_entry=lane.is_entry,
-            is_exit=lane.is_exit,
-        )
+        new_path = PolylinePath.from_points(lane.path.xy[chosen_idx:], resample_ds=0.5, smooth=False)
+        new_lanes[lid] = replace(lane, path=new_path)
         trim_log.append(
             {
                 "lane_id": lid,
                 "from_junction": lane.from_junction,
-                "trim_m": round(trim_m, 3),
+                "trim_m": round(float(s_arr[chosen_idx]), 3),
                 "old_len_m": round(lane.length_m, 3),
                 "new_len_m": round(new_path.total_length, 3),
                 "old_min_sd_m": round(sd0, 3),
@@ -1030,7 +941,7 @@ def _build_perimeter_entry_prefixes(
     *,
     excluded_entries: set[str] | None = None,
 ) -> dict[str, tuple[str, ...]]:
-    """Multi-source BFS from safe `network.entry_lane_ids` finding shortest entry prefix for every lane."""
+    """Multi-source BFS from safe `entry_lane_ids` finding the shortest entry prefix per lane."""
     excl = excluded_entries or set()
     prefixes: dict[str, tuple[str, ...]] = {}
     q: deque[str] = deque()
@@ -1055,50 +966,16 @@ def _build_perimeter_entry_prefixes(
 # =============================================================================
 
 
-def load_municipal_benchmark(
-    benchmark_id: str,
+def _load_and_rectify_network(
+    spec: RealWorldBenchmarkSpec,
+    raw_dir: Path,
     *,
-    data_root: str | Path | None = None,
-    window_starts_s: Sequence[float] | None = None,
-    window_duration_s: float | None = None,
-    verify_sha256: bool = True,
-    ensure_valid_protected_signals: bool = True,
-    require_perimeter_entries: bool = True,
-    min_same_lane_headway_s: float = 1.50,
-    v_max_mps: float = 13.89,
-    length_m: float = 4.5,
-    width_m: float = 1.85,
-    a_max_mps2: float = 2.8,
-    a_min_mps2: float = -5.5,
-    j_max_mps3: float = 4.0,
-    mu_lat: float = 0.65,
-) -> MunicipalScenarioBundle:
-    """Load a verified real-world municipal network and disjoint empirical demand windows.
-
-    Guarantees:
-    - All raw source files pass SHA-256 verification against `configs/realworld/*_manifest.json`.
-    - Zero-offset opposing lanes (e.g. Berlin Doerpfeldstrasse `spreadType='center'` tram-shared
-      segments) are rectified to 3.20 m right-hand separation so opposing 2D OBBs do not overlap.
-    - When `ensure_valid_protected_signals=True` (default), every signalized junction passes
-      `validate_signal_plan(..., allow_permissive_g=False)` with 3.0 s yellow + 1.0 s all-red.
-    - When `require_perimeter_entries=True` (default), mid-corridor trips are prefixed from their
-      nearest upstream perimeter entry lane so spawns never materialize mid-intersection.
-    - Extracted windows satisfy Audit Gate I-R3 (`verify_windows_disjoint(windows)` passes).
-    - Every route in every `DemandCohort` uses valid connected edges in `network`.
-    """
-    spec = get_benchmark_spec(benchmark_id)
-    droot = resolve_realworld_data_root(data_root)
-    raw_dir = droot / spec.data_subdir / "raw"
-    manifest_path = configs_realworld_dir() / spec.manifest_filename
-
-    verified_hashes: dict[str, str] = {}
-    if verify_sha256:
-        required_files = (spec.net_filename,) + spec.demand_filenames
-        verified_hashes = verify_manifest_sha256(manifest_path, raw_dir, filenames=required_files)
-
-    net_path = raw_dir / spec.net_filename
+    ensure_valid_protected_signals: bool,
+    length_m: float,
+    width_m: float,
+) -> tuple[RoadNetwork, dict[str, dict[str, Any]], set[str]]:
     raw_net = load_sumo_network(
-        net_path,
+        raw_dir / spec.net_filename,
         name=spec.benchmark_id,
         include_uturns=False,
         compute_conflict_zones=True,
@@ -1108,27 +985,23 @@ def load_municipal_benchmark(
         vehicle_width_m=width_m,
     )
 
-    # Separate any zero-offset SUMO spreadType="center" opposing lanes BEFORE signal validation
+    # Rectify SUMO geometry quirks before validating or building protected signals
     raw_net, rectified_pairs = _rectify_overlapping_opposing_lanes(
         raw_net,
         vehicle_length_m=length_m,
         vehicle_width_m=width_m,
         target_center_sep_m=3.20,
     )
-
-    # Pull back any entry lane whose s=0 spawn OBB overlaps another active lane/movement
     raw_net, trimmed_entries, unsafe_entries = _trim_overlapping_entry_spawns(
         raw_net,
         vehicle_length_m=length_m,
         vehicle_width_m=width_m,
     )
-
-    # Fix any 1 cm SUMO XML rounding artifact where a tiny straight connector flips 180 deg backward
     raw_net, fixed_tiny_movs = _rectify_backward_tiny_movements(raw_net)
 
     sig_logs: dict[str, dict[str, Any]] = {}
     if ensure_valid_protected_signals:
-        # For saltlake2_udot, NEVER preserve RESCO's dummy 5s RL catalog!
+        # Never preserve RESCO's dummy 5s zero-yellow RL catalog for saltlake2_udot
         preserve_raw = spec.benchmark_id != "saltlake2_udot"
         net, sig_logs = with_valid_protected_signals(
             raw_net,
@@ -1139,7 +1012,6 @@ def load_municipal_benchmark(
             all_red_s=1.0,
             preserve_valid_raw=preserve_raw,
         )
-        # Double-check Audit Gate I-B2 on every signalized junction
         for junc in net.intersections:
             if junc.signal_plan is not None:
                 ok, errs = validate_signal_plan(
@@ -1152,7 +1024,8 @@ def load_municipal_benchmark(
                 )
                 if not ok:
                     raise RuntimeError(
-                        f"Municipal signal plan failed I-B2 validation at {spec.benchmark_id}:{junc.junction_id}: {errs}"
+                        f"Municipal signal plan failed protected validation at "
+                        f"{spec.benchmark_id}:{junc.junction_id}: {errs}"
                     )
     else:
         net = raw_net
@@ -1176,40 +1049,59 @@ def load_municipal_benchmark(
             "n_fixed": len(fixed_tiny_movs),
             "fixed": fixed_tiny_movs,
         }
+    return net, sig_logs, unsafe_entries
 
+
+def _extract_benchmark_trips(
+    spec: RealWorldBenchmarkSpec,
+    raw_dir: Path,
+    net: RoadNetwork,
+) -> list[tuple[float, str, tuple[str, ...]]]:
     edge_to_lanes = _index_edge_to_lanes(net)
-
-    # Extract full-horizon empirical arrival stream from verified raw files
     if spec.demand_source_type == "sumo_routes":
-        all_trips = _extract_raw_sumo_route_trips(raw_dir / spec.demand_filenames[0], net, edge_to_lanes)
-    elif spec.demand_source_type == "sumo_trips":
-        all_trips = _extract_raw_sumo_od_trips(raw_dir / spec.demand_filenames[0], net, edge_to_lanes)
-    elif spec.demand_source_type == "udot_atspm_csv":
-        all_trips = _extract_raw_udot_empirical_trips(raw_dir, net, edge_to_lanes)
-    else:
-        raise ValueError(f"Unsupported demand_source_type: {spec.demand_source_type!r}")
+        return _extract_raw_sumo_route_trips(raw_dir / spec.demand_filenames[0], net, edge_to_lanes)
+    if spec.demand_source_type == "sumo_trips":
+        return _extract_raw_sumo_od_trips(raw_dir / spec.demand_filenames[0], net, edge_to_lanes)
+    if spec.demand_source_type == "udot_atspm_csv":
+        return _extract_raw_udot_empirical_trips(raw_dir, net, edge_to_lanes)
+    raise ValueError(f"Unsupported demand_source_type: {spec.demand_source_type!r}")
 
+
+def _slice_disjoint_windows(
+    spec: RealWorldBenchmarkSpec,
+    net: RoadNetwork,
+    all_trips: Sequence[tuple[float, str, tuple[str, ...]]],
+    *,
+    starts: Sequence[float],
+    dur: float,
+    require_perimeter_entries: bool,
+    unsafe_entries: set[str],
+    min_same_lane_headway_s: float,
+    v_max_mps: float,
+    length_m: float,
+    width_m: float,
+    a_max_mps2: float,
+    a_min_mps2: float,
+    j_max_mps3: float,
+    mu_lat: float,
+) -> tuple[list[MunicipalWindowCohort], int, float]:
     entry_prefixes = (
         _build_perimeter_entry_prefixes(net, excluded_entries=unsafe_entries)
         if require_perimeter_entries
         else {}
     )
-
-    starts = tuple(float(s) for s in (window_starts_s if window_starts_s is not None else spec.default_window_starts_s))
-    dur = float(window_duration_s if window_duration_s is not None else spec.default_window_duration_s)
-    if dur <= 0.0:
-        raise ValueError(f"window_duration_s must be > 0, got {dur}.")
-
     windows: list[MunicipalWindowCohort] = []
     n_headway_shifted = 0
     max_headway_shift_s = 0.0
+
     for w_idx, t_start in enumerate(starts):
         t_end = t_start + dur
         in_win = [item for item in all_trips if t_start - 1e-9 <= item[0] < t_end - 1e-9]
         specs: list[VehicleSpec] = []
         src_ids: list[str] = []
         last_t_by_origin: dict[str, float] = {}
-        for k_idx, (t_raw, src_id, route_lanes) in enumerate(in_win):
+
+        for t_raw, src_id, route_lanes in in_win:
             eff_lanes = route_lanes
             if require_perimeter_entries and (
                 not net.lanes[eff_lanes[0]].is_entry or eff_lanes[0] in unsafe_entries
@@ -1221,8 +1113,8 @@ def load_municipal_benchmark(
 
             route_edges = tuple(net.lanes[lid].edge_id for lid in eff_lanes)
             t_rel = round(max(0.0, t_raw - t_start), 6)
-            # Enforce physically feasible single-lane entry headway (matching SUMO's MSInsertionControl)
-            # so simultaneous 0.00 s same-lane XML departures cannot stack faster than lane saturation flow.
+            # Enforce physical single-lane entry headway (like SUMO MSInsertionControl) so
+            # simultaneous 0.00 s XML departures don't stack faster than lane saturation flow
             if min_same_lane_headway_s > 0.0:
                 prev_t = last_t_by_origin.get(eff_lanes[0])
                 if prev_t is not None and t_rel < prev_t + min_same_lane_headway_s - 1e-9:
@@ -1231,6 +1123,7 @@ def load_municipal_benchmark(
                     t_rel = new_t
                     n_headway_shifted += 1
                 last_t_by_origin[eff_lanes[0]] = t_rel
+
             specs.append(
                 VehicleSpec(
                     veh_id=f"{spec.benchmark_id}_w{w_idx}_{len(specs):04d}",
@@ -1251,12 +1144,7 @@ def load_municipal_benchmark(
             src_ids.append(src_id)
 
         eff_dur = max(dur, max((sp.t_arrive for sp in specs), default=0.0) + 1e-3)
-        cohort = make_custom_demand(
-            net,
-            specs,
-            seed=int(round(t_start)),
-            duration_s=eff_dur,
-        )
+        cohort = make_custom_demand(net, specs, seed=int(round(t_start)), duration_s=eff_dur)
         windows.append(
             MunicipalWindowCohort(
                 benchmark_id=spec.benchmark_id,
@@ -1270,6 +1158,75 @@ def load_municipal_benchmark(
             )
         )
 
+    return windows, n_headway_shifted, max_headway_shift_s
+
+
+def load_municipal_benchmark(
+    benchmark_id: str,
+    *,
+    data_root: str | Path | None = None,
+    window_starts_s: Sequence[float] | None = None,
+    window_duration_s: float | None = None,
+    verify_sha256: bool = True,
+    ensure_valid_protected_signals: bool = True,
+    require_perimeter_entries: bool = True,
+    min_same_lane_headway_s: float = 1.50,
+    v_max_mps: float = 13.89,
+    length_m: float = 4.5,
+    width_m: float = 1.85,
+    a_max_mps2: float = 2.8,
+    a_min_mps2: float = -5.5,
+    j_max_mps3: float = 4.0,
+    mu_lat: float = 0.65,
+) -> MunicipalScenarioBundle:
+    """Load a SHA-256 verified municipal network and disjoint empirical demand windows."""
+    spec = get_benchmark_spec(benchmark_id)
+    droot = resolve_realworld_data_root(data_root)
+    raw_dir = droot / spec.data_subdir / "raw"
+    manifest_path = configs_realworld_dir() / spec.manifest_filename
+
+    verified_hashes: dict[str, str] = {}
+    if verify_sha256:
+        required_files = (spec.net_filename,) + spec.demand_filenames
+        verified_hashes = verify_manifest_sha256(manifest_path, raw_dir, filenames=required_files)
+
+    net, sig_logs, unsafe_entries = _load_and_rectify_network(
+        spec,
+        raw_dir,
+        ensure_valid_protected_signals=ensure_valid_protected_signals,
+        length_m=length_m,
+        width_m=width_m,
+    )
+    all_trips = _extract_benchmark_trips(spec, raw_dir, net)
+
+    starts = tuple(
+        float(s)
+        for s in (window_starts_s if window_starts_s is not None else spec.default_window_starts_s)
+    )
+    dur = float(
+        window_duration_s if window_duration_s is not None else spec.default_window_duration_s
+    )
+    if dur <= 0.0:
+        raise ValueError(f"window_duration_s must be > 0, got {dur}.")
+
+    windows, n_headway_shifted, max_headway_shift_s = _slice_disjoint_windows(
+        spec,
+        net,
+        all_trips,
+        starts=starts,
+        dur=dur,
+        require_perimeter_entries=require_perimeter_entries,
+        unsafe_entries=unsafe_entries,
+        min_same_lane_headway_s=min_same_lane_headway_s,
+        v_max_mps=v_max_mps,
+        length_m=length_m,
+        width_m=width_m,
+        a_max_mps2=a_max_mps2,
+        a_min_mps2=a_min_mps2,
+        j_max_mps3=j_max_mps3,
+        mu_lat=mu_lat,
+    )
+
     if n_headway_shifted > 0:
         sig_logs["_entry_headway_regularization"] = {
             "action": "enforced_physical_min_same_lane_entry_headway",
@@ -1280,7 +1237,7 @@ def load_municipal_benchmark(
 
     ok_disjoint, disj_errs = verify_windows_disjoint(windows)
     if not ok_disjoint:
-        raise ValueError(f"Window disjointness audit (I-R3) failed for {spec.benchmark_id}: {disj_errs}")
+        raise ValueError(f"Window disjointness check failed for {spec.benchmark_id}: {disj_errs}")
 
     return MunicipalScenarioBundle(
         spec=spec,
