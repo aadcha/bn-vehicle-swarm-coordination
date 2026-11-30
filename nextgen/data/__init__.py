@@ -1,4 +1,4 @@
-"""Disjoint topology/seed splits and unbiased causal multi-topology dataset pipeline."""
+"""Disjoint topology/seed splits and causal multi-topology dataset pipeline."""
 
 from nextgen.data.dataset import (
     BehaviorPolicyName,
@@ -6,7 +6,6 @@ from nextgen.data.dataset import (
     JunctionStepSample,
     file_sha256,
     generate_episode,
-    generate_train_val_datasets,
     load_episode_dataset,
     save_episode_dataset,
     summarize_episodes,
@@ -41,7 +40,6 @@ __all__ = [
     "assert_split_disjoint",
     "file_sha256",
     "generate_episode",
-    "generate_train_val_datasets",
     "load_episode_dataset",
     "save_episode_dataset",
     "summarize_episodes",

@@ -1,13 +1,13 @@
-"""Single source of truth for strictly disjoint Train / Val / Zero-Shot Test splits (I-R2).
+"""Strictly disjoint topology and seed registry for train / val / zero-shot test splits.
 
-Enforces zero topology overlap, zero geometry-signature overlap, and zero seed overlap
-between `train`, `val`, and `zero_shot_test`. Any attempt by dataset generation or training
-to access a `zero_shot_test` topology or seed raises `ValueError`.
+Zero topology overlap, zero geometry-signature overlap, and zero seed overlap are
+enforced both at import time and on every dataset/training episode request.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Literal
 
 from nextgen.env.network import RoadNetwork, build_grid_network
@@ -63,10 +63,6 @@ class TopologySpec:
             name=self.name,
         )
 
-
-# =============================================================================
-# Pre-Registered Strictly Disjoint Topology & Seed Split Registry (I-R2)
-# =============================================================================
 
 TRAIN_TOPOLOGIES: tuple[TopologySpec, ...] = (
     TopologySpec(
@@ -173,6 +169,7 @@ VAL_TOPOLOGIES: tuple[TopologySpec, ...] = (
     ),
 )
 
+# Larger unseen grids reserved exclusively for final zero-shot evaluation
 ZERO_SHOT_TEST_TOPOLOGIES: tuple[TopologySpec, ...] = (
     TopologySpec(
         name="unseen_grid3x3_asym",
@@ -212,14 +209,16 @@ ALL_TOPOLOGIES: dict[str, TopologySpec] = {
     for spec in specs
 }
 
-ZERO_SHOT_TEST_NAMES: frozenset[str] = frozenset(spec.name for spec in ZERO_SHOT_TEST_TOPOLOGIES)
+ZERO_SHOT_TEST_NAMES: frozenset[str] = frozenset(
+    spec.name for spec in ZERO_SHOT_TEST_TOPOLOGIES
+)
 ZERO_SHOT_TEST_SEEDS: frozenset[int] = frozenset(
     s for spec in ZERO_SHOT_TEST_TOPOLOGIES for s in spec.seed_range
 )
 
 
 def assert_split_disjoint() -> None:
-    """Strictly verify zero topology overlap, zero geometry overlap, and zero seed overlap."""
+    """Verify zero topology, geometry-signature, or seed overlap across splits."""
     names_by_split: dict[SplitName, set[str]] = {}
     sigs_by_split: dict[SplitName, set[tuple[object, ...]]] = {}
     seeds_by_split: dict[SplitName, set[int]] = {}
@@ -232,11 +231,18 @@ def assert_split_disjoint() -> None:
         seeds: set[int] = set()
         for spec in specs:
             if spec.split != split_name:
-                raise AssertionError(f"Topology {spec.name!r} declares split={spec.split!r}, expected {split_name!r}.")
+                raise AssertionError(
+                    f"Topology {spec.name!r} declares split={spec.split!r}, "
+                    f"expected {split_name!r}."
+                )
             if spec.name in names:
-                raise AssertionError(f"Duplicate topology name {spec.name!r} in split {split_name!r}.")
+                raise AssertionError(
+                    f"Duplicate topology name {spec.name!r} in split {split_name!r}."
+                )
             if spec.seed_min > spec.seed_max:
-                raise AssertionError(f"Invalid seed range [{spec.seed_min}, {spec.seed_max}] for {spec.name!r}.")
+                raise AssertionError(
+                    f"Invalid seed range [{spec.seed_min}, {spec.seed_max}] for {spec.name!r}."
+                )
             names.add(spec.name)
             sigs.add(spec.geometry_signature)
             seeds.update(spec.seed_range)
@@ -244,22 +250,23 @@ def assert_split_disjoint() -> None:
         sigs_by_split[split_name] = sigs
         seeds_by_split[split_name] = seeds
 
-    splits = list(SPLIT_TOPOLOGIES.keys())
-    for i in range(len(splits)):
-        for j in range(i + 1, len(splits)):
-            sa, sb = splits[i], splits[j]
-            name_ov = names_by_split[sa] & names_by_split[sb]
-            if name_ov:
-                raise AssertionError(f"Topology name overlap between {sa!r} and {sb!r}: {sorted(name_ov)}")
-            sig_ov = sigs_by_split[sa] & sigs_by_split[sb]
-            if sig_ov:
-                raise AssertionError(f"Topology geometry overlap between {sa!r} and {sb!r}: {sig_ov}")
-            seed_ov = seeds_by_split[sa] & seeds_by_split[sb]
-            if seed_ov:
-                raise AssertionError(
-                    f"Seed overlap between {sa!r} and {sb!r}: {len(seed_ov)} overlapping seeds "
-                    f"(e.g. {sorted(seed_ov)[:5]})."
-                )
+    for sa, sb in combinations(SPLIT_TOPOLOGIES.keys(), 2):
+        name_ov = names_by_split[sa] & names_by_split[sb]
+        if name_ov:
+            raise AssertionError(
+                f"Topology name overlap between {sa!r} and {sb!r}: {sorted(name_ov)}"
+            )
+        sig_ov = sigs_by_split[sa] & sigs_by_split[sb]
+        if sig_ov:
+            raise AssertionError(
+                f"Topology geometry overlap between {sa!r} and {sb!r}: {sig_ov}"
+            )
+        seed_ov = seeds_by_split[sa] & seeds_by_split[sb]
+        if seed_ov:
+            raise AssertionError(
+                f"Seed overlap between {sa!r} and {sb!r}: {len(seed_ov)} overlapping seeds "
+                f"(e.g. {sorted(seed_ov)[:5]})."
+            )
 
 
 def validate_topology_and_seed_for_split(
@@ -267,34 +274,42 @@ def validate_topology_and_seed_for_split(
     seed: int,
     allowed_split: Literal["train", "val"],
 ) -> TopologySpec:
-    """Runtime I-R2 guard: reject any zero-shot test topology/seed or split mismatch."""
+    """Guard against train/val leakage of zero-shot test topologies, seeds, or mismatched splits."""
     assert_split_disjoint()
     if allowed_split not in ("train", "val"):
-        raise ValueError(f"Dataset generation only allows 'train' or 'val', got {allowed_split!r}.")
+        raise ValueError(
+            f"Dataset generation only allows 'train' or 'val', got {allowed_split!r}."
+        )
     if topology_name in ZERO_SHOT_TEST_NAMES:
         raise ValueError(
-            f"I-R2 violation: zero-shot test topology {topology_name!r} is strictly forbidden in {allowed_split!r}!"
+            f"I-R2 violation: zero-shot test topology {topology_name!r} "
+            f"is strictly forbidden in {allowed_split!r}!"
         )
     if int(seed) in ZERO_SHOT_TEST_SEEDS:
         raise ValueError(
-            f"I-R2 violation: zero-shot test seed {seed} is strictly forbidden in {allowed_split!r}!"
+            f"I-R2 violation: zero-shot test seed {seed} "
+            f"is strictly forbidden in {allowed_split!r}!"
         )
     spec = ALL_TOPOLOGIES.get(topology_name)
     if spec is None:
-        raise ValueError(f"Unknown topology {topology_name!r}; registered topologies: {sorted(ALL_TOPOLOGIES)}.")
+        raise ValueError(
+            f"Unknown topology {topology_name!r}; "
+            f"registered topologies: {sorted(ALL_TOPOLOGIES)}."
+        )
     if spec.split != allowed_split:
         raise ValueError(
-            f"I-R2 violation: topology {topology_name!r} belongs to split {spec.split!r}, not {allowed_split!r}."
+            f"I-R2 violation: topology {topology_name!r} belongs to split {spec.split!r}, "
+            f"not {allowed_split!r}."
         )
     if not (spec.seed_min <= int(seed) <= spec.seed_max):
         raise ValueError(
-            f"I-R2 violation: seed {seed} outside allowed range [{spec.seed_min}, {spec.seed_max}] "
-            f"for {topology_name!r} ({allowed_split!r})."
+            f"I-R2 violation: seed {seed} outside allowed range "
+            f"[{spec.seed_min}, {spec.seed_max}] for {topology_name!r} ({allowed_split!r})."
         )
     return spec
 
 
-# Verify registry integrity immediately at import time
+# Fail fast at import time if anyone edits the registry into an overlapping state
 assert_split_disjoint()
 
 __all__ = [

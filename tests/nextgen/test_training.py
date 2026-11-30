@@ -1,8 +1,9 @@
-"""V2.2 unified training & verification tests: multi-lane grid geometry, I-R2 split disjointness,
-fixed MAPPO primitives (once-per-pair DAG-causal credit), V2.2 DBN & Policy weights_only + SHA-256
-loading + portable metadata, I-D1 bit-for-bit prefix causality (0.00e+00), I-D3 held-out VAL
-calibration across all 3 regimes (incl. learned pedestrian roots), standalone `neural_dbn_pure`
-zero-collision & smooth curve braking on multi-lane + pedestrian VAL, and Gate I-D2 ablations.
+"""Training pipeline verification tests.
+
+Covers multi-lane grid geometry, strict split disjointness, MAPPO credit assignment,
+fail-loud manifest/checkpoint loading, prefix causality, held-out VAL DBN calibration
+across all three regimes (including pedestrian root nodes), and standalone pure policy
+safety + causal DBN ablations.
 """
 
 from __future__ import annotations
@@ -36,6 +37,12 @@ from nextgen.env.pedestrians import build_crosswalk_conflict_table
 from nextgen.policy.coordinator import EmergentDBNCoordinator, resolve_artifact_path
 from nextgen.policy.meu import MEUConfig
 from nextgen.policy.weaving_policy import DBNWeavingPolicy
+from nextgen.train.common import (
+    load_verified_checkpoint_meta,
+    save_checkpoint,
+    to_portable_relpath,
+    write_json_meta,
+)
 from nextgen.train.train_dbn import (
     V22_BALANCED_TRAIN_PLAN,
     V22_BOOTSTRAP_TRAIN_PLAN,
@@ -60,23 +67,29 @@ from nextgen.train.train_policy import (
     make_split_episode,
 )
 
-V22_DATASET_DIR = "outputs/nextgen/datasets_v22"
-V22_DBN_CKPT = "outputs/nextgen/models/dbn_updater_v22.pt"
-V22_DBN_META = "outputs/nextgen/models/dbn_updater_v22_meta.json"
-V22_POL_CKPT = "outputs/nextgen/models/weaving_policy_v22.pt"
-V22_POL_META = "outputs/nextgen/models/weaving_policy_v22_meta.json"
+DATASET_DIR = "outputs/nextgen/datasets_v22"
+DBN_CKPT = "outputs/nextgen/models/dbn_updater_v22.pt"
+DBN_META = "outputs/nextgen/models/dbn_updater_v22_meta.json"
+POL_CKPT = "outputs/nextgen/models/weaving_policy_v22.pt"
+POL_META = "outputs/nextgen/models/weaving_policy_v22_meta.json"
 
 
 # =============================================================================
-# 1. Multi-Lane Grid Geometry, Signals, Crosswalks & 1-Lane Bit-Parity
+# 1. Multi-Lane Grid Geometry, Signals, Crosswalks & 1-Lane Parity
 # =============================================================================
 
 
 def test_build_grid_network_multilane_2lane_geometry_conflicts_signals_crosswalks() -> None:
-    """Verify lanes_per_direction=2 creates clean 2-lane right-hand geometry, conflicts, signals, crosswalks."""
+    """Verify lanes_per_direction=2 creates valid 2-lane geometry, conflicts, signals, crosswalks."""
     net = build_grid_network(
-        1, 2, block_lengths_x=(40.0,), lanes_per_direction=2,
-        lane_width=3.5, speed_limit=13.89, fringe_length=90.0, name="test_arterial_2lane",
+        1,
+        2,
+        block_lengths_x=(40.0,),
+        lanes_per_direction=2,
+        lane_width=3.5,
+        speed_limit=13.89,
+        fringe_length=90.0,
+        name="test_arterial_2lane",
     )
     assert len(net.intersections) == 2
     assert len(net.entry_lane_ids) == 12
@@ -120,15 +133,22 @@ def test_build_grid_network_multilane_2lane_geometry_conflicts_signals_crosswalk
         assert coll is True and sd < 0.0
 
     for j in net.intersections:
-        assert j.signal_plan is not None and j.signal_plan.program_id == "nema_nema_protected" and j.signal_plan.is_valid
-    net_split = build_grid_network(1, 2, block_lengths_x=(40.0,), lanes_per_direction=2, signal_style="split")
+        assert (
+            j.signal_plan is not None
+            and j.signal_plan.program_id == "nema_nema_protected"
+            and j.signal_plan.is_valid
+        )
+    net_split = build_grid_network(
+        1, 2, block_lengths_x=(40.0,), lanes_per_direction=2, signal_style="split"
+    )
     assert all(j.signal_plan is not None and j.signal_plan.is_valid for j in net_split.intersections)
 
     cw_table = build_crosswalk_conflict_table(net)
     for j in net.intersections:
         assert len(j.crosswalks) == 4
         for cw in j.crosswalks:
-            assert abs(math.hypot(cw.end_xy[0] - cw.start_xy[0], cw.end_xy[1] - cw.start_xy[1]) - 15.0) < 1e-6
+            cw_len = math.hypot(cw.end_xy[0] - cw.start_xy[0], cw.end_xy[1] - cw.start_xy[1])
+            assert abs(cw_len - 15.0) < 1e-6
             assert len(cw_table.conflicts_for_crosswalk(cw.crosswalk_id)) >= 8
 
     with pytest.raises(ValueError):
@@ -136,10 +156,18 @@ def test_build_grid_network_multilane_2lane_geometry_conflicts_signals_crosswalk
 
 
 def test_build_grid_network_single_lane_bit_for_bit_backward_compat() -> None:
-    """Verify lanes_per_direction=1 default matches explicit 1-lane bit-for-bit."""
-    net_def = build_grid_network(2, 2, block_lengths_x=(100.0,), block_lengths_y=(100.0,), fringe_length=95.0, name="g2x2")
+    """Verify default lanes_per_direction=1 matches explicit 1-lane bit-for-bit."""
+    net_def = build_grid_network(
+        2, 2, block_lengths_x=(100.0,), block_lengths_y=(100.0,), fringe_length=95.0, name="g2x2"
+    )
     net_exp = build_grid_network(
-        2, 2, block_lengths_x=(100.0,), block_lengths_y=(100.0,), lanes_per_direction=1, fringe_length=95.0, name="g2x2"
+        2,
+        2,
+        block_lengths_x=(100.0,),
+        block_lengths_y=(100.0,),
+        lanes_per_direction=1,
+        fringe_length=95.0,
+        name="g2x2",
     )
     assert set(net_def.lanes.keys()) == set(net_exp.lanes.keys())
     assert set(net_def.movements.keys()) == set(net_exp.movements.keys())
@@ -155,29 +183,33 @@ def test_build_grid_network_single_lane_bit_for_bit_backward_compat() -> None:
 
 
 # =============================================================================
-# 2. I-R2 Strict Disjointness & Fixed MAPPO Credit Assignment Unit Checks
+# 2. Split Disjointness, Fail-Loud I/O & MAPPO Credit Assignment
 # =============================================================================
 
 
-def test_ir2_strict_disjointness_with_v22_topologies_plans_and_mappo_credit() -> None:
-    """I-R2 split isolation across all v2.2 plans/suites + once-per-pair DAG-causal credit."""
+def test_split_disjointness_plans_and_mappo_credit() -> None:
+    """Verify split isolation across all training/val plans and DAG-causal collision credit."""
     assert_split_disjoint()
     train_names = {s.name for s in TRAIN_TOPOLOGIES}
     val_names = {s.name for s in VAL_TOPOLOGIES}
     test_names = {s.name for s in SPLIT_TOPOLOGIES["zero_shot_test"]}
     assert test_names == {"unseen_grid3x3_asym", "unseen_grid4x4_city"}
-    assert not (train_names & val_names) and not (train_names & test_names) and not (val_names & test_names)
+    assert not (train_names & val_names)
+    assert not (train_names & test_names)
+    assert not (val_names & test_names)
 
     for plan in (V22_BOOTSTRAP_TRAIN_PLAN, V22_BALANCED_TRAIN_PLAN):
         for item in plan:
             assert item.split == "train" and item.topology_name in train_names
-            assert item.topology_name not in ZERO_SHOT_TEST_NAMES and item.seed not in ZERO_SHOT_TEST_SEEDS
+            assert item.topology_name not in ZERO_SHOT_TEST_NAMES
+            assert item.seed not in ZERO_SHOT_TEST_SEEDS
             validate_topology_and_seed_for_split(item.topology_name, item.seed, "train")
 
     for plan in (V22_VAL_BEHAVIORAL_PLAN, V22_VAL_ONPOLICY_PLAN, V22_VAL_PEDESTRIAN_PLAN):
         for item in plan:
             assert item.split == "val" and item.topology_name in val_names
-            assert item.topology_name not in ZERO_SHOT_TEST_NAMES and item.seed not in ZERO_SHOT_TEST_SEEDS
+            assert item.topology_name not in ZERO_SHOT_TEST_NAMES
+            assert item.seed not in ZERO_SHOT_TEST_SEEDS
             validate_topology_and_seed_for_split(item.topology_name, item.seed, "val")
 
     for suite in (VAL_CARS_SUITE, VAL_PEDS_SUITE, VAL_MULTILANE_SUITE, VAL_HIGHDENSITY_SUITE):
@@ -192,9 +224,16 @@ def test_ir2_strict_disjointness_with_v22_topologies_plans_and_mappo_credit() ->
         with pytest.raises(ValueError, match="I-R2"):
             make_split_episode(t_name, spec.seed_min, "val", duration_s=5.0)
         with pytest.raises(ValueError, match="I-R2"):
-            generate_episode(split="train", topology_name=t_name, seed=spec.seed_min, arrival_rate_veh_per_s=0.5, policy_name="gap_weave", duration_s=5.0)
+            generate_episode(
+                split="train",
+                topology_name=t_name,
+                seed=spec.seed_min,
+                arrival_rate_veh_per_s=0.5,
+                policy_name="gap_weave",
+                duration_s=5.0,
+            )
 
-    # Verify once-per-pair collision tracking (repeated substeps do NOT re-penalize)
+    # Once-per-pair collision tracking: repeated substeps must not re-penalize
     pen_v: set[tuple[str, str]] = set()
     pen_p: set[tuple[str, str]] = set()
     ev1 = SimpleNamespace(veh_i="v_b", veh_j="v_a")
@@ -205,19 +244,18 @@ def test_ir2_strict_disjointness_with_v22_topologies_plans_and_mappo_credit() ->
     nv2, np2 = _extract_new_collisions([ev1], [pe1], pen_v, pen_p)
     assert nv2 == [] and np2 == []
 
-    # Verify DAG-causal credit: j -> i blames ONLY yielding child i, never unobservable priority parent j
+    # DAG-causal credit: j -> i blames only the yielding child i
     assert _resolve_dag_causal_culprits("v_i", "v_j", {"v_i": {"v_j"}, "v_j": set()}, {}, 5.0) == ("v_i",)
     assert _resolve_dag_causal_culprits("v_i", "v_j", {"v_i": set(), "v_j": {"v_i"}}, {}, 5.0) == ("v_j",)
     assert _resolve_dag_causal_culprits("v_i", "v_j", {}, {("v_j", "v_i"): 4.2}, 5.0) == ("v_i",)
 
-    # Verify running value-target normalizer updates cleanly
     rms = _RunningMeanStd()
     rms.update(np.array([-20.0, -10.0, 0.0, 10.0, 20.0]))
     assert rms.std > 10.0
 
 
 def test_train_dbn_reuse_dataset_fails_loudly_on_missing_manifest(tmp_path: Path) -> None:
-    """Zero-fallbacks gate: `train_dbn --reuse-dataset` MUST fail loudly when manifest.json is missing."""
+    """`train_dbn --reuse-dataset` must raise FileNotFoundError if manifest.json is missing."""
     from nextgen.train.train_dbn import main as train_dbn_main
 
     with pytest.raises(FileNotFoundError, match="manifest"):
@@ -225,59 +263,98 @@ def test_train_dbn_reuse_dataset_fails_loudly_on_missing_manifest(tmp_path: Path
     assert list(tmp_path.iterdir()) == []
 
 
+def test_common_checkpoint_meta_helpers_fail_loudly(tmp_path: Path) -> None:
+    """Shared checkpoint/meta utilities verify SHA-256, schema version, and portable paths."""
+    ckpt_p, sha = save_checkpoint({"w": torch.zeros(2)}, tmp_path / "model.pt")
+    meta_p = write_json_meta(
+        {"checkpoint_sha256": sha, "model_config": {"schema_version": "v2.2"}},
+        tmp_path / "model_meta.json",
+    )
+    resolved, meta, cfg = load_verified_checkpoint_meta(
+        ckpt_p, meta_p, config_key="model_config", expected_schema_version="v2.2"
+    )
+    assert resolved == ckpt_p and meta["checkpoint_sha256"] == sha and cfg["schema_version"] == "v2.2"
+    assert to_portable_relpath("outputs/nextgen/models/x.pt") == "outputs/nextgen/models/x.pt"
+
+    with pytest.raises(ValueError, match="meta_path"):
+        load_verified_checkpoint_meta(
+            ckpt_p, None, config_key="model_config", expected_schema_version="v2.2", verify_sha256=True
+        )
+
+    bad_schema_meta = write_json_meta(
+        {"checkpoint_sha256": sha, "model_config": {"schema_version": "v1.0"}},
+        tmp_path / "bad_schema.json",
+    )
+    with pytest.raises(ValueError, match="schema_version"):
+        load_verified_checkpoint_meta(
+            ckpt_p, bad_schema_meta, config_key="model_config", expected_schema_version="v2.2"
+        )
+
+
 # =============================================================================
-# 3. V2.2 Checkpoints: weights_only=True, SHA-256, Portable Meta & I-D1 Causality
+# 3. Checkpoints: weights_only=True, SHA-256, Portable Meta & Prefix Causality
 # =============================================================================
 
 
-def test_v22_checkpoints_weights_only_sha256_portable_paths_and_id1_prefix_causality(tmp_path: Path) -> None:
-    """Verify v2.2 checkpoints, exact 155K/109K param counts, portable JSON paths, & 0.00e+00 I-D1 causality."""
+def _require_local_artifacts(*rel_paths: str) -> tuple[Path, ...]:
+    """Resolve local gitignored artifacts or skip cleanly on a fresh clone."""
+    resolved = tuple(resolve_artifact_path(p) for p in rel_paths)
+    missing = [str(p) for p in resolved if not p.exists()]
+    if missing:
+        pytest.skip(f"Local trained artifact(s) absent (gitignored): {', '.join(missing)}")
+    return resolved
+
+
+def test_checkpoints_weights_only_sha256_portable_paths_and_prefix_causality(
+    tmp_path: Path,
+) -> None:
+    """Verify trained checkpoints, param counts, portable JSON paths, and bit-exact causality."""
     torch.set_num_threads(4)
-    dbn_p = resolve_artifact_path(V22_DBN_CKPT)
-    dbn_m_p = resolve_artifact_path(V22_DBN_META)
-    pol_p = resolve_artifact_path(V22_POL_CKPT)
-    pol_m_p = resolve_artifact_path(V22_POL_META)
+    dbn_p, dbn_m_p, pol_p, pol_m_p = _require_local_artifacts(
+        DBN_CKPT, DBN_META, POL_CKPT, POL_META
+    )
 
-    assert dbn_p.exists(), f"Missing v2.2 DBN checkpoint: {dbn_p}"
-    assert dbn_m_p.exists(), f"Missing v2.2 DBN meta: {dbn_m_p}"
-    assert pol_p.exists(), f"Missing v2.2 Policy checkpoint: {pol_p}"
-    assert pol_m_p.exists(), f"Missing v2.2 Policy meta: {pol_m_p}"
+    dbn_model, dbn_meta = load_trained_dbn(dbn_p, dbn_m_p, verify_sha256=True, device="cpu")
+    pol_model, pol_meta = load_trained_policy(pol_p, pol_m_p, verify_sha256=True, device="cpu")
 
-    dbn_v22, dbn_meta = load_trained_dbn(dbn_p, dbn_m_p, verify_sha256=True, device="cpu")
-    pol_v22, pol_meta = load_trained_policy(pol_p, pol_m_p, verify_sha256=True, device="cpu")
-
-    assert dbn_v22.num_parameters == NeuralDBNUpdater().num_parameters == 155_057
-    assert pol_v22.num_parameters == DBNWeavingPolicy().num_parameters == 108_545
+    assert dbn_model.num_parameters == NeuralDBNUpdater().num_parameters == 155_057
+    assert pol_model.num_parameters == DBNWeavingPolicy().num_parameters == 108_545
     assert N_TIME_BINS == 7
     assert dbn_meta["schema_version"] == "v2.2"
     assert pol_meta["schema_version"] == "v2.2"
     assert file_sha256(dbn_p) == dbn_meta["checkpoint_sha256"]
     assert file_sha256(pol_p) == pol_meta["checkpoint_sha256"]
 
-    # Portable repo-relative paths ONLY in JSON sidecars (no worktree or /Users/ paths!)
+    # Sidecar metadata must use repo-relative paths only
     dbn_json = json.dumps(dbn_meta, allow_nan=False)
     pol_json = json.dumps(pol_meta, allow_nan=False)
     assert "/Users/" not in dbn_json and "worktrees" not in dbn_json
     assert "/Users/" not in pol_json and "worktrees" not in pol_json
 
-    # Fail-loud tamper detection on BOTH checkpoints
-    bad_dbn = tmp_path / "tampered_dbn_v22.pt"
+    bad_dbn = tmp_path / "tampered_dbn.pt"
     bad_dbn.write_bytes(dbn_p.read_bytes() + b"\x01")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         load_trained_dbn(bad_dbn, dbn_m_p, verify_sha256=True)
 
-    bad_pol = tmp_path / "tampered_pol_v22.pt"
+    bad_pol = tmp_path / "tampered_pol.pt"
     bad_pol.write_bytes(pol_p.read_bytes() + b"\x01")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         load_trained_policy(bad_pol, pol_m_p, verify_sha256=True)
 
-    # I-D1 Bit-for-Bit Prefix Causality (0.00e+00) on 2-lane arterial WITH crosswalk pedestrians!
+    # Bit-for-bit prefix causality on 2-lane arterial with crosswalk pedestrians
     net, _, sim = make_split_episode(
-        "val_arterial_2lane_50", 2005, "val", duration_s=22.0, arrival_rate_veh_per_s=0.95, ped_rate_per_junction_s=0.18
+        "val_arterial_2lane_50",
+        2005,
+        "val",
+        duration_s=22.0,
+        arrival_rate_veh_per_s=0.95,
+        ped_rate_per_junction_s=0.18,
     )
     seq_orig: list[tuple[float, dict, dict]] = []
     for _ in range(45):
-        seq_orig.append((float(sim.t), dict(sim.get_v2v_states()), dict(sim.get_pedestrian_v2x_states())))
+        seq_orig.append(
+            (float(sim.t), dict(sim.get_v2v_states()), dict(sim.get_pedestrian_v2x_states()))
+        )
         sim.step({})
 
     cut = 22
@@ -287,18 +364,30 @@ def test_v22_checkpoints_weights_only_sha256_portable_paths_and_id1_prefix_causa
             seq_mut.append((t_val, v2v, ped))
         else:
             wild_v2v = {
-                vid: replace(st, x=st.x + 14.0, y=st.y - 11.0, v=max(0.1, 12.0 - st.v), a=-4.5, dist_to_junction=max(-3.0, st.dist_to_junction * 0.4))
+                vid: replace(
+                    st,
+                    x=st.x + 14.0,
+                    y=st.y - 11.0,
+                    v=max(0.1, 12.0 - st.v),
+                    a=-4.5,
+                    dist_to_junction=max(-3.0, st.dist_to_junction * 0.4),
+                )
                 for vid, st in v2v.items()
             }
             wild_ped = {
-                pid: replace(p, u_along_crosswalk=0.5 * p.crosswalk_len, state="crossing", est_time_to_step_off_s=0.0)
+                pid: replace(
+                    p,
+                    u_along_crosswalk=0.5 * p.crosswalk_len,
+                    state="crossing",
+                    est_time_to_step_off_s=0.0,
+                )
                 for pid, p in ped.items()
             }
             seq_mut.append((t_val, wild_v2v, wild_ped))
 
     for mode in ("pure", "meu"):
-        c_a = EmergentDBNCoordinator(dbn_v22, pol_v22, mode=mode, deterministic=True)
-        c_b = EmergentDBNCoordinator(dbn_v22, pol_v22, mode=mode, deterministic=True)
+        c_a = EmergentDBNCoordinator(dbn_model, pol_model, mode=mode, deterministic=True)
+        c_b = EmergentDBNCoordinator(dbn_model, pol_model, mode=mode, deterministic=True)
         c_a.reset(net)
         c_b.reset(net)
 
@@ -315,22 +404,23 @@ def test_v22_checkpoints_weights_only_sha256_portable_paths_and_id1_prefix_causa
                     max_prefix_diff = max(max_prefix_diff, d)
                 else:
                     max_future_diff = max(max_future_diff, d)
-        assert max_prefix_diff == 0.0, f"I-D1 violation in mode={mode}: max_prefix_diff={max_prefix_diff}"
-        assert max_future_diff > 1e-3, f"Expected future mutation to alter t > {cut} commands in mode={mode}"
+        assert max_prefix_diff == 0.0, f"Prefix causality violation in mode={mode}: {max_prefix_diff}"
+        assert max_future_diff > 1e-3, f"Expected future mutation to alter t > {cut} in mode={mode}"
 
 
 # =============================================================================
-# 4. I-D3 Held-Out VAL Calibration Gate Across All 3 Regimes + Pedestrian Roots
+# 4. Held-Out VAL DBN Calibration Across All 3 Regimes + Pedestrian Roots
 # =============================================================================
 
 
-def test_v22_dbn_id3_held_out_val_calibration_all_three_regimes() -> None:
-    """I-D3: dbn_updater_v22 strictly beats all 4 baselines/ablations on ALL 3 VAL regimes + ped roots."""
+def test_dbn_held_out_val_calibration_all_three_regimes() -> None:
+    """Trained DBN strictly beats all 4 baselines/ablations across all 3 held-out VAL regimes."""
     torch.set_num_threads(4)
-    dbn_v22, _ = load_trained_dbn(
-        resolve_artifact_path(V22_DBN_CKPT), resolve_artifact_path(V22_DBN_META), verify_sha256=True, device="cpu"
-    )
-    ds_groups, manifest, _ = load_v22_datasets(V22_DATASET_DIR)
+    dbn_p, dbn_m_p, ds_dir = _require_local_artifacts(DBN_CKPT, DBN_META, DATASET_DIR)
+    if not (ds_dir / "manifest.json").exists():
+        pytest.skip(f"Local dataset manifest absent (gitignored): {ds_dir / 'manifest.json'}")
+    dbn_model, _ = load_trained_dbn(dbn_p, dbn_m_p, verify_sha256=True, device="cpu")
+    ds_groups, manifest, _ = load_v22_datasets(ds_dir)
     assert manifest["splits_disjoint_verified"] is True
     assert manifest["schema_version"] == "v2.2"
 
@@ -340,23 +430,35 @@ def test_v22_dbn_id3_held_out_val_calibration_all_three_regimes() -> None:
         assert len(eps) >= 3
         assert all(ep.split == "val" and ep.topology_name not in ZERO_SHOT_TEST_NAMES for ep in eps)
 
-        m_full = evaluate_dbn_model(dbn_v22, eps, ablation="none", verify_dag=True)
-        m_empty = evaluate_dbn_model(dbn_v22, eps, ablation="empty_edges")
-        m_shuf = evaluate_dbn_model(dbn_v22, eps, ablation="shuffled_parents", ablation_seed=42)
-        m_unif = evaluate_dbn_model(dbn_v22, eps, ablation="uniform_cpd")
+        m_full = evaluate_dbn_model(dbn_model, eps, ablation="none", verify_dag=True)
+        m_empty = evaluate_dbn_model(dbn_model, eps, ablation="empty_edges")
+        m_shuf = evaluate_dbn_model(dbn_model, eps, ablation="shuffled_parents", ablation_seed=42)
+        m_unif = evaluate_dbn_model(dbn_model, eps, ablation="uniform_cpd")
         m_unlrn = evaluate_dbn_model(unlearned, eps, ablation="none")
 
-        for name, base in (("empty_edges", m_empty), ("shuffled_parents", m_shuf), ("uniform_cpd", m_unif), ("unlearned_prior_dbn", m_unlrn)):
-            assert m_full["combined_nll"] < base["combined_nll"], f"[{regime}] comb_nll {m_full['combined_nll']} not < {name} {base['combined_nll']}"
-            assert m_full["time_bin_nll"] < base["time_bin_nll"], f"[{regime}] time_nll {m_full['time_bin_nll']} not < {name} {base['time_bin_nll']}"
-            assert m_full["yield_brier"] < base["yield_brier"], f"[{regime}] brier {m_full['yield_brier']} not < {name} {base['yield_brier']}"
+        baselines = (
+            ("empty_edges", m_empty),
+            ("shuffled_parents", m_shuf),
+            ("uniform_cpd", m_unif),
+            ("unlearned_prior_dbn", m_unlrn),
+        )
+        for name, base in baselines:
+            assert m_full["combined_nll"] < base["combined_nll"], (
+                f"[{regime}] comb_nll {m_full['combined_nll']} not < {name} {base['combined_nll']}"
+            )
+            assert m_full["time_bin_nll"] < base["time_bin_nll"], (
+                f"[{regime}] time_nll {m_full['time_bin_nll']} not < {name} {base['time_bin_nll']}"
+            )
+            assert m_full["yield_brier"] < base["yield_brier"], (
+                f"[{regime}] brier {m_full['yield_brier']} not < {name} {base['yield_brier']}"
+            )
 
-        assert m_full["yield_ece"] < m_unlrn["yield_ece"] and m_full["yield_ece"] < m_unif["yield_ece"]
+        assert m_full["yield_ece"] < m_unlrn["yield_ece"]
+        assert m_full["yield_ece"] < m_unif["yield_ece"]
         assert m_full["precedence_acc"] >= m_unlrn["precedence_acc"]
         assert m_full["mean_step_ms"] < 2.5
 
         if regime == "val_pedestrian":
-            # Verify genuine learned pedestrian root beliefs & omega_PED discrimination (zero runtime overwrites!)
             assert m_full["n_ped_time_samples"] > 0 and m_full["n_ped_edge_samples"] > 0
             assert m_full["ped_action_nll"] < 0.05
             assert m_full["ped_time_bin_nll"] < 0.50
@@ -364,23 +466,21 @@ def test_v22_dbn_id3_held_out_val_calibration_all_three_regimes() -> None:
 
 
 # =============================================================================
-# 5. Standalone `neural_dbn_pure` Safety, Pure MEU & Honest Gate I-D2 Ablations
+# 5. Standalone Pure Policy Safety, MEU & Causal Ablations
 # =============================================================================
 
 
-def test_v22_standalone_pure_policy_multilane_pedestrian_and_id2_ablations() -> None:
-    """Verify standalone `neural_dbn_pure` (ZERO MEU!) + pure `neural_dbn_meu` + honest I-D2 ablations."""
+def test_standalone_pure_policy_multilane_pedestrian_and_causal_ablations() -> None:
+    """Verify standalone pure policy, MEU mode, and that causal DBN ablations break safety."""
     torch.set_num_threads(4)
-    dbn_v22, _ = load_trained_dbn(
-        resolve_artifact_path(V22_DBN_CKPT), resolve_artifact_path(V22_DBN_META), verify_sha256=True, device="cpu"
+    dbn_p, dbn_m_p, pol_p, pol_m_p = _require_local_artifacts(
+        DBN_CKPT, DBN_META, POL_CKPT, POL_META
     )
-    pol_v22, _ = load_trained_policy(
-        resolve_artifact_path(V22_POL_CKPT), resolve_artifact_path(V22_POL_META), verify_sha256=True, device="cpu"
-    )
-    meu_cfg = MEUConfig()  # Pure CS 238 v2.2 defaults: lambda_coll=2.0, gamma_dev=0.60
-    net_cache = {}
+    dbn_model, _ = load_trained_dbn(dbn_p, dbn_m_p, verify_sha256=True, device="cpu")
+    pol_model, _ = load_trained_policy(pol_p, pol_m_p, verify_sha256=True, device="cpu")
+    meu_cfg = MEUConfig()
+    net_cache: dict = {}
 
-    # Canonical held-out procedural VAL episodes spanning all 3 VAL topologies, 2-lane arterial & pedestrians
     val_check_specs = (
         VAL_MULTILANE_SUITE[0],  # val_arterial_2lane_50, seed=2000, rate=1.00, cars-only
         VAL_PEDS_SUITE[4],       # val_arterial_2lane_50, seed=2000, rate=0.90, ped=0.16
@@ -388,10 +488,16 @@ def test_v22_standalone_pure_policy_multilane_pedestrian_and_id2_ablations() -> 
         VAL_PEDS_SUITE[2],       # val_grid2x3_115, seed=2000, rate=0.70, ped=0.15
     )
     res_pure, trajs_pure = evaluate_policy_suite(
-        dbn_v22, pol_v22, val_check_specs, mode="pure", ablation="none", network_cache=net_cache, return_trajectories=True
+        dbn_model,
+        pol_model,
+        val_check_specs,
+        mode="pure",
+        ablation="none",
+        network_cache=net_cache,
+        return_trajectories=True,
     )
-    assert res_pure["total_veh_collisions"] == 0, f"Unexpected veh cols in pure mode: {res_pure['episodes']}"
-    assert res_pure["total_ped_collisions"] == 0, f"Unexpected ped cols in pure mode: {res_pure['episodes']}"
+    assert res_pure["total_veh_collisions"] == 0, f"Unexpected veh cols: {res_pure['episodes']}"
+    assert res_pure["total_ped_collisions"] == 0, f"Unexpected ped cols: {res_pure['episodes']}"
     assert res_pure["min_obb_clearance_m"] is not None and res_pure["min_obb_clearance_m"] > 0.5
     assert res_pure["min_ped_clearance_m"] is not None and res_pure["min_ped_clearance_m"] > 0.5
     assert res_pure["completion_rate"] == 1.0
@@ -400,19 +506,34 @@ def test_v22_standalone_pure_policy_multilane_pedestrian_and_id2_ablations() -> 
     assert res_pure["any_nan"] is False
     assert res_pure["max_kinematic_violation"] <= 1e-4
 
-    # Pure CS 238 MEU (lambda_coll=2.0, gamma_dev=0.60) also runs cleanly with zero NaNs/kinematic violations
     res_meu, _ = evaluate_policy_suite(
-        dbn_v22, pol_v22, val_check_specs, mode="meu", ablation="none", meu_config=meu_cfg, network_cache=net_cache
+        dbn_model,
+        pol_model,
+        val_check_specs,
+        mode="meu",
+        ablation="none",
+        meu_config=meu_cfg,
+        network_cache=net_cache,
     )
     assert res_meu["any_nan"] is False and res_meu["max_kinematic_violation"] <= 1e-4
     assert res_meu["total_veh_collisions"] + res_meu["total_ped_collisions"] <= 2
 
-    # Gate I-D2 Causal Ablations on standalone `neural_dbn_pure`: empty_edges, uniform_cpd, shuffled_parents MUST break safety!
+    # Destroying the DBN structure or CPDs must meaningfully alter actions and break safety
     for abl in ("empty_edges", "uniform_cpd", "shuffled_parents"):
         m_abl, _ = evaluate_policy_suite(
-            dbn_v22, pol_v22, val_check_specs, mode="pure", ablation=abl, ablation_seed=42, network_cache=net_cache
+            dbn_model,
+            pol_model,
+            val_check_specs,
+            mode="pure",
+            ablation=abl,
+            ablation_seed=42,
+            network_cache=net_cache,
         )
-        d_abl = compute_action_l1_delta(dbn_v22, pol_v22, trajs_pure, mode="pure", ablation=abl, ablation_seed=42)
-        assert d_abl["action_L1_delta"] > 0.10, f"I-D2 failure: pure {abl} action_L1_delta={d_abl['action_L1_delta']} <= 0.10"
+        d_abl = compute_action_l1_delta(
+            dbn_model, pol_model, trajs_pure, mode="pure", ablation=abl, ablation_seed=42
+        )
+        assert d_abl["action_L1_delta"] > 0.10, (
+            f"Ablation {abl} action_L1_delta={d_abl['action_L1_delta']} <= 0.10"
+        )
         tot_cols = m_abl["total_veh_collisions"] + m_abl["total_ped_collisions"]
-        assert tot_cols >= 3, f"I-D2 failure: pure {abl} only had {tot_cols} total collisions (must genuinely break safety)!"
+        assert tot_cols >= 3, f"Ablation {abl} only caused {tot_cols} collisions"
