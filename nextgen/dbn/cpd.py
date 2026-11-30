@@ -1,19 +1,14 @@
-"""Explicit CS 238 Dynamic Bayesian Network CPDs & exact differentiable topological belief propagation.
+"""Explicit Dynamic Bayesian Network CPDs and exact differentiable DAG belief propagation.
 
-Defines:
-- Discrete latent state spaces:
-  - Action/Intent `A_i^t in {ACCEL, CRUISE, YIELD, BRAKE}` (`N_ACTION = 4`)
-  - Arrival-Time-Shift bin `T_i^t in {0, ..., 6}` (`N_TIME_BINS = 7`, offsets `[-1.2..+4.5] s`)
-  - Binary Conflict-Yield state `Y_i^t in {0, 1}`
-- Inspectable JSON-serializable `IntersectionDBNState` & `IntersectionDBNPosteriors`
-- Causal per-vehicle/per-edge temporal state store `DBNBeliefCache`
-- Exact differentiable topological DAG belief propagation `infer_dbn_posteriors` with
-  Generalized Noisy-OR yield inference and built-in causal ablation modes
-  (`"none"`, `"empty_edges"`, `"uniform_cpd"`, `"shuffled_parents"`).
+Latent discrete variables per agent `i` at step `t`:
+- Action/intent `A_i^t in {ACCEL, CRUISE, YIELD, BRAKE}` (`N_ACTION = 4`)
+- Arrival-time shift `T_i^t in {0, ..., 6}` (`N_TIME_BINS = 7`, offsets `[-1.2..+4.5] s`)
+- Binary conflict-yield indicator `Y_i^t in {0, 1}` (Generalized Noisy-OR over DAG parents)
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import math
 from typing import Any, Literal
@@ -27,10 +22,6 @@ from nextgen.dbn.graph import (
     TIME_BIN_OFFSETS_S,
 )
 
-# =============================================================================
-# Discrete Latent State Space Definitions
-# =============================================================================
-
 N_ACTION: int = 4
 ACTION_ACCEL: int = 0
 ACTION_CRUISE: int = 1
@@ -43,7 +34,7 @@ VALID_ABLATION_MODES: tuple[str, ...] = ("none", "empty_edges", "uniform_cpd", "
 
 
 def _tensor_to_safe_list(t: torch.Tensor, decimals: int = 6) -> Any:
-    """Convert tensor to nested Python list safe for `json.dumps(..., allow_nan=False)`."""
+    """Convert tensor to a nested Python list safe for `json.dumps(..., allow_nan=False)`."""
     arr = t.detach().cpu().numpy()
 
     def _conv(obj: Any) -> Any:
@@ -59,37 +50,30 @@ def _tensor_to_safe_list(t: torch.Tensor, decimals: int = 6) -> Any:
     return _conv(arr.tolist())
 
 
-# =============================================================================
-# Explicit Inspectable DBN State, Posteriors & Temporal Belief Cache
-# =============================================================================
-
-
 @dataclass(frozen=True)
 class IntersectionDBNState:
-    """Complete explicit stochastic parameterization `(G_t, Theta_t)` of one intersection DBN."""
+    """Complete explicit parameterization `(G_t, Theta_t)` of one intersection DBN."""
 
     junction_id: str
     timestamp: float
     graph: DirectedDBNGraph
 
-    # Structure parameters
     priority: torch.Tensor              # [N] (+inf for pedestrians)
     priority_finite: torch.Tensor       # [N] finite differentiable lane-monotone priority
-    priority_residual: torch.Tensor     # [N] bounded learned residual over kinematic -free_conflict_eta
+    priority_residual: torch.Tensor     # [N] bounded learned residual over priority anchor
     edge_probs: torch.Tensor            # [E] omega_{j->i}^t in [0, 1]
     prev_edge_probs: torch.Tensor       # [E] omega_{j->i}^{t-1} in [0, 1]
 
-    # Explicit normalized CPD tables
-    temporal_A_cpd: torch.Tensor        # [N, 4, 4] P(A_i^t | A_i^{t-1}, o_i^t), rows sum to 1
-    temporal_T_cpd: torch.Tensor        # [N, 7, 7] P(T_i^t | T_i^{t-1}, o_i^t), rows sum to 1
-    obs_A_lik: torch.Tensor             # [N, 4]    P(o_i^t | A_i^t) normalized
-    obs_T_lik: torch.Tensor             # [N, 7]    P(o_i^t | T_i^t) normalized
-    pair_A_cpd: torch.Tensor            # [E, 4, 4] P(A_i^t | A_j^t, E_{j->i}^t=1, g_{ij}^t), rows sum to 1
-    pair_T_shift_cpd: torch.Tensor      # [E, 7, 7] P(T_i^t | T_j^t, E_{j->i}^t=1, g_{ij}^t), rows sum to 1
+    temporal_A_cpd: torch.Tensor        # [N, 4, 4] P(A_i^t | A_i^{t-1}, o_i^t)
+    temporal_T_cpd: torch.Tensor        # [N, 7, 7] P(T_i^t | T_i^{t-1}, o_i^t)
+    obs_A_lik: torch.Tensor             # [N, 4]    P(o_i^t | A_i^t)
+    obs_T_lik: torch.Tensor             # [N, 7]    P(o_i^t | T_i^t)
+    pair_A_cpd: torch.Tensor            # [E, 4, 4] P(A_i^t | A_j^t, E_{j->i}^t=1, g_{ij}^t)
+    pair_T_shift_cpd: torch.Tensor      # [E, 7, 7] P(T_i^t | T_j^t, E_{j->i}^t=1, g_{ij}^t)
     leak_yield: torch.Tensor            # [N]       lambda_{0,i}^t in (0, 1)
 
     def to_inspectable_dict(self) -> dict[str, Any]:
-        """Serialize entire DBN structure and every CPD tensor to JSON-safe dict."""
+        """Serialize the DBN graph structure and every CPD tensor to a JSON-safe dict."""
         return {
             "junction_id": self.junction_id,
             "timestamp": round(float(self.timestamp), 4),
@@ -111,7 +95,7 @@ class IntersectionDBNState:
 
 @dataclass(frozen=True)
 class IntersectionDBNPosteriors:
-    """Normalized DBN posteriors and exact analytical pairwise conflict risk after DAG inference."""
+    """Normalized DBN posteriors and exact pairwise conflict risk after topological inference."""
 
     junction_id: str
     timestamp: float
@@ -119,18 +103,18 @@ class IntersectionDBNPosteriors:
     topological_order: tuple[int, ...]
     ablation: AblationMode
 
-    b_A_prior: torch.Tensor             # [N, 4] post-temporal + local obs update (before parent msgs)
-    b_T_prior: torch.Tensor             # [N, 7] post-temporal + local obs update (before parent msgs)
-    b_A: torch.Tensor                   # [N, 4] final normalized posterior b(A_i^t)
-    b_T: torch.Tensor                   # [N, 7] final normalized posterior b(T_i^t)
-    p_yield: torch.Tensor               # [N]    Generalized Noisy-OR yield posterior P(Y_i^t=1 | Pa(i))
+    b_A_prior: torch.Tensor             # [N, 4] post-temporal + local obs update
+    b_T_prior: torch.Tensor             # [N, 7] post-temporal + local obs update
+    b_A: torch.Tensor                   # [N, 4] final posterior b(A_i^t)
+    b_T: torch.Tensor                   # [N, 7] final posterior b(T_i^t)
+    p_yield: torch.Tensor               # [N]    Generalized Noisy-OR yield posterior
     edge_probs_used: torch.Tensor       # [E]    effective omega_{j->i}^t used during inference
     p_overlap: torch.Tensor             # [E]    exact 2D conflict-overlap prob p_overlap(j -> i)
     edge_risk: torch.Tensor             # [E]    omega_{j->i}^t * p_overlap(j -> i)
     expected_time_shift_s: torch.Tensor # [N]    E[Delta t_i | b(T_i^t)] in seconds
 
     def to_inspectable_dict(self) -> dict[str, Any]:
-        """Serialize all inferred posteriors and per-edge conflict risk to JSON-safe dict."""
+        """Serialize inferred posteriors and per-edge conflict risk to a JSON-safe dict."""
         return {
             "junction_id": self.junction_id,
             "timestamp": round(float(self.timestamp), 4),
@@ -153,7 +137,7 @@ class IntersectionDBNPosteriors:
 
 @dataclass
 class DBNBeliefCache:
-    """Strictly causal temporal belief, waiting-age & neural hidden state cache keyed by entity ID."""
+    """Strictly causal temporal belief, waiting-age, and GRU hidden state cache keyed by ID."""
 
     prev_b_A: dict[str, torch.Tensor] = field(default_factory=dict)
     prev_b_T: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -173,14 +157,14 @@ class DBNBeliefCache:
         self.last_wait_ts.clear()
 
     def detach(self) -> None:
-        """Detach all cached tensors in-place for clean truncated BPTT boundaries."""
+        """Detach cached tensors in-place at truncated-BPTT boundaries."""
         self.prev_b_A = {k: v.detach() for k, v in self.prev_b_A.items()}
         self.prev_b_T = {k: v.detach() for k, v in self.prev_b_T.items()}
         self.prev_edge_prob = {k: v.detach() for k, v in self.prev_edge_prob.items()}
         self.prev_hidden = {k: v.detach() for k, v in self.prev_hidden.items()}
 
-    def update_waiting_ages(self, v2v_states: dict[str, Any] | Any, timestamp: float) -> dict[str, float]:
-        """Strictly causal per-vehicle waiting-age tracker for non-starving priority anchoring."""
+    def update_waiting_ages(self, v2v_states: Mapping[str, Any], timestamp: float) -> dict[str, float]:
+        """Update per-vehicle waiting-age timers for non-starving priority anchoring."""
         t_now = float(timestamp)
         for vid, st in v2v_states.items():
             t_prev = self.last_wait_ts.get(vid)
@@ -197,7 +181,7 @@ class DBNBeliefCache:
         return self.waiting_age_s
 
     def prune(self, active_ids: set[str]) -> None:
-        """Drop departed vehicles/edges so long multi-intersection episodes stay O(active)."""
+        """Drop departed vehicles and edges so long episodes stay O(active)."""
         self.prev_b_A = {k: v for k, v in self.prev_b_A.items() if k in active_ids}
         self.prev_b_T = {k: v for k, v in self.prev_b_T.items() if k in active_ids}
         self.prev_hidden = {k: v for k, v in self.prev_hidden.items() if k in active_ids}
@@ -209,18 +193,13 @@ class DBNBeliefCache:
         }
 
 
-# =============================================================================
-# Deterministic Derangement Helper (for Causal Shuffled-Parents Ablation)
-# =============================================================================
-
-
 def _deterministic_derangement(n: int, seed: int) -> list[int]:
-    """Return a deterministic permutation of `0..n-1` with zero fixed points (for `n >= 2`)."""
+    """Return a deterministic permutation of `0..n-1` with no fixed points (for `n >= 2`)."""
     if n <= 1:
         return list(range(n))
     rng = np.random.default_rng(int(seed) + 7919 * n)
     perm = rng.permutation(n).tolist()
-    # Fix any fixed points via cyclic swaps -> guaranteed derangement
+    # Swap any fixed point with its cyclic neighbor so shuffled-parents never accidentally keeps self.
     for i in range(n):
         if perm[i] == i:
             j = (i + 1) % n
@@ -228,9 +207,80 @@ def _deterministic_derangement(n: int, seed: int) -> list[int]:
     return perm
 
 
-# =============================================================================
-# Exact Differentiable Topological DAG Belief Propagation
-# =============================================================================
+def _empty_posteriors(
+    state: IntersectionDBNState,
+    ablation: AblationMode,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> IntersectionDBNPosteriors:
+    empty_a = torch.zeros((0, N_ACTION), dtype=dtype, device=device)
+    empty_t = torch.zeros((0, N_TIME_BINS), dtype=dtype, device=device)
+    empty_n = torch.zeros((0,), dtype=dtype, device=device)
+    empty_e = torch.zeros((0,), dtype=dtype, device=device)
+    return IntersectionDBNPosteriors(
+        junction_id=state.junction_id,
+        timestamp=state.timestamp,
+        node_ids=(),
+        topological_order=(),
+        ablation=ablation,
+        b_A_prior=empty_a,
+        b_T_prior=empty_t,
+        b_A=empty_a,
+        b_T=empty_t,
+        p_yield=empty_n,
+        edge_probs_used=empty_e,
+        p_overlap=empty_e,
+        edge_risk=empty_e,
+        expected_time_shift_s=empty_n,
+    )
+
+
+def _select_ablation_params(
+    state: IntersectionDBNState,
+    ablation: AblationMode,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Return effective CPD and edge-probability tensors for `ablation` without mutating `state`."""
+    if ablation == "empty_edges":
+        return (
+            state.temporal_A_cpd,
+            state.temporal_T_cpd,
+            state.obs_A_lik,
+            state.obs_T_lik,
+            state.pair_A_cpd,
+            state.pair_T_shift_cpd,
+            state.leak_yield,
+            torch.zeros_like(state.edge_probs),
+        )
+    if ablation == "uniform_cpd":
+        return (
+            torch.full_like(state.temporal_A_cpd, 1.0 / N_ACTION),
+            torch.full_like(state.temporal_T_cpd, 1.0 / N_TIME_BINS),
+            torch.full_like(state.obs_A_lik, 1.0 / N_ACTION),
+            torch.full_like(state.obs_T_lik, 1.0 / N_TIME_BINS),
+            torch.full_like(state.pair_A_cpd, 1.0 / N_ACTION),
+            torch.full_like(state.pair_T_shift_cpd, 1.0 / N_TIME_BINS),
+            torch.full_like(state.leak_yield, 0.5),
+            torch.full_like(state.edge_probs, 0.5),
+        )
+    return (
+        state.temporal_A_cpd,
+        state.temporal_T_cpd,
+        state.obs_A_lik,
+        state.obs_T_lik,
+        state.pair_A_cpd,
+        state.pair_T_shift_cpd,
+        state.leak_yield,
+        state.edge_probs,
+    )
 
 
 def infer_dbn_posteriors(
@@ -242,25 +292,18 @@ def infer_dbn_posteriors(
     ablation_seed: int = 0,
     eps: float = 1e-7,
 ) -> IntersectionDBNPosteriors:
-    """Exact differentiable forward filtering + topological DAG message passing + Noisy-OR.
+    """Exact differentiable forward filtering, topological DAG message passing, and Noisy-OR.
 
-    Algorithm:
-    1. Temporal prediction:
-       `pred_A = prev_b_A @ temporal_A_cpd`, `pred_T = prev_b_T @ temporal_T_cpd`.
-       Newly entering vehicles (when `prev_b_A`/`prev_b_T` is `None`) start from uniform priors.
-    2. Local observation update:
-       `b_A_prior = normalize(pred_A * obs_A_lik)`, `b_T_prior = normalize(pred_T * obs_T_lik)`.
-    3. Exact topological parent-to-child pass over DAG `G_t` (roots -> leaves):
-       - Each parent `j in Pa(i)` sends Bernoulli edge-gated probabilistic messages weighted by
-         `omega_{j->i}^t` through `pair_A_cpd` and `pair_T_shift_cpd`.
-       - Computes exact analytical 2D conflict-overlap probability:
-         `p_overlap(j -> i) = sum_{k_i, k_j} b_prior(T_i^t = k_i) * b(T_j^t = k_j) * I[overlap]`.
-       - Computes Generalized Noisy-OR yield posterior:
-         `P(Y_i^t = 1 | Pa(i)) = 1 - (1 - lambda_{0,i}^t) * prod_{j in Pa(i)} (1 - omega_{j->i}^t * p_overlap(j -> i))`.
-    4. Built-in causal ablation modes (`"none"`, `"empty_edges"`, `"uniform_cpd"`, `"shuffled_parents"`).
+    Steps:
+    1. Temporal Chapman-Kolmogorov prediction from `prev_b_A`/`prev_b_T` (uniform for new agents).
+    2. Local Bayes observation update using `obs_A_lik` and `obs_T_lik`.
+    3. Topological root-to-leaf message passing with Bernoulli edge-gated parent messages,
+       exact 2D conflict-overlap probability `p_overlap(j -> i)`, and Generalized Noisy-OR yield.
     """
     if ablation not in VALID_ABLATION_MODES:
-        raise ValueError(f"Unknown ablation mode {ablation!r}; expected one of {VALID_ABLATION_MODES}.")
+        raise ValueError(
+            f"Unknown ablation mode {ablation!r}; expected one of {VALID_ABLATION_MODES}."
+        )
 
     graph = state.graph
     n = graph.num_nodes
@@ -268,90 +311,63 @@ def infer_dbn_posteriors(
     device = state.temporal_A_cpd.device
     dtype = state.temporal_A_cpd.dtype
 
-    offsets_t = torch.tensor(TIME_BIN_OFFSETS_S, dtype=dtype, device=device)
-
     if n == 0:
-        empty_a = torch.zeros((0, N_ACTION), dtype=dtype, device=device)
-        empty_t = torch.zeros((0, N_TIME_BINS), dtype=dtype, device=device)
-        empty_n = torch.zeros((0,), dtype=dtype, device=device)
-        empty_e = torch.zeros((0,), dtype=dtype, device=device)
-        return IntersectionDBNPosteriors(
-            junction_id=state.junction_id,
-            timestamp=state.timestamp,
-            node_ids=(),
-            topological_order=(),
-            ablation=ablation,
-            b_A_prior=empty_a,
-            b_T_prior=empty_t,
-            b_A=empty_a,
-            b_T=empty_t,
-            p_yield=empty_n,
-            edge_probs_used=empty_e,
-            p_overlap=empty_e,
-            edge_risk=empty_e,
-            expected_time_shift_s=empty_n,
-        )
+        return _empty_posteriors(state, ablation, dtype, device)
 
-    # Exact topological ordering (raises ValueError immediately if graph is not a DAG)
+    offsets_t = torch.tensor(TIME_BIN_OFFSETS_S, dtype=dtype, device=device)
     order = graph.topological_order()
+    (
+        temporal_A_cpd,
+        temporal_T_cpd,
+        obs_A_lik,
+        obs_T_lik,
+        pair_A_cpd,
+        pair_T_cpd,
+        leak_yield,
+        omega,
+    ) = _select_ablation_params(state, ablation)
 
-    # Select / ablate CPDs without mutating model weights
-    temporal_A_cpd = state.temporal_A_cpd
-    temporal_T_cpd = state.temporal_T_cpd
-    obs_A_lik = state.obs_A_lik
-    obs_T_lik = state.obs_T_lik
-    pair_A_cpd = state.pair_A_cpd
-    pair_T_cpd = state.pair_T_shift_cpd
-    leak_yield = state.leak_yield
-    omega = state.edge_probs
-
-    if ablation == "empty_edges":
-        omega = torch.zeros_like(state.edge_probs)
-    elif ablation == "uniform_cpd":
-        temporal_A_cpd = torch.full_like(state.temporal_A_cpd, 1.0 / N_ACTION)
-        temporal_T_cpd = torch.full_like(state.temporal_T_cpd, 1.0 / N_TIME_BINS)
-        obs_A_lik = torch.full_like(state.obs_A_lik, 1.0 / N_ACTION)
-        obs_T_lik = torch.full_like(state.obs_T_lik, 1.0 / N_TIME_BINS)
-        pair_A_cpd = torch.full_like(state.pair_A_cpd, 1.0 / N_ACTION)
-        pair_T_cpd = torch.full_like(state.pair_T_shift_cpd, 1.0 / N_TIME_BINS)
-        leak_yield = torch.full_like(state.leak_yield, 0.5)
-        omega = torch.full_like(state.edge_probs, 0.5)
-
-    # 1. Temporal Prediction (Chapman-Kolmogorov)
-    if prev_b_A is None:
-        b_A_prev = torch.full((n, N_ACTION), 1.0 / N_ACTION, dtype=dtype, device=device)
-    else:
-        b_A_prev = prev_b_A
-    if prev_b_T is None:
-        b_T_prev = torch.full((n, N_TIME_BINS), 1.0 / N_TIME_BINS, dtype=dtype, device=device)
-    else:
-        b_T_prev = prev_b_T
+    b_A_prev = (
+        torch.full((n, N_ACTION), 1.0 / N_ACTION, dtype=dtype, device=device)
+        if prev_b_A is None
+        else prev_b_A
+    )
+    b_T_prev = (
+        torch.full((n, N_TIME_BINS), 1.0 / N_TIME_BINS, dtype=dtype, device=device)
+        if prev_b_T is None
+        else prev_b_T
+    )
 
     pred_A = torch.einsum("ni,nij->nj", b_A_prev, temporal_A_cpd)
     pred_T = torch.einsum("ni,nij->nj", b_T_prev, temporal_T_cpd)
 
-    # 2. Local Observation Update (Bayes Rule)
     unnorm_A = (pred_A * obs_A_lik).clamp_min(eps)
     b_A_prior = unnorm_A / unnorm_A.sum(dim=-1, keepdim=True)
     unnorm_T = (pred_T * obs_T_lik).clamp_min(eps)
     b_T_prior = unnorm_T / unnorm_T.sum(dim=-1, keepdim=True)
 
-    # Precompute exact conflict overlap matrix tensor [E, 7, 7]
-    if e_cnt > 0:
-        overlap_mat = torch.as_tensor(graph.overlap_matrix, dtype=dtype, device=device)
+    overlap_mat = (
+        torch.as_tensor(graph.overlap_matrix, dtype=dtype, device=device)
+        if e_cnt > 0
+        else torch.zeros((0, N_TIME_BINS, N_TIME_BINS), dtype=dtype, device=device)
+    )
+
+    if ablation == "shuffled_parents":
+        node_perm = _deterministic_derangement(n, ablation_seed)
+        edge_perm = _deterministic_derangement(e_cnt, ablation_seed + 131)
     else:
-        overlap_mat = torch.zeros((0, N_TIME_BINS, N_TIME_BINS), dtype=dtype, device=device)
+        node_perm = list(range(n))
+        edge_perm = list(range(e_cnt))
 
-    # Deterministic shuffling tables for causal `"shuffled_parents"` ablation
-    node_perm = _deterministic_derangement(n, ablation_seed) if ablation == "shuffled_parents" else list(range(n))
-    edge_perm = _deterministic_derangement(e_cnt, ablation_seed + 131) if ablation == "shuffled_parents" else list(range(e_cnt))
-
-    # 3. Exact Topological Parent-to-Child Message Passing + Generalized Noisy-OR
     b_A_nodes: list[torch.Tensor] = [b_A_prior[i] for i in range(n)]
     b_T_nodes: list[torch.Tensor] = [b_T_prior[i] for i in range(n)]
     p_yield_nodes: list[torch.Tensor] = [leak_yield[i] for i in range(n)]
-    p_overlap_edges: list[torch.Tensor] = [torch.zeros((), dtype=dtype, device=device) for _ in range(e_cnt)]
-    edge_risk_edges: list[torch.Tensor] = [torch.zeros((), dtype=dtype, device=device) for _ in range(e_cnt)]
+    p_overlap_edges: list[torch.Tensor] = [
+        torch.zeros((), dtype=dtype, device=device) for _ in range(e_cnt)
+    ]
+    edge_risk_edges: list[torch.Tensor] = [
+        torch.zeros((), dtype=dtype, device=device) for _ in range(e_cnt)
+    ]
 
     unif_A = torch.full((N_ACTION,), 1.0 / N_ACTION, dtype=dtype, device=device)
     unif_T = torch.full((N_TIME_BINS,), 1.0 / N_TIME_BINS, dtype=dtype, device=device)
@@ -359,7 +375,6 @@ def infer_dbn_posteriors(
     for i in order:
         in_e = graph.in_edges[i]
         leak_i = leak_yield[i].clamp(eps, 1.0 - eps)
-
         if not in_e:
             b_A_nodes[i] = b_A_prior[i]
             b_T_nodes[i] = b_T_prior[i]
@@ -383,7 +398,7 @@ def infer_dbn_posteriors(
 
             w_e = omega[e_use].clamp(0.0, 1.0)
 
-            # Bernoulli edge-gated probabilistic parent-to-child messages
+            # Bernoulli edge gating: inactive edge contributes a neutral uniform factor.
             msg_A_active = torch.matmul(b_A_j, pair_A_cpd[e_use])
             msg_A_mix = (1.0 - w_e) * unif_A + w_e * msg_A_active
             log_A_i = log_A_i + torch.log(msg_A_mix.clamp_min(eps))
@@ -392,13 +407,12 @@ def infer_dbn_posteriors(
             msg_T_mix = (1.0 - w_e) * unif_T + w_e * msg_T_active
             log_T_i = log_T_i + torch.log(msg_T_mix.clamp_min(eps))
 
-            # Exact analytical 2D conflict-overlap probability using b_prior(T_i) and finalized b(T_j)
+            # Use child's pre-parent prior b_T_prior[i] so overlap reflects whether ego would
+            # collide with parent j *unless* it yields, avoiding circularity with post-yield b_T[i].
             p_ov = torch.einsum("j,jk,k->", b_T_j, overlap_mat[e_use], b_T_prior[i]).clamp(0.0, 1.0)
             risk_e = (w_e * p_ov).clamp(0.0, 1.0 - eps)
             p_overlap_edges[e] = p_ov
             edge_risk_edges[e] = risk_e
-
-            # Generalized Noisy-OR survival factor (1 - omega_{j->i} * p_overlap(j -> i))
             no_yield_prod = no_yield_prod * (1.0 - risk_e)
 
         b_A_nodes[i] = torch.softmax(log_A_i, dim=-1)
@@ -408,8 +422,16 @@ def infer_dbn_posteriors(
     b_A = torch.stack(b_A_nodes, dim=0)
     b_T = torch.stack(b_T_nodes, dim=0)
     p_yield = torch.stack(p_yield_nodes, dim=0)
-    p_overlap = torch.stack(p_overlap_edges, dim=0) if e_cnt > 0 else torch.zeros((0,), dtype=dtype, device=device)
-    edge_risk = torch.stack(edge_risk_edges, dim=0) if e_cnt > 0 else torch.zeros((0,), dtype=dtype, device=device)
+    p_overlap = (
+        torch.stack(p_overlap_edges, dim=0)
+        if e_cnt > 0
+        else torch.zeros((0,), dtype=dtype, device=device)
+    )
+    edge_risk = (
+        torch.stack(edge_risk_edges, dim=0)
+        if e_cnt > 0
+        else torch.zeros((0,), dtype=dtype, device=device)
+    )
     expected_shift = torch.matmul(b_T, offsets_t)
 
     return IntersectionDBNPosteriors(
@@ -444,5 +466,6 @@ __all__ = [
     "N_TIME_BINS",
     "TIME_BIN_OFFSETS_S",
     "VALID_ABLATION_MODES",
+    "_deterministic_derangement",
     "infer_dbn_posteriors",
 ]

@@ -1,4 +1,4 @@
-"""Explicit CS 238 Dynamic Bayesian Network with compact Neural DBN Updater."""
+"""Explicit intersection Dynamic Bayesian Network and compact Neural DBN Updater."""
 
 from nextgen.dbn.cpd import (
     ACTION_ACCEL,
@@ -41,7 +41,6 @@ from nextgen.dbn.graph import (
     compute_movement_free_eta_to_s,
     compute_route_curve_lookahead,
     compute_vehicle_priority_anchor,
-    compute_vehicle_reference_eta,
     enforce_lane_monotone_priority,
     extract_candidate_graph,
     extract_corridor_follow_graph,
@@ -99,7 +98,6 @@ __all__ = [
     "compute_movement_free_eta_to_s",
     "compute_route_curve_lookahead",
     "compute_vehicle_priority_anchor",
-    "compute_vehicle_reference_eta",
     "enforce_lane_monotone_priority",
     "extract_candidate_graph",
     "extract_corridor_follow_graph",

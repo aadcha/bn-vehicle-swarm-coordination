@@ -1,15 +1,13 @@
-"""Targeted regression, physics, causality, and honesty-audit tests for v2.1 + v2.2 DBN Graph.
+"""Regression, causality, priority, and kinematic-feasibility tests for the DBN candidate graph.
 
 Covers:
-1. Multi-junction `R_comm = 90 m` V2V broadcast across `<15 m` stub lanes & cross-stub route leaders
-2. Non-intersection geometric conflict nodes (`is_intersection=False`, Y-merges & 1-to-3 diverging fans)
-3. Ingolstadt 1-to-3 diverging fan (`1526094877`, `89129116`) + `±L/2` extended conflict coverage
-4. Salt Lake W4 non-starving monotonic priority anchor (yielding car NEVER loses priority to fast fresh car)
-5. 200-trial adversarial DAG acyclicity + hard FOLLOW monotonicity stress
-6. Exact bit-for-bit prefix causality (`I-D1`, `0.00e+00`) on multi-junction short-stub networks
-7. Strict causal DBN ablation (`I-D2`): `empty_edges` zeroes ALL multi-junction/corridor/Y-merge parents
-8. MEU curvilinear rollout physical deceleration fidelity & causal in-zone delay monotonicity
-9. `ingolstadt7:W0` & Phase 2 kinematic feasibility (`max_jerk_violation_mps3 <= 1e-10`)
+1. Non-intersection conflict nodes (Y-merges and 1-to-3 diverging lane fans) + ±L/2 conflicts
+2. Multi-junction V2V broadcast across short (<15 m) stub lanes and cross-stub leaders
+3. Non-starving monotonic priority anchor (yielding vehicle never flips behind fast newcomer)
+4. 200-trial adversarial DAG acyclicity + hard FOLLOW monotonicity stress
+5. Bit-for-bit prefix causality and empty-edges isolation on multi-junction short-stub maps
+6. MEU curvilinear rollout deceleration fidelity, in-zone delay monotonicity, and vcap cache keys
+7. End-to-end kinematic feasibility on dense synthetic and municipal benchmarks
 """
 
 from __future__ import annotations
@@ -62,7 +60,13 @@ from nextgen.env.network import (
 from nextgen.env.pedestrians import generate_pedestrian_demand
 from nextgen.env.simulator import TrafficSimulator
 from nextgen.policy.coordinator import EmergentDBNCoordinator, resolve_artifact_path
-from nextgen.policy.meu import MEUConfig, _rollout_ego_candidates, select_meu_action
+from nextgen.policy.meu import (
+    MEUConfig,
+    _conflict_parent_risk,
+    _movement_static_vcap_profile,
+    _rollout_ego_candidates,
+    select_meu_action,
+)
 from nextgen.policy.weaving_policy import (
     DBNWeavingPolicy,
     EGO_FEAT_DIM,
@@ -74,7 +78,7 @@ from nextgen.realworld import load_municipal_benchmark
 
 
 class _CalibratedStubDBN:
-    """Minimal calibrated DBN stub for deterministic closed-loop pure-MEU geometry tests."""
+    """Minimal calibrated DBN stub for deterministic closed-loop MEU geometry tests."""
 
     def forward_junction(
         self,
@@ -118,122 +122,10 @@ class _CalibratedStubDBN:
         )
 
 
-def _build_short_stub_two_junction_network(stub_len_m: float = 8.0) -> RoadNetwork:
-    """Build a minimal 2-junction corridor separated by a short `<15 m` interior stub lane."""
-    x_b = 12.0 + float(stub_len_m)
-    lanes_spec = [
-        ("in_W", "W", "J_A", (-60.0, 0.0), (-6.0, 0.0), True, False),
-        ("in_SA", "SA", "J_A", (0.0, -60.0), (0.0, -6.0), True, False),
-        ("stub", "J_A", "J_B", (6.0, 0.0), (6.0 + float(stub_len_m), 0.0), False, False),
-        ("out_NA", "J_A", "NA", (0.0, 6.0), (0.0, 60.0), False, True),
-        ("in_SB", "SB", "J_B", (x_b, -60.0), (x_b, -6.0), True, False),
-        ("out_E", "J_B", "E", (x_b + 6.0, 0.0), (x_b + 66.0, 0.0), False, True),
-        ("out_NB", "J_B", "NB", (x_b, 6.0), (x_b, 60.0), False, True),
-    ]
-    lanes: dict[str, ApproachLane] = {}
-    for lid, fj, tj, p0, p1, is_ent, is_ext in lanes_spec:
-        lanes[lid] = ApproachLane(
-            lane_id=lid,
-            edge_id=f"e_{lid}",
-            from_junction=fj,
-            to_junction=tj,
-            lane_index=0,
-            width_m=3.5,
-            speed_limit_mps=13.89,
-            path=PolylinePath.from_points([p0, p1], resample_ds=0.5, smooth=False),
-            is_entry=is_ent,
-            is_exit=is_ext,
-        )
-
-    def _make_mov(fl: str, tl: str, jid: str, turn: str) -> Movement:
-        la, lb = lanes[fl], lanes[tl]
-        p0 = (float(la.path.xy[-1, 0]), float(la.path.xy[-1, 1]))
-        y0 = float(la.path.yaw[-1])
-        p1 = (float(lb.path.xy[0, 0]), float(lb.path.xy[0, 1]))
-        y1 = float(lb.path.yaw[0])
-        pts = cubic_bezier_polyline(p0, (math.cos(y0), math.sin(y0)), p1, (math.cos(y1), math.sin(y1)), n_samples=31)
-        return Movement(
-            movement_id=f"{fl}->{tl}",
-            junction_id=jid,
-            from_lane_id=fl,
-            to_lane_id=tl,
-            from_edge_id=la.edge_id,
-            to_edge_id=lb.edge_id,
-            turn=turn,  # type: ignore[arg-type]
-            speed_limit_mps=13.89,
-            path=PolylinePath.from_points(pts, resample_ds=0.25, smooth=False),
-        )
-
-    movs_a = [
-        _make_mov("in_W", "stub", "J_A", "S"),
-        _make_mov("in_SA", "out_NA", "J_A", "S"),
-        _make_mov("in_SA", "stub", "J_A", "R"),
-    ]
-    movs_b = [
-        _make_mov("stub", "out_E", "J_B", "S"),
-        _make_mov("in_SB", "out_NB", "J_B", "S"),
-    ]
-    movements = {m.movement_id: m for m in movs_a + movs_b}
-
-    junctions: dict[str, Junction] = {
-        "J_A": Junction(
-            junction_id="J_A",
-            xy=(0.0, 0.0),
-            radius_m=6.0,
-            incoming_lane_ids=("in_W", "in_SA"),
-            outgoing_lane_ids=("stub", "out_NA"),
-            movement_ids=tuple(m.movement_id for m in movs_a),
-            conflicts=_compute_junction_conflicts(movs_a),
-            is_intersection=True,
-        ),
-        "J_B": Junction(
-            junction_id="J_B",
-            xy=(x_b, 0.0),
-            radius_m=6.0,
-            incoming_lane_ids=("stub", "in_SB"),
-            outgoing_lane_ids=("out_E", "out_NB"),
-            movement_ids=tuple(m.movement_id for m in movs_b),
-            conflicts=_compute_junction_conflicts(movs_b),
-            is_intersection=True,
-        ),
-    }
-    for nid, xy in (
-        ("W", (-60.0, 0.0)),
-        ("SA", (0.0, -60.0)),
-        ("NA", (0.0, 60.0)),
-        ("SB", (x_b, -60.0)),
-        ("E", (x_b + 66.0, 0.0)),
-        ("NB", (x_b, 60.0)),
-    ):
-        junctions[nid] = Junction(
-            junction_id=nid,
-            xy=xy,
-            radius_m=0.0,
-            incoming_lane_ids=(),
-            outgoing_lane_ids=(),
-            movement_ids=(),
-            conflicts=(),
-            is_intersection=False,
-        )
-
-    return RoadNetwork(
-        name=f"short_stub_{int(stub_len_m)}m",
-        junctions=junctions,
-        lanes=lanes,
-        movements=movements,
-        entry_lane_ids=("in_W", "in_SA", "in_SB"),
-        exit_lane_ids=("out_NA", "out_E", "out_NB"),
-    )
-
-
-def _build_y_merge_non_intersection_network() -> RoadNetwork:
-    """Build a Y-merge (`is_intersection=False` with 2 incoming edges -> 1 outgoing edge & merging conflict)."""
-    lanes_spec = [
-        ("in_main", "W", "Y_M", (-60.0, 0.0), (-8.0, 0.0), True, False),
-        ("in_ramp", "SW", "Y_M", (-50.0, -30.0), (-6.0, -6.0), True, False),
-        ("out_merged", "Y_M", "E", (8.0, 0.0), (70.0, 0.0), False, True),
-    ]
-    lanes = {
+def _make_lanes(
+    specs: list[tuple[str, str, str, tuple[float, float], tuple[float, float], bool, bool]],
+) -> dict[str, ApproachLane]:
+    return {
         lid: ApproachLane(
             lane_id=lid,
             edge_id=f"e_{lid}",
@@ -246,41 +138,122 @@ def _build_y_merge_non_intersection_network() -> RoadNetwork:
             is_entry=is_ent,
             is_exit=is_ext,
         )
-        for lid, fj, tj, p0, p1, is_ent, is_ext in lanes_spec
+        for lid, fj, tj, p0, p1, is_ent, is_ext in specs
     }
-    movs = []
-    for fl, turn in (("in_main", "S"), ("in_ramp", "R")):
-        la, lb = lanes[fl], lanes["out_merged"]
-        p0 = (float(la.path.xy[-1, 0]), float(la.path.xy[-1, 1]))
-        y0 = float(la.path.yaw[-1])
-        p1 = (float(lb.path.xy[0, 0]), float(lb.path.xy[0, 1]))
-        y1 = float(lb.path.yaw[0])
-        pts = cubic_bezier_polyline(p0, (math.cos(y0), math.sin(y0)), p1, (math.cos(y1), math.sin(y1)), n_samples=31)
-        movs.append(
-            Movement(
-                movement_id=f"{fl}->out_merged",
-                junction_id="Y_M",
-                from_lane_id=fl,
-                to_lane_id="out_merged",
-                from_edge_id=la.edge_id,
-                to_edge_id=lb.edge_id,
-                turn=turn,  # type: ignore[arg-type]
-                speed_limit_mps=13.89,
-                path=PolylinePath.from_points(pts, resample_ds=0.25, smooth=False),
-            )
-        )
+
+
+def _make_bezier_movement(
+    lanes: dict[str, ApproachLane], fl: str, tl: str, jid: str, turn: str
+) -> Movement:
+    la, lb = lanes[fl], lanes[tl]
+    p0 = (float(la.path.xy[-1, 0]), float(la.path.xy[-1, 1]))
+    y0 = float(la.path.yaw[-1])
+    p1 = (float(lb.path.xy[0, 0]), float(lb.path.xy[0, 1]))
+    y1 = float(lb.path.yaw[0])
+    pts = cubic_bezier_polyline(p0, (math.cos(y0), math.sin(y0)), p1, (math.cos(y1), math.sin(y1)), n_samples=31)
+    return Movement(
+        movement_id=f"{fl}->{tl}",
+        junction_id=jid,
+        from_lane_id=fl,
+        to_lane_id=tl,
+        from_edge_id=la.edge_id,
+        to_edge_id=lb.edge_id,
+        turn=turn,  # type: ignore[arg-type]
+        speed_limit_mps=13.89,
+        path=PolylinePath.from_points(pts, resample_ds=0.25, smooth=False),
+    )
+
+
+def _build_short_stub_two_junction_network(stub_len_m: float = 8.0) -> RoadNetwork:
+    """Build a 2-junction corridor separated by a short (<15 m) interior stub lane."""
+    x_b = 12.0 + float(stub_len_m)
+    lanes = _make_lanes(
+        [
+            ("in_W", "W", "J_A", (-60.0, 0.0), (-6.0, 0.0), True, False),
+            ("in_SA", "SA", "J_A", (0.0, -60.0), (0.0, -6.0), True, False),
+            ("stub", "J_A", "J_B", (6.0, 0.0), (6.0 + float(stub_len_m), 0.0), False, False),
+            ("out_NA", "J_A", "NA", (0.0, 6.0), (0.0, 60.0), False, True),
+            ("in_SB", "SB", "J_B", (x_b, -60.0), (x_b, -6.0), True, False),
+            ("out_E", "J_B", "E", (x_b + 6.0, 0.0), (x_b + 66.0, 0.0), False, True),
+            ("out_NB", "J_B", "NB", (x_b, 6.0), (x_b, 60.0), False, True),
+        ]
+    )
+    movs_a = [
+        _make_bezier_movement(lanes, "in_W", "stub", "J_A", "S"),
+        _make_bezier_movement(lanes, "in_SA", "out_NA", "J_A", "S"),
+        _make_bezier_movement(lanes, "in_SA", "stub", "J_A", "R"),
+    ]
+    movs_b = [
+        _make_bezier_movement(lanes, "stub", "out_E", "J_B", "S"),
+        _make_bezier_movement(lanes, "in_SB", "out_NB", "J_B", "S"),
+    ]
+    junctions: dict[str, Junction] = {
+        "J_A": Junction(
+            "J_A",
+            (0.0, 0.0),
+            6.0,
+            ("in_W", "in_SA"),
+            ("stub", "out_NA"),
+            tuple(m.movement_id for m in movs_a),
+            _compute_junction_conflicts(movs_a),
+            is_intersection=True,
+        ),
+        "J_B": Junction(
+            "J_B",
+            (x_b, 0.0),
+            6.0,
+            ("stub", "in_SB"),
+            ("out_E", "out_NB"),
+            tuple(m.movement_id for m in movs_b),
+            _compute_junction_conflicts(movs_b),
+            is_intersection=True,
+        ),
+    }
+    for nid, xy in (
+        ("W", (-60.0, 0.0)),
+        ("SA", (0.0, -60.0)),
+        ("NA", (0.0, 60.0)),
+        ("SB", (x_b, -60.0)),
+        ("E", (x_b + 66.0, 0.0)),
+        ("NB", (x_b, 60.0)),
+    ):
+        junctions[nid] = Junction(nid, xy, 0.0, (), (), (), (), is_intersection=False)
+
+    return RoadNetwork(
+        name=f"short_stub_{int(stub_len_m)}m",
+        junctions=junctions,
+        lanes=lanes,
+        movements={m.movement_id: m for m in movs_a + movs_b},
+        entry_lane_ids=("in_W", "in_SA", "in_SB"),
+        exit_lane_ids=("out_NA", "out_E", "out_NB"),
+    )
+
+
+def _build_y_merge_non_intersection_network() -> RoadNetwork:
+    """Build a non-intersection Y-merge (`is_intersection=False`) with a merging conflict."""
+    lanes = _make_lanes(
+        [
+            ("in_main", "W", "Y_M", (-60.0, 0.0), (-8.0, 0.0), True, False),
+            ("in_ramp", "SW", "Y_M", (-50.0, -30.0), (-6.0, -6.0), True, False),
+            ("out_merged", "Y_M", "E", (8.0, 0.0), (70.0, 0.0), False, True),
+        ]
+    )
+    movs = [
+        _make_bezier_movement(lanes, "in_main", "out_merged", "Y_M", "S"),
+        _make_bezier_movement(lanes, "in_ramp", "out_merged", "Y_M", "R"),
+    ]
     confs = _compute_junction_conflicts(movs)
     assert len(confs) >= 1 and confs[0].conflict_type == "merging"
 
     junctions = {
         "Y_M": Junction(
-            junction_id="Y_M",
-            xy=(0.0, 0.0),
-            radius_m=8.0,
-            incoming_lane_ids=("in_main", "in_ramp"),
-            outgoing_lane_ids=("out_merged",),
-            movement_ids=tuple(m.movement_id for m in movs),
-            conflicts=confs,
+            "Y_M",
+            (0.0, 0.0),
+            8.0,
+            ("in_main", "in_ramp"),
+            ("out_merged",),
+            tuple(m.movement_id for m in movs),
+            confs,
             is_intersection=False,
         ),
         "W": Junction("W", (-60.0, 0.0), 0.0, (), ("in_main",), (), (), is_intersection=False),
@@ -298,28 +271,15 @@ def _build_y_merge_non_intersection_network() -> RoadNetwork:
 
 
 def _build_diverging_1to3_fan_network(stub_len_m: float = 0.5) -> RoadNetwork:
-    """Build a non-intersection 1-to-3 diverging fan (like Ingolstadt `1526094877` / `89129116`)."""
-    lanes_spec = [
-        ("in_fan", "W", "FAN", (-60.0, 0.0), (0.0, 0.0), True, False),
-        ("out_L", "FAN", "EL", (stub_len_m, 0.2), (60.0, 14.0), False, True),
-        ("out_S", "FAN", "ES", (stub_len_m, 0.0), (60.0, 0.0), False, True),
-        ("out_R", "FAN", "ER", (stub_len_m, -0.2), (60.0, -14.0), False, True),
-    ]
-    lanes = {
-        lid: ApproachLane(
-            lane_id=lid,
-            edge_id=f"e_{lid}",
-            from_junction=fj,
-            to_junction=tj,
-            lane_index=0,
-            width_m=3.5,
-            speed_limit_mps=13.89,
-            path=PolylinePath.from_points([p0, p1], resample_ds=0.5, smooth=False),
-            is_entry=is_ent,
-            is_exit=is_ext,
-        )
-        for lid, fj, tj, p0, p1, is_ent, is_ext in lanes_spec
-    }
+    """Build a non-intersection 1-to-3 diverging fan."""
+    lanes = _make_lanes(
+        [
+            ("in_fan", "W", "FAN", (-60.0, 0.0), (0.0, 0.0), True, False),
+            ("out_L", "FAN", "EL", (stub_len_m, 0.2), (60.0, 14.0), False, True),
+            ("out_S", "FAN", "ES", (stub_len_m, 0.0), (60.0, 0.0), False, True),
+            ("out_R", "FAN", "ER", (stub_len_m, -0.2), (60.0, -14.0), False, True),
+        ]
+    )
     movs = []
     for tl, turn in (("out_L", "L"), ("out_S", "S"), ("out_R", "R")):
         la, lb = lanes["in_fan"], lanes[tl]
@@ -341,13 +301,13 @@ def _build_diverging_1to3_fan_network(stub_len_m: float = 0.5) -> RoadNetwork:
     confs = _compute_junction_conflicts(movs)
     junctions = {
         "FAN": Junction(
-            junction_id="FAN",
-            xy=(0.25, 0.0),
-            radius_m=4.0,
-            incoming_lane_ids=("in_fan",),
-            outgoing_lane_ids=("out_L", "out_S", "out_R"),
-            movement_ids=tuple(m.movement_id for m in movs),
-            conflicts=confs,
+            "FAN",
+            (0.25, 0.0),
+            4.0,
+            ("in_fan",),
+            ("out_L", "out_S", "out_R"),
+            tuple(m.movement_id for m in movs),
+            confs,
             is_intersection=False,
         ),
         "W": Junction("W", (-60.0, 0.0), 0.0, (), ("in_fan",), (), (), is_intersection=False),
@@ -365,13 +325,8 @@ def _build_diverging_1to3_fan_network(stub_len_m: float = 0.5) -> RoadNetwork:
     )
 
 
-# =============================================================================
-# 1. Multi-Junction R_comm, Cross-Stub Leaders, Y-Merge & Diverging 1-to-3 Fan
-# =============================================================================
-
-
-def test_step1a_non_intersection_y_merge_covered_by_dbn_and_avoids_collision() -> None:
-    """Step 1A: Non-intersection Y-merge (`is_intersection=False`) joins DBN and yields cleanly via pure MEU."""
+def test_non_intersection_y_merge_covered_by_dbn_and_avoids_collision() -> None:
+    """Non-intersection Y-merge (`is_intersection=False`) joins DBN and yields cleanly via MEU."""
     torch.set_num_threads(4)
     net = _build_y_merge_non_intersection_network()
     assert len(net.intersections) == 0
@@ -381,8 +336,7 @@ def test_step1a_non_intersection_y_merge_covered_by_dbn_and_avoids_collision() -
         VehicleSpec("v_main", 0.0, "in_main", "out_merged", ("in_main", "out_merged"), ("e_in_main", "e_out_merged")),
         VehicleSpec("v_ramp", 0.0, "in_ramp", "out_merged", ("in_ramp", "out_merged"), ("e_in_ramp", "e_out_merged")),
     ]
-    dem = make_custom_demand(net, specs, duration_s=10.0)
-    sim = TrafficSimulator(net, dem, signal_mode="none")
+    sim = TrafficSimulator(net, make_custom_demand(net, specs, duration_s=10.0), signal_mode="none")
 
     v2v = sim.get_v2v_states()
     assert len(v2v["v_main"].upcoming_junctions) == 1
@@ -403,16 +357,14 @@ def test_step1a_non_intersection_y_merge_covered_by_dbn_and_avoids_collision() -
     assert m["completion_rate"] == 1.0
 
 
-def test_v22_diverging_1to3_fan_and_ingolstadt_short_stub_conflict_coverage() -> None:
-    """v2.2 Root Cause 1: Diverging 1-to-3 fan (same from_lane, diff movement) gets CONFLICT (DIVERGING) edge."""
+def test_diverging_1to3_fan_and_ingolstadt_short_stub_conflict_coverage() -> None:
+    """Diverging 1-to-3 fan gets FOLLOW while upstream and CONFLICT (DIVERGING) once leader enters fan."""
     net = _build_diverging_1to3_fan_network(stub_len_m=0.4)
     ext = get_extended_conflict_table(net)
     cz = ext.get(("in_fan->out_L", "in_fan->out_R"))
     assert cz is not None and cz.conflict_type == "diverging"
     assert cz.s_enter_a < 0.0 and cz.s_exit_a > net.movements["in_fan->out_L"].length_m
 
-    # Two cars entering a 1-to-3 diverging fan on different branches:
-    # While upstream on in_fan -> FOLLOW edge; once v_L enters FAN (in_junction) -> CONFLICT (DIVERGING) edge!
     net_fan = _build_diverging_1to3_fan_network(stub_len_m=4.0)
     specs = [
         VehicleSpec("v_L", 0.0, "in_fan", "out_L", ("in_fan", "out_L"), ("e_in_fan", "e_out_L")),
@@ -433,10 +385,9 @@ def test_v22_diverging_1to3_fan_and_ingolstadt_short_stub_conflict_coverage() ->
                 if et == EDGE_TYPE_CONFLICT and cs == CONFLICT_SUBTYPE_DIVERGING:
                     saw_diverging_conflict = True
         sim.step({})
-    assert saw_follow_upstream, "Expected FOLLOW edge while both vehicles queue on in_fan!"
-    assert saw_diverging_conflict, "Expected CONFLICT (DIVERGING) edge once leader entered diverging fan!"
+    assert saw_follow_upstream, "Expected FOLLOW edge while both vehicles queue on in_fan."
+    assert saw_diverging_conflict, "Expected CONFLICT (DIVERGING) edge once leader entered diverging fan."
 
-    # Also test real-world Ingolstadt7 junctions 1526094877 & 89129116 when present on disk
     data_root = resolve_artifact_path("data/realworld")
     if (data_root / "ingolstadt7").exists():
         bundle = load_municipal_benchmark(
@@ -456,11 +407,11 @@ def test_v22_diverging_1to3_fan_and_ingolstadt_short_stub_conflict_coverage() ->
                     for b in mids
                     if a != b and (a, b) in iext and iext[(a, b)].conflict_type == "diverging"
                 ]
-                assert len(div_hits) >= 2, f"Expected extended diverging conflicts at Ingolstadt {jid}!"
+                assert len(div_hits) >= 2, f"Expected extended diverging conflicts at Ingolstadt {jid}."
 
 
-def test_step1b_multi_junction_short_stub_v2v_and_cross_stub_leader_lookup() -> None:
-    """Step 1B: Vehicles see BOTH junctions & cross-stub leaders across an 8m stub lane within R_comm=90m."""
+def test_multi_junction_short_stub_v2v_and_cross_stub_leader_lookup() -> None:
+    """Vehicles see both junctions and cross-stub leaders across an 8m stub lane within R_comm=90m."""
     torch.set_num_threads(4)
     net = _build_short_stub_two_junction_network(stub_len_m=8.0)
     specs = [
@@ -468,8 +419,7 @@ def test_step1b_multi_junction_short_stub_v2v_and_cross_stub_leader_lookup() -> 
         VehicleSpec("v_foll", 2.2, "in_W", "out_E", ("in_W", "stub", "out_E"), ("e_in_W", "e_stub", "e_out_E")),
         VehicleSpec("v_crossB", 2.8, "in_SB", "out_NB", ("in_SB", "out_NB"), ("e_in_SB", "e_out_NB")),
     ]
-    dem = make_custom_demand(net, specs, duration_s=10.0)
-    sim = TrafficSimulator(net, dem, signal_mode="none")
+    sim = TrafficSimulator(net, make_custom_demand(net, specs, duration_s=10.0), signal_mode="none")
 
     dbn = NeuralDBNUpdater()
     dbn.eval()
@@ -526,15 +476,14 @@ def test_step1b_multi_junction_short_stub_v2v_and_cross_stub_leader_lookup() -> 
         gsim.step({})
 
 
-def test_step1b_no_bogus_follow_edge_for_perpendicular_merging_approaches() -> None:
-    """Two vehicles on perpendicular approaches to J_A merging onto stub must NOT get a bogus FOLLOW edge at J_B."""
+def test_no_bogus_follow_edge_for_perpendicular_merging_approaches() -> None:
+    """Two vehicles on perpendicular approaches to J_A merging onto stub must not get a FOLLOW edge at J_B."""
     net = _build_short_stub_two_junction_network(stub_len_m=8.0)
     specs = [
         VehicleSpec("v_w", 0.0, "in_W", "out_E", ("in_W", "stub", "out_E"), ("e_in_W", "e_stub", "e_out_E")),
         VehicleSpec("v_s", 0.0, "in_SA", "out_E", ("in_SA", "stub", "out_E"), ("e_in_SA", "e_stub", "e_out_E")),
     ]
-    dem = make_custom_demand(net, specs, duration_s=5.0)
-    sim = TrafficSimulator(net, dem, signal_mode="none")
+    sim = TrafficSimulator(net, make_custom_demand(net, specs, duration_s=5.0), signal_mode="none")
     for _ in range(15):
         v2v = sim.get_v2v_states()
         cand_b = extract_candidate_graph("J_B", list(v2v.values()), net)
@@ -544,19 +493,26 @@ def test_step1b_no_bogus_follow_edge_for_perpendicular_merging_approaches() -> N
         sim.step({})
 
 
-# =============================================================================
-# 2. v2.2 Root Cause 2: Non-Starving Monotonic Priority Anchor & 200-Trial DAG
-# =============================================================================
-
-
-def test_v22_monotonic_non_starving_priority_saltlake_w4_regression() -> None:
-    """v2.2 Root Cause 2: Yielding/stopped car at stop-line MUST outrank fast fresh car (zero ETA flip starvation!)."""
-    net = build_grid_network(1, 1, fringe_length=90.0, name="saltlake_starvation_1x1")
+def test_monotonic_non_starving_priority_anchor() -> None:
+    """A yielding vehicle slowed near the stop line must still outrank a faster newcomer upstream."""
+    net = build_grid_network(1, 1, fringe_length=90.0, name="starvation_1x1")
     specs = [
-        # v_yielded approaches first, then slows to crawl near stop-line (Salt Lake W4 A3 scenario!)
-        VehicleSpec("v_yielded", 0.0, "W_0_to_J_0_0_0", "J_0_0_to_E_0_0", ("W_0_to_J_0_0_0", "J_0_0_to_E_0_0"), ("W_0_to_J_0_0", "J_0_0_to_E_0")),
-        # v_fresh enters later at full 13.89 m/s speed (~35 m upstream)
-        VehicleSpec("v_fresh", 4.0, "S_0_to_J_0_0_0", "J_0_0_to_N_0_0", ("S_0_to_J_0_0_0", "J_0_0_to_N_0_0"), ("S_0_to_J_0_0", "J_0_0_to_N_0")),
+        VehicleSpec(
+            "v_yielded",
+            0.0,
+            "W_0_to_J_0_0_0",
+            "J_0_0_to_E_0_0",
+            ("W_0_to_J_0_0_0", "J_0_0_to_E_0_0"),
+            ("W_0_to_J_0_0", "J_0_0_to_E_0"),
+        ),
+        VehicleSpec(
+            "v_fresh",
+            4.0,
+            "S_0_to_J_0_0_0",
+            "J_0_0_to_N_0_0",
+            ("S_0_to_J_0_0_0", "J_0_0_to_N_0_0"),
+            ("S_0_to_J_0_0", "J_0_0_to_N_0"),
+        ),
     ]
     sim = TrafficSimulator(net, make_custom_demand(net, specs, duration_s=10.0), signal_mode="none")
 
@@ -566,7 +522,6 @@ def test_v22_monotonic_non_starving_priority_saltlake_w4_regression() -> None:
         cmds: dict[str, float] = {}
         if "v_yielded" in v2v:
             sy = v2v["v_yielded"]
-            # Bring v_yielded smoothly down to crawl (~0.8 m/s) right near the stop-line (dist ~ 2..4 m)
             if sy.dist_to_junction < 35.0:
                 cmds["v_yielded"] = -3.8 if sy.v > 0.8 else (0.0 if sy.dist_to_junction > 1.8 else -3.0)
             else:
@@ -576,7 +531,6 @@ def test_v22_monotonic_non_starving_priority_saltlake_w4_regression() -> None:
         if "v_yielded" in v2v and "v_fresh" in v2v:
             sy, sf = v2v["v_yielded"], v2v["v_fresh"]
             if 0.5 <= sy.dist_to_junction <= 5.0 and sy.v <= 1.4 and sf.dist_to_junction >= 25.0 and sf.v >= 12.0:
-                # Test BOTH with waiting_age = 0s AND waiting_age = 5s!
                 for w_age in (0.0, 5.0):
                     cand = extract_candidate_graph(
                         "J_0_0", [sy, sf], net, waiting_age_by_vid={"v_yielded": w_age, "v_fresh": 0.0}
@@ -585,17 +539,14 @@ def test_v22_monotonic_non_starving_priority_saltlake_w4_regression() -> None:
                     if_ = cand.node_ids.index("v_fresh")
                     assert cand.num_pairs == 1
                     assert int(cand.pair_edge_type[0]) == EDGE_TYPE_CONFLICT
-                    # No ad-hoc Tier-2 conflict hard-lock (NeuralDBNUpdater owns learned conflict orientation!)
                     assert bool(cand.pair_fixed_dir[0]) is False
-                    # Monotonic priority anchor MUST strictly favor v_yielded over v_fresh!
                     assert float(cand.priority_anchor[iy]) > float(cand.priority_anchor[if_]) + 1.5, (
-                        f"Starvation flip! yielded={cand.priority_anchor[iy]:.3f} vs fresh={cand.priority_anchor[if_]:.3f}"
+                        f"Starvation flip: yielded={cand.priority_anchor[iy]:.3f} vs fresh={cand.priority_anchor[if_]:.3f}"
                     )
-                    # UnlearnedPriorDBN & orient_candidate_graph orient v_yielded -> v_fresh
+
                     st_u, _ = UnlearnedPriorDBN().forward_junction(cand, DBNBeliefCache(), verify_dag=True)
                     assert st_u.graph.edge_keys == (("v_yielded", "v_fresh"),)
 
-                    # Differentiability check on orient_candidate_graph
                     raw_pi = torch.tensor(cand.priority_anchor, dtype=torch.float32, requires_grad=True)
                     g, eff_fin, _ = orient_candidate_graph(cand, raw_pi, verify_dag=True)
                     g.assert_is_dag()
@@ -605,11 +556,11 @@ def test_v22_monotonic_non_starving_priority_saltlake_w4_regression() -> None:
                 checked = True
                 break
         sim.step(cmds)
-    assert checked, "Failed to reach Salt Lake W4 yielded-vs-fresh scenario."
+    assert checked, "Failed to reach yielded-vs-fresh scenario."
 
 
-def test_step2_adversarial_committed_cycle_dag_acyclicity_200_trials() -> None:
-    """200 adversarial random trials with 3-way fixed cycles + FOLLOW + PEDESTRIAN always produce valid DAG."""
+def test_adversarial_committed_cycle_dag_acyclicity_200_trials() -> None:
+    """200 adversarial random trials with 3-way conflict cycles + FOLLOW + PEDESTRIAN always yield a DAG."""
     rng = np.random.default_rng(2026)
 
     for trial in range(200):
@@ -622,16 +573,35 @@ def test_step2_adversarial_committed_cycle_dag_acyclicity_200_trials() -> None:
         free_etas = rng.uniform(-1.0, 8.0, size=(n_tot,)).astype(np.float32)
         prio_anchor = -free_etas.copy()
 
-        p_u, p_v, p_et, p_ct, p_fix = [], [], [], [], []
-        tin_u, tout_u, tin_v, tout_v = [], [], [], []
+        p_u: list[int] = []
+        p_v: list[int] = []
+        p_et: list[int] = []
+        p_ct: list[int] = []
+        p_fix: list[bool] = []
+        tin_u: list[float] = []
+        tout_u: list[float] = []
+        tin_v: list[float] = []
+        tout_v: list[float] = []
         follow_ordered: list[tuple[int, int]] = []
+
+        def _append_pair(
+            u: int, v: int, et: int, ct: int, fixed: bool, tu0: float, tu1: float, tv0: float, tv1: float
+        ) -> None:
+            p_u.append(u)
+            p_v.append(v)
+            p_et.append(et)
+            p_ct.append(ct)
+            p_fix.append(fixed)
+            tin_u.append(tu0)
+            tout_u.append(tu1)
+            tin_v.append(tv0)
+            tout_v.append(tv1)
 
         perm_v = rng.permutation(n_veh).tolist()
         for k in range(0, min(3, n_veh - 1)):
             u, v = perm_v[k], perm_v[k + 1]
             follow_ordered.append((u, v))
-            p_u.append(u); p_v.append(v); p_et.append(EDGE_TYPE_FOLLOW); p_ct.append(CONFLICT_SUBTYPE_NONE); p_fix.append(True)
-            tin_u.append(float(k)); tout_u.append(float(k + 1.0)); tin_v.append(float(k + 0.5)); tout_v.append(float(k + 1.5))
+            _append_pair(u, v, EDGE_TYPE_FOLLOW, CONFLICT_SUBTYPE_NONE, True, float(k), float(k + 1), float(k + 0.5), float(k + 1.5))
 
         cycle_nodes = perm_v[-3:] if n_veh >= 3 else [0, 1]
         for idx_c in range(len(cycle_nodes)):
@@ -639,29 +609,25 @@ def test_step2_adversarial_committed_cycle_dag_acyclicity_200_trials() -> None:
             v = cycle_nodes[(idx_c + 1) % len(cycle_nodes)]
             if (u, v) in follow_ordered or (v, u) in follow_ordered:
                 continue
-            p_u.append(u); p_v.append(v); p_et.append(EDGE_TYPE_CONFLICT); p_ct.append(CONFLICT_SUBTYPE_CROSSING); p_fix.append(True)
             tu = float(rng.uniform(-1.0, 2.0))
             tv = float(rng.uniform(0.0, 4.0))
-            tin_u.append(tu); tout_u.append(tu + 1.0); tin_v.append(tv); tout_v.append(tv + 1.0)
+            _append_pair(u, v, EDGE_TYPE_CONFLICT, CONFLICT_SUBTYPE_CROSSING, True, tu, tu + 1.0, tv, tv + 1.0)
 
         existing_pairs = {(min(a, b), max(a, b)) for a, b in zip(p_u, p_v)}
         for a in range(n_veh):
             for b in range(a + 1, n_veh):
-                if (a, b) in existing_pairs:
+                if (a, b) in existing_pairs or rng.random() >= 0.45:
                     continue
-                if rng.random() < 0.45:
-                    fixed = bool(rng.random() < 0.5)
-                    u, v = (a, b) if rng.random() < 0.5 else (b, a)
-                    p_u.append(u); p_v.append(v); p_et.append(EDGE_TYPE_CONFLICT); p_ct.append(CONFLICT_SUBTYPE_CROSSING); p_fix.append(fixed)
-                    tu, tv = float(rng.uniform(-1.0, 5.0)), float(rng.uniform(-1.0, 5.0))
-                    tin_u.append(tu); tout_u.append(tu + 1.0); tin_v.append(tv); tout_v.append(tv + 1.0)
+                fixed = bool(rng.random() < 0.5)
+                u, v = (a, b) if rng.random() < 0.5 else (b, a)
+                tu, tv = float(rng.uniform(-1.0, 5.0)), float(rng.uniform(-1.0, 5.0))
+                _append_pair(u, v, EDGE_TYPE_CONFLICT, CONFLICT_SUBTYPE_CROSSING, fixed, tu, tu + 1.0, tv, tv + 1.0)
 
         for k in range(n_ped):
             p_idx = n_veh + k
             for v in range(n_veh):
                 if rng.random() < 0.5:
-                    p_u.append(p_idx); p_v.append(v); p_et.append(EDGE_TYPE_PEDESTRIAN); p_ct.append(CONFLICT_SUBTYPE_CROSSING); p_fix.append(True)
-                    tin_u.append(0.5); tout_u.append(2.5); tin_v.append(1.0); tout_v.append(2.0)
+                    _append_pair(p_idx, v, EDGE_TYPE_PEDESTRIAN, CONFLICT_SUBTYPE_CROSSING, True, 0.5, 2.5, 1.0, 2.0)
 
         p_cnt = len(p_u)
         cand = CandidateGraph(
@@ -702,14 +668,9 @@ def test_step2_adversarial_committed_cycle_dag_acyclicity_200_trials() -> None:
             assert float(eff_fin[lu].item()) > float(eff_fin[fv].item())
 
 
-# =============================================================================
-# 3. I-D1 Bit-for-Bit Prefix Causality & I-D2 Zero DBN Bypass on Short-Stub
-# =============================================================================
-
-
 @pytest.mark.parametrize("mode", ["pure", "meu"])
-def test_id1_prefix_causality_bit_for_bit_on_multi_junction_short_stub(mode: str) -> None:
-    """I-D1: Mutating ALL future observations at t > 20 causes 0.00e+00 diff for t <= 20 on short-stub map."""
+def test_prefix_causality_bit_for_bit_on_multi_junction_short_stub(mode: str) -> None:
+    """Mutating future observations at t > 20 produces 0.0 diff for t <= 20 on a short-stub corridor."""
     torch.set_num_threads(4)
     torch.manual_seed(17)
     net = _build_short_stub_two_junction_network(stub_len_m=8.0)
@@ -769,7 +730,7 @@ def test_id1_prefix_causality_bit_for_bit_on_multi_junction_short_stub(mode: str
         assert set(ca.keys()) == set(cb.keys())
         for vid in ca:
             checked += 1
-            assert abs(ca[vid] - cb[vid]) == 0.0, f"I-D1 violation ({mode}) t={t_idx} {vid}"
+            assert abs(ca[vid] - cb[vid]) == 0.0, f"Causality violation ({mode}) t={t_idx} {vid}"
     assert checked > 0
     assert any(
         abs(out_a[t][vid] - out_b[t][vid]) > 1e-4
@@ -779,8 +740,8 @@ def test_id1_prefix_causality_bit_for_bit_on_multi_junction_short_stub(mode: str
     )
 
 
-def test_id2_empty_edges_zeroes_all_multi_junction_and_y_merge_parents() -> None:
-    """I-D2: Under ablation='empty_edges', ALL multi-junction, Y-merge & corridor messages have omega==0."""
+def test_empty_edges_zeroes_all_multi_junction_and_y_merge_parents() -> None:
+    """Under ablation='empty_edges', all multi-junction, Y-merge, and corridor messages have omega == 0."""
     torch.set_num_threads(4)
     torch.manual_seed(19)
     dbn = _CalibratedStubDBN()
@@ -833,15 +794,19 @@ def test_id2_empty_edges_zeroes_all_multi_junction_and_y_merge_parents() -> None
             sim.step(c_full)
 
         assert checked_parents >= 5
-        assert max(action_deltas) > 0.10, f"Expected full DBN to differ from empty_edges on {net.name}!"
+        assert max(action_deltas) > 0.10, f"Expected full DBN to differ from empty_edges on {net.name}."
 
 
 def test_meu_rollout_respects_physical_deceleration_on_late_curve_kink() -> None:
-    """MEU ego rollout must NEVER teleport speed down to a late movement kink faster than a_min/j_max."""
+    """MEU ego rollout must not decelerate faster than a_min on a sharp late movement kink."""
     pts = [(float(x), 0.0) for x in range(0, 19)] + [(19.5, 1.0), (20.0, 3.0), (20.5, 6.0)]
     mov_path = PolylinePath.from_points(pts, resample_ds=0.25, smooth=False)
-    in_lane = ApproachLane("l_in", "e_in", "A", "J", 0, 3.5, 13.89, PolylinePath.from_points([(-30.0, 0.0), (0.0, 0.0)], resample_ds=0.5), is_entry=True)
-    out_lane = ApproachLane("l_out", "e_out", "J", "B", 0, 3.5, 13.89, PolylinePath.from_points([(20.5, 6.0), (20.5, 40.0)], resample_ds=0.5), is_exit=True)
+    in_lane = ApproachLane(
+        "l_in", "e_in", "A", "J", 0, 3.5, 13.89, PolylinePath.from_points([(-30.0, 0.0), (0.0, 0.0)], resample_ds=0.5), is_entry=True
+    )
+    out_lane = ApproachLane(
+        "l_out", "e_out", "J", "B", 0, 3.5, 13.89, PolylinePath.from_points([(20.5, 6.0), (20.5, 40.0)], resample_ds=0.5), is_exit=True
+    )
     mov = Movement("l_in->l_out", "J", "l_in", "l_out", "e_in", "e_out", "L", 13.89, mov_path)
     net = RoadNetwork(
         name="kink_test",
@@ -885,9 +850,7 @@ def test_meu_rollout_respects_physical_deceleration_on_late_curve_kink() -> None
 
 
 def test_meu_causal_in_zone_parent_delay_cannot_unenter_conflict() -> None:
-    """When parent is already inside conflict (tau_in_j <= 0), +4.5 s delay must NOT vanish overlap risk."""
-    from nextgen.policy.meu import _conflict_parent_risk
-
+    """When parent is already inside conflict (tau_in_j <= 0), +4.5s delay must not drop overlap risk."""
     b_t_late = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.05, 0.95], dtype=np.float32)
     parent = ParentBeliefMessage(
         parent_id="p_in_zone",
@@ -916,13 +879,11 @@ def test_meu_causal_in_zone_parent_delay_cannot_unenter_conflict() -> None:
     v_grid = np.stack([np.where(2.0 * t_grid < 2.0, 2.0, 0.0), np.full_like(t_grid, 5.0)], axis=1)
     p_risk = _conflict_parent_risk(parent, s_grid, v_grid, v0=5.0, a_min_i=-5.5)
     assert float(p_risk[0]) == 0.0
-    assert float(p_risk[1]) > 0.90, f"In-zone delayed parent risk collapsed to {p_risk[1]:.3f}!"
+    assert float(p_risk[1]) > 0.90, f"In-zone delayed parent risk collapsed to {p_risk[1]:.3f}."
 
 
 def test_meu_vcap_cache_key_isolated_across_speed_limits_and_geometry() -> None:
-    """G1 regression: _movement_static_vcap_profile must never return stale ceilings across speed_limit/lat_mu/geometry."""
-    from nextgen.policy.meu import _movement_static_vcap_profile
-
+    """Movement vcap cache must isolate entries across speed limit, lateral friction, and geometry."""
     net_fast = build_grid_network(1, 1, speed_limit=13.89, name="cache_fast")
     mov_fast = next(m for m in net_fast.movements.values() if m.turn == "L")
     _, vc_fast = _movement_static_vcap_profile(mov_fast, v_max=13.89, a_curve_brk=3.0, mu_lat=0.65)
@@ -943,13 +904,8 @@ def test_meu_vcap_cache_key_isolated_across_speed_limits_and_geometry() -> None:
     assert float(vc_geom.min()) < float(vc_fast.min()) - 0.5
 
 
-# =============================================================================
-# 4. End-to-End Kinematic Feasibility Regressions (Phase 2 & ingolstadt7:W0)
-# =============================================================================
-
-
-def test_v22_phase2_val_grid2x3_115_pure_and_meu_kinematic_feasibility() -> None:
-    """Verify v2.2 pure & MEU coordinators run cleanly on dense Phase 2 VAL map with strict I-P3 & zero NaNs."""
+def test_val_grid2x3_pure_and_meu_kinematic_feasibility() -> None:
+    """Pure and MEU coordinators satisfy strict kinematic feasibility with pedestrians on val_grid2x3_115."""
     torch.set_num_threads(4)
     torch.manual_seed(33)
     dbn = NeuralDBNUpdater()
@@ -976,8 +932,8 @@ def test_v22_phase2_val_grid2x3_115_pure_and_meu_kinematic_feasibility() -> None
         assert m["max_friction_violation_mps2"] <= 1e-6
 
 
-def test_step5a_ingolstadt7_w0_strict_kinematic_feasibility() -> None:
-    """Step 5a: `ingolstadt7:W0` must achieve `max_jerk_violation_mps3 <= 1e-10` and strict I-P3 with v2.2."""
+def test_ingolstadt7_w0_strict_kinematic_feasibility() -> None:
+    """`ingolstadt7:W0` must satisfy strict velocity, accel, jerk, and friction bounds."""
     torch.set_num_threads(4)
     data_root = resolve_artifact_path("data/realworld")
     if not (data_root / "ingolstadt7").exists():

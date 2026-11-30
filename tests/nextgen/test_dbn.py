@@ -1,4 +1,4 @@
-"""Comprehensive verification & honesty-audit tests for v2.2 Neural DBN (I-D1, I-D2, I-R2)."""
+"""Core verification tests for the Dynamic Bayesian Network, NeuralDBNUpdater, and split guards."""
 
 from __future__ import annotations
 
@@ -37,11 +37,14 @@ from nextgen.dbn import (
     N_TIME_BINS,
     NeuralDBNUpdater,
     PedestrianV2VState,
+    TIME_BIN_EDGES_S,
     UnlearnedPriorDBN,
+    compute_movement_free_eta_to_s,
     extract_candidate_graph,
     infer_dbn_posteriors,
     orient_candidate_graph,
 )
+from nextgen.dbn.graph import _encode_directed_edge, _encode_vehicle_node
 from nextgen.env import (
     TrafficSimulator,
     VehicleSpec,
@@ -55,16 +58,13 @@ from nextgen.train import compute_junction_step_loss, evaluate_dbn_model, load_t
 
 LEGACY_CKPT_PATH = resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3.pt")
 LEGACY_META_PATH = resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3_meta.json")
-
-
-# =============================================================================
-# I-D1: Bit-for-Bit Prefix Causality Test
-# =============================================================================
+CURRENT_CKPT_PATH = resolve_artifact_path("outputs/nextgen/models/dbn_updater_v22.pt")
+CURRENT_META_PATH = resolve_artifact_path("outputs/nextgen/models/dbn_updater_v22_meta.json")
 
 
 @pytest.mark.parametrize("model_kind", ["neural", "unlearned"])
 def test_prefix_causality_bit_for_bit(model_kind: str) -> None:
-    """I-D1: Mutating ALL observations at t > 20 must produce 0.0 bit-for-bit diff for all t <= 20."""
+    """Mutating all observations at t > 20 must leave every DBN output bit-for-bit identical for t <= 20."""
     torch.set_num_threads(4)
     torch.manual_seed(7)
 
@@ -146,28 +146,21 @@ def test_prefix_causality_bit_for_bit(model_kind: str) -> None:
                 assert tb.numel() == 0
                 continue
             diff = float((ta - tb).abs().max().item())
-            assert diff == 0.0, f"I-D1 causality violation at t={t_idx} for {name}: max_abs_diff={diff}"
+            assert diff == 0.0, f"Causality violation at t={t_idx} for {name}: max_abs_diff={diff}"
 
     assert checked_nonempty > 0, "Expected non-empty intersection snapshots in t <= 20."
 
-    any_future_diff = False
-    for t_idx in range(21, 40):
-        _, po_a = res_orig[t_idx]
-        _, po_b = res_mut[t_idx]
-        if po_a.b_A.shape == po_b.b_A.shape and po_a.b_A.numel() > 0:
-            if float((po_a.b_A - po_b.b_A).abs().max().item()) > 1e-4:
-                any_future_diff = True
-                break
+    any_future_diff = any(
+        po_a.b_A.shape == po_b.b_A.shape
+        and po_a.b_A.numel() > 0
+        and float((po_a.b_A - po_b.b_A).abs().max().item()) > 1e-4
+        for (_, po_a), (_, po_b) in zip(res_orig[21:], res_mut[21:])
+    )
     assert any_future_diff, "Future mutation at t > 20 should measurably alter t > 20 posteriors."
 
 
-# =============================================================================
-# DAG Acyclicity, Lane-Monotonicity, Pedestrians & Normalization Invariants
-# =============================================================================
-
-
 def test_dag_acyclicity_pedestrian_and_probability_invariants() -> None:
-    """Verify v2.2 feature dims, strict DAG acyclicity, pedestrian root edge, normalization, JSON & latency."""
+    """Verify feature dims, DAG acyclicity, pedestrian roots, CPD normalization, JSON, and latency."""
     torch.set_num_threads(4)
     torch.manual_seed(13)
 
@@ -185,7 +178,6 @@ def test_dag_acyclicity_pedestrian_and_probability_invariants() -> None:
         hoods = sim.get_intersection_neighborhoods()
         vehs = hoods[jid]
         if len(vehs) >= 4:
-            # Pick a crosswalk intersected by at least one active vehicle so EDGE_TYPE_PEDESTRIAN is exercised
             cw_id = None
             for st in vehs:
                 if st.upcoming_movement_id is not None:
@@ -221,7 +213,7 @@ def test_dag_acyclicity_pedestrian_and_probability_invariants() -> None:
     assert bool(np.isfinite(best_cand.node_feats).all())
     assert bool(np.isfinite(best_cand.edge_feats_uv).all())
 
-    # 1. Adversarial priority inversion stress test
+    # Adversarial priority inversion on FOLLOW chains must still project to a valid DAG.
     adv_raw = torch.zeros((best_cand.num_nodes,), dtype=torch.float32)
     for lead_idx, foll_idx in best_cand.follow_pairs_ordered:
         adv_raw[lead_idx] = -10.0
@@ -238,7 +230,6 @@ def test_dag_acyclicity_pedestrian_and_probability_invariants() -> None:
         assert pos[lead_idx] < pos[foll_idx]
         assert float(eff_fin[lead_idx].item()) > float(eff_fin[foll_idx].item())
 
-    # 2. Full NeuralDBNUpdater forward + normalization + widened priority_residual_bound + JSON + latency
     model = NeuralDBNUpdater()
     model.eval()
     assert model.priority_residual_bound == 3.0
@@ -256,7 +247,9 @@ def test_dag_acyclicity_pedestrian_and_probability_invariants() -> None:
     assert torch.allclose(state.obs_A_lik.sum(dim=-1), torch.ones(best_cand.num_nodes), atol=1e-5)
     assert torch.allclose(state.obs_T_lik.sum(dim=-1), torch.ones(best_cand.num_nodes), atol=1e-5)
     assert torch.allclose(state.pair_A_cpd.sum(dim=-1), torch.ones((state.graph.num_edges, N_ACTION)), atol=1e-5)
-    assert torch.allclose(state.pair_T_shift_cpd.sum(dim=-1), torch.ones((state.graph.num_edges, N_TIME_BINS)), atol=1e-5)
+    assert torch.allclose(
+        state.pair_T_shift_cpd.sum(dim=-1), torch.ones((state.graph.num_edges, N_TIME_BINS)), atol=1e-5
+    )
 
     for t_name, tensor in (
         ("edge_probs", state.edge_probs),
@@ -271,8 +264,8 @@ def test_dag_acyclicity_pedestrian_and_probability_invariants() -> None:
 
     ent_a = -(post.b_A * post.b_A.clamp_min(1e-7).log()).sum(dim=-1)
     ent_t = -(post.b_T * post.b_T.clamp_min(1e-7).log()).sum(dim=-1)
-    assert float(ent_a.mean().item()) > 0.05 and float(ent_a.mean().item()) < math.log(N_ACTION)
-    assert float(ent_t.mean().item()) > 0.05 and float(ent_t.mean().item()) < math.log(N_TIME_BINS)
+    assert 0.05 < float(ent_a.mean().item()) < math.log(N_ACTION)
+    assert 0.05 < float(ent_t.mean().item()) < math.log(N_TIME_BINS)
 
     s_raw = json.dumps(state.to_inspectable_dict(), allow_nan=False)
     p_raw = json.dumps(post.to_inspectable_dict(), allow_nan=False)
@@ -288,7 +281,7 @@ def test_dag_acyclicity_pedestrian_and_probability_invariants() -> None:
 
 
 def test_causal_ablation_modes_and_ego_factorization() -> None:
-    """Verify empty_edges isolates ego completely (zero neighbor leak), uniform_cpd, and shuffled_parents."""
+    """Verify empty_edges isolates ego with zero neighbor leak, plus uniform_cpd and shuffled_parents."""
     torch.set_num_threads(4)
     torch.manual_seed(21)
 
@@ -342,7 +335,7 @@ def test_causal_ablation_modes_and_ego_factorization() -> None:
 
 
 def test_permutation_equivariance_and_se2_invariance() -> None:
-    """Verify NeuralDBNUpdater is permutation-equivariant and v2.2 vehicle/ped features are SE(2)-invariant."""
+    """Verify NeuralDBNUpdater is permutation-equivariant and node/edge features are SE(2)-invariant."""
     torch.set_num_threads(4)
     torch.manual_seed(99)
 
@@ -407,9 +400,6 @@ def test_permutation_equivariance_and_se2_invariance() -> None:
     assert torch.allclose(po_a.b_T[perm], po_b.b_T, atol=1e-5)
     assert torch.allclose(po_a.p_yield[perm], po_b.p_yield, atol=1e-5)
 
-    # SE(2) translation + rotation invariance of v2.2 vehicle & edge features
-    from nextgen.dbn.graph import _encode_directed_edge, _encode_vehicle_node
-
     theta = 1.17
     ct, st_sin = math.cos(theta), math.sin(theta)
     tx, ty = 423.5, -187.2
@@ -436,13 +426,8 @@ def test_permutation_equivariance_and_se2_invariance() -> None:
     assert np.allclose(ef_orig, ef_rot, atol=1e-5)
 
 
-# =============================================================================
-# I-R2: Split Disjointness & Dataset Guard Tests
-# =============================================================================
-
-
-def test_split_disjointness_and_ir2_guards() -> None:
-    """I-R2: Verify train/val/zero_shot_test are strictly disjoint and test topologies/seeds are rejected."""
+def test_split_disjointness_and_dataset_guards() -> None:
+    """Train, validation, and zero-shot test splits must stay strictly disjoint on topologies and seeds."""
     assert_split_disjoint()
 
     train_names = {s.name for s in SPLIT_TOPOLOGIES["train"]}
@@ -501,7 +486,6 @@ def test_split_disjointness_and_ir2_guards() -> None:
             policy_name="gap_weave",
             duration_s=5.0,
         )
-
     with pytest.raises(ValueError, match="I-R2"):
         validate_topology_and_seed_for_split("val_grid2x2_125", 2000, "train")
     with pytest.raises(ValueError, match="I-R2"):
@@ -510,13 +494,8 @@ def test_split_disjointness_and_ir2_guards() -> None:
         validate_topology_and_seed_for_split("val_grid2x2_125", 1000, "val")
 
 
-# =============================================================================
-# v2.2 Fail-Loud Checkpoint Versioning & Round-Trip Integrity
-# =============================================================================
-
-
-def test_v22_checkpoint_fail_loud_on_legacy_and_roundtrip_sha256(tmp_path: Path) -> None:
-    """v2.2 NeuralDBNUpdater fails loudly on legacy v2.0/v2.1 checkpoints & strict=False, round-trips cleanly."""
+def test_checkpoint_fail_loud_and_roundtrip_sha256(tmp_path: Path) -> None:
+    """NeuralDBNUpdater fails loudly on mismatched schemas or strict=False, and round-trips with SHA-256."""
     torch.set_num_threads(4)
     torch.manual_seed(42)
 
@@ -527,17 +506,14 @@ def test_v22_checkpoint_fail_loud_on_legacy_and_roundtrip_sha256(tmp_path: Path)
     assert cfg["edge_feat_dim"] == EDGE_FEAT_DIM == 22
     assert cfg["priority_residual_bound"] == 3.0
 
-    # 1. Fail loudly on strict=False
     with pytest.raises(ValueError, match="strict=False"):
         model.load_state_dict(model.state_dict(), strict=False)
 
-    # 2. Fail loudly on legacy 17-dim/16-dim state_dict (never pad/truncate!)
     legacy_sd = {k: v.clone() for k, v in model.state_dict().items()}
     legacy_sd["node_encoder.0.weight"] = torch.zeros((model.d_model, 17), dtype=torch.float32)
     with pytest.raises(ValueError, match="Incompatible NeuralDBNUpdater checkpoint"):
         model.load_state_dict(legacy_sd, strict=True)
 
-    # If old v2.0/v2.1 checkpoint exists on disk, loading it via load_trained_dbn MUST fail loudly
     if LEGACY_CKPT_PATH.exists():
         with pytest.raises(ValueError):
             load_trained_dbn(
@@ -547,7 +523,13 @@ def test_v22_checkpoint_fail_loud_on_legacy_and_roundtrip_sha256(tmp_path: Path)
                 device="cpu",
             )
 
-    # 3. Valid v2.2 checkpoint save + SHA-256 reload + tamper rejection
+    if CURRENT_CKPT_PATH.exists() and CURRENT_META_PATH.exists():
+        trained, meta_cur = load_trained_dbn(
+            CURRENT_CKPT_PATH, CURRENT_META_PATH, verify_sha256=True, device="cpu"
+        )
+        assert meta_cur["model_config"]["schema_version"] == DBN_CHECKPOINT_SCHEMA_VERSION
+        assert trained.num_parameters == int(meta_cur["model_config"]["num_parameters"])
+
     ckpt_p = tmp_path / "dbn_v22.pt"
     meta_p = tmp_path / "dbn_v22_meta.json"
     torch.save({k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, ckpt_p)
@@ -569,17 +551,11 @@ def test_v22_checkpoint_fail_loud_on_legacy_and_roundtrip_sha256(tmp_path: Path)
         load_trained_dbn(tampered, meta_p, verify_sha256=True)
 
 
-# =============================================================================
-# v2.2 Dataset Supervision: Pedestrian Roots, Multi-Junction Spillover, Rollout
-# =============================================================================
-
-
-def test_v22_dataset_pedestrian_supervision_multijunction_spillover_and_causal_rollout(tmp_path: Path) -> None:
-    """Verify v2.2 dataset supervises ped root nodes, fixes multi-junction spillover, and has 0 rollout crashes."""
+def test_dataset_pedestrian_supervision_and_training_smoke(tmp_path: Path) -> None:
+    """Verify pedestrian root supervision, dataset schema guards, and one-step DBN gradient update."""
     torch.set_num_threads(4)
     torch.manual_seed(101)
 
-    # 1. Short-block 2x2 episode WITH pedestrians: 0 rollout collisions & non-empty pedestrian supervision!
     ep = generate_episode(
         split="train",
         topology_name="train_grid2x2_short",
@@ -603,7 +579,7 @@ def test_v22_dataset_pedestrian_supervision_multijunction_spillover_and_causal_r
                 if int(c.node_types[i]) == NODE_TYPE_PEDESTRIAN:
                     if bool(s.y_action_mask[i]):
                         ped_action_sup += 1
-                        assert int(s.y_action[i]) in (1, 2)  # ACTION_CRUISE (1) or ACTION_YIELD (2)
+                        assert int(s.y_action[i]) in (1, 2)
                     if bool(s.y_time_mask[i]):
                         ped_time_sup += 1
                         assert 0 <= int(s.y_time_bin[i]) < N_TIME_BINS
@@ -611,12 +587,11 @@ def test_v22_dataset_pedestrian_supervision_multijunction_spillover_and_causal_r
                 if int(c.pair_edge_type[e]) == EDGE_TYPE_PEDESTRIAN and bool(s.y_edge_interact_mask[e]):
                     ped_edge_sup += 1
 
-    assert ped_action_sup > 0, "Expected supervised pedestrian action labels (y_action_mask)!"
-    assert ped_time_sup > 0, "Expected supervised pedestrian time-bin labels (y_time_mask)!"
-    assert ped_edge_sup > 0, "Expected supervised pedestrian edge-interaction labels!"
+    assert ped_action_sup > 0, "Expected supervised pedestrian action labels."
+    assert ped_time_sup > 0, "Expected supervised pedestrian time-bin labels."
+    assert ped_edge_sup > 0, "Expected supervised pedestrian edge-interaction labels."
 
-    # 2. v2.2 dataset save/load round-trip & fail-loud rejection of legacy schema
-    ds_path = tmp_path / "v22_eps.pt"
+    ds_path = tmp_path / "eps.pt"
     ds_sha = save_episode_dataset([ep], ds_path)
     loaded = load_episode_dataset(ds_path, expected_sha256=ds_sha)
     assert len(loaded) == 1
@@ -628,14 +603,12 @@ def test_v22_dataset_pedestrian_supervision_multijunction_spillover_and_causal_r
     with pytest.raises(ValueError, match="Incompatible dataset schema"):
         load_episode_dataset(legacy_ds)
 
-    # 3. CandidateGraph.from_tensor_dict fails loudly on mismatched schema/dims
     bad_cand = ep.timesteps[0][0].cand.to_tensor_dict()
     bad_cand["schema_version"] = "v2.0"
     with pytest.raises(ValueError, match="Incompatible CandidateGraph schema"):
         CandidateGraph.from_tensor_dict(bad_cand)
     assert DBN_GRAPH_SCHEMA_VERSION == "v2.2"
 
-    # 4. Mini gradient & evaluation smoke test on v2.2 NeuralDBNUpdater with pedestrian supervision
     model = NeuralDBNUpdater()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     cache = DBNBeliefCache()
@@ -658,15 +631,14 @@ def test_v22_dataset_pedestrian_supervision_multijunction_spillover_and_causal_r
     assert math.isfinite(m_eval["yield_brier"])
 
 
-def test_v22_multijunction_delay_spillover_isolation() -> None:
-    """Delay incurred yielding at J_0_0 MUST NOT spill over into J_0_1's y_yield / delta_t label!"""
+def test_multijunction_delay_spillover_isolation() -> None:
+    """Delay incurred yielding at J_0_0 must not spill over into J_0_1's conditional arrival-time shift."""
     net = build_grid_network(1, 2, block_lengths_x=(90.0,), fringe_length=90.0, name="spillover_1x2")
     route_eb = ("W_0_to_J_0_0_0", "J_0_0_to_J_0_1_0", "J_0_1_to_E_0_0")
     edges_eb = tuple(net.lanes[l].edge_id for l in route_eb)
     specs = [VehicleSpec("v_ego", 0.0, route_eb[0], route_eb[-1], route_eb, edges_eb, v_max_mps=13.89)]
     sim = TrafficSimulator(net, make_custom_demand(net, specs, duration_s=10.0), signal_mode="none")
 
-    # Force v_ego to brake to a near-stop BEFORE J_0_0 (~4.0s delay at J_0_0), then cruise completely free through J_0_1!
     def _forced_j0_delay_ctrl(s: TrafficSimulator) -> dict[str, float]:
         v2v = s.get_v2v_states()
         if "v_ego" not in v2v:
@@ -676,17 +648,12 @@ def test_v22_multijunction_delay_spillover_isolation() -> None:
             return {"v_ego": -4.0 if st.v > 0.2 else 0.0}
         return {"v_ego": 2.8}
 
-    # Record trajectory and check J_0_1 conditional delay via generate_episode helper logic
-    from nextgen.dbn.graph import TIME_BIN_EDGES_S, compute_movement_free_eta_to_s
-
     snaps = []
     while not sim.is_done and sim.t < 40.0:
-        v2v = sim.get_v2v_states()
-        snaps.append((float(sim.t), v2v))
+        snaps.append((float(sim.t), sim.get_v2v_states()))
         sim.step(_forced_j0_delay_ctrl(sim))
 
     assert sim.episode_metrics()["completion_rate"] == 1.0
-    # Find actual crossing time of J_0_1 movement midpoint
     mov_j1_id = "J_0_0_to_J_0_1_0->J_0_1_to_E_0_0"
     mov_j1 = net.movements[mov_j1_id]
     s_ref_j1 = 0.5 * mov_j1.length_m
@@ -699,7 +666,6 @@ def test_v22_multijunction_delay_spillover_isolation() -> None:
                 break
     assert t_cross_j1 is not None
 
-    # Once v_ego is on J_0_0_to_J_0_1_0 approaching J_0_1 at full speed, conditional delta_t at J_0_1 must be ~0 (bin 2)!
     checked_j1 = 0
     for t_val, vmap in snaps:
         st = vmap.get("v_ego")
@@ -712,7 +678,7 @@ def test_v22_multijunction_delay_spillover_isolation() -> None:
         ):
             eta_free = compute_movement_free_eta_to_s(st, mov_j1, s_ref_j1)
             dt_rem = (t_cross_j1 - t_val) - eta_free
-            assert abs(dt_rem) < 0.35, f"J_0_0 delay leaked into J_0_1 conditional delta_t={dt_rem:.3f}s!"
+            assert abs(dt_rem) < 0.35, f"J_0_0 delay leaked into J_0_1 conditional delta_t={dt_rem:.3f}s."
             assert int(np.searchsorted(TIME_BIN_EDGES_S, dt_rem, side="right")) in (1, 2, 3)
             checked_j1 += 1
     assert checked_j1 >= 5
@@ -720,7 +686,7 @@ def test_v22_multijunction_delay_spillover_isolation() -> None:
 
 @pytest.mark.parametrize("model_kind", ["neural", "unlearned"])
 def test_cross_junction_cache_resets_time_belief(model_kind: str) -> None:
-    """M3-3: Consecutive-step junction switch without prune() must reset prev_b_T to uniform."""
+    """Switching junctions on consecutive steps without prune() must reset prev_b_T to uniform."""
     torch.set_num_threads(4)
     torch.manual_seed(55)
 
@@ -738,7 +704,9 @@ def test_cross_junction_cache_resets_time_belief(model_kind: str) -> None:
     assert cand_j1 is not None and cand_j1.num_nodes >= 1
 
     vid0 = cand_j1.node_ids[0]
-    model: NeuralDBNUpdater | UnlearnedPriorDBN = NeuralDBNUpdater() if model_kind == "neural" else UnlearnedPriorDBN()
+    model: NeuralDBNUpdater | UnlearnedPriorDBN = (
+        NeuralDBNUpdater() if model_kind == "neural" else UnlearnedPriorDBN()
+    )
     if isinstance(model, torch.nn.Module):
         model.eval()
 
