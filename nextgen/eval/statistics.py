@@ -1,16 +1,4 @@
-"""Deterministic paired statistical testing, cohort aggregation, and SHA-256 parity auditing.
-
-Implements:
-- Exact paired Wilcoxon signed-rank test (`scipy.stats.wilcoxon`) with zero-diff edge handling
-- Seeded paired bootstrap 95% confidence intervals (`n_boot=5000`, mean & median deltas)
-- Exact Holm-Bonferroni step-down family-wise error rate adjustment
-- Cliff's delta nonparametric effect size + Romano magnitude labels
-- Full cohort episode-metric aggregation (`n_episodes`, `total_vehicles`, `total_collision_pairs`,
-  `mean_collisions_per_ep`, `zero_collision_episodes`, `min_obb_clearance_m`, `mean_delay_s`,
-  `median_delay_s`, `p95_delay_s`, `completion_rate`, `throughput_veh_per_hr`, `nonstop_rate`,
-  `mean_upstream_mod_dist_m`, `max_kinematic_violation`)
-- Strict cross-arm `cohort_sha256` parity verification (zero seed drops, zero mismatched demand)
-"""
+"""Paired nonparametric statistics, cohort aggregation, and SHA-256 parity checks."""
 
 from __future__ import annotations
 
@@ -31,9 +19,9 @@ def cliffs_delta(
     x: Sequence[float],
     y: Sequence[float],
 ) -> tuple[float, str]:
-    """Compute exact Cliff's delta in `[-1, 1]` and standard Romano magnitude label.
+    """Compute exact Cliff's delta in [-1, 1] and Romano magnitude label.
 
-    Positive delta indicates values in `x` tend to be larger than values in `y`.
+    Positive delta means values in `x` tend to exceed values in `y`.
     """
     ax = np.asarray(x, dtype=np.float64)
     ay = np.asarray(y, dtype=np.float64)
@@ -47,6 +35,7 @@ def cliffs_delta(
     n_lt = int(np.sum(diff < -1e-12))
     delta = float((n_gt - n_lt) / (ax.size * ay.size))
 
+    # Romano et al. (2006) standard magnitude thresholds
     ad = abs(delta)
     if ad < 0.147:
         label = "negligible"
@@ -72,7 +61,10 @@ def paired_bootstrap_ci(
     ax = np.asarray(x, dtype=np.float64)
     ay = np.asarray(y, dtype=np.float64)
     if ax.shape != ay.shape or ax.ndim != 1 or ax.size == 0:
-        raise ValueError(f"paired_bootstrap_ci requires equal-length 1D non-empty arrays, got {ax.shape} vs {ay.shape}.")
+        raise ValueError(
+            f"paired_bootstrap_ci requires equal-length 1D non-empty arrays, "
+            f"got {ax.shape} vs {ay.shape}."
+        )
     if not (np.all(np.isfinite(ax)) and np.all(np.isfinite(ay))):
         raise ValueError("paired_bootstrap_ci received non-finite values.")
     if n_boot < 100:
@@ -111,11 +103,14 @@ def paired_wilcoxon(
     alternative: Literal["two-sided", "greater", "less"] = "two-sided",
     zero_tol: float = 1e-12,
 ) -> dict[str, Any]:
-    """Exact paired Wilcoxon signed-rank test (`scipy.stats.wilcoxon`) with zero-diff guard."""
+    """Paired Wilcoxon signed-rank test with an explicit all-zero guard."""
     ax = np.asarray(x, dtype=np.float64)
     ay = np.asarray(y, dtype=np.float64)
     if ax.shape != ay.shape or ax.ndim != 1 or ax.size == 0:
-        raise ValueError(f"paired_wilcoxon requires equal-length 1D non-empty arrays, got {ax.shape} vs {ay.shape}.")
+        raise ValueError(
+            f"paired_wilcoxon requires equal-length 1D non-empty arrays, "
+            f"got {ax.shape} vs {ay.shape}."
+        )
     if not (np.all(np.isfinite(ax)) and np.all(np.isfinite(ay))):
         raise ValueError("paired_wilcoxon received non-finite values.")
 
@@ -134,7 +129,8 @@ def paired_wilcoxon(
             "method": "all_zero",
         }
 
-    # Exact method is valid whenever there are no ties among |nz|; otherwise scipy auto-selects approx
+    # Exact distribution is only defined without ties in |diff|; fall back to normal approx
+    # when ties are present or n > 50 where exact enumeration gets slow.
     abs_nz = np.abs(nz)
     has_ties = np.unique(np.round(abs_nz, 12)).size < abs_nz.size
     method = "approx" if (has_ties or n_nonzero > 50) else "exact"
@@ -159,7 +155,7 @@ def paired_wilcoxon(
 
 
 def holm_bonferroni(p_values: Sequence[float]) -> list[float]:
-    """Compute exact Holm-Bonferroni step-down adjusted p-values (monotone, in `[0, 1]`)."""
+    """Compute monotone step-down Holm-Bonferroni adjusted p-values in [0, 1]."""
     raw = [float(p) for p in p_values]
     m = len(raw)
     if m == 0:
@@ -168,6 +164,7 @@ def holm_bonferroni(p_values: Sequence[float]) -> list[float]:
         if not math.isfinite(p) or p < 0.0 or p > 1.0:
             raise ValueError(f"Invalid p-value {p!r}; expected finite value in [0, 1].")
 
+    # Sort ascending by raw p-value; enforce step-down monotonicity via running max.
     order = sorted(range(m), key=lambda i: (raw[i], i))
     adjusted = [0.0] * m
     running_max = 0.0
@@ -179,7 +176,7 @@ def holm_bonferroni(p_values: Sequence[float]) -> list[float]:
 
 
 def holm_bonferroni_dict(p_map: Mapping[str, float]) -> dict[str, float]:
-    """Apply exact Holm-Bonferroni step-down adjustment to a keyed mapping of p-values."""
+    """Apply Holm-Bonferroni adjustment to a keyed mapping of p-values."""
     keys = list(p_map.keys())
     adj = holm_bonferroni([p_map[k] for k in keys])
     return {k: adj[i] for i, k in enumerate(keys)}
@@ -199,7 +196,10 @@ def paired_comparison(
     ax = np.asarray(arm_a, dtype=np.float64)
     ay = np.asarray(arm_b, dtype=np.float64)
     if ax.shape != ay.shape or ax.ndim != 1 or ax.size == 0:
-        raise ValueError(f"paired_comparison requires equal-length 1D non-empty sequences, got {ax.shape} vs {ay.shape}.")
+        raise ValueError(
+            f"paired_comparison requires equal-length 1D non-empty sequences, "
+            f"got {ax.shape} vs {ay.shape}."
+        )
     if not (np.all(np.isfinite(ax)) and np.all(np.isfinite(ay))):
         raise ValueError("paired_comparison received non-finite values.")
 
@@ -215,7 +215,9 @@ def paired_comparison(
     )
 
     boot_mean = paired_bootstrap_ci(ax, ay, n_boot=n_boot, alpha=alpha, seed=seed, stat="mean")
-    boot_median = paired_bootstrap_ci(ax, ay, n_boot=n_boot, alpha=alpha, seed=seed + 17, stat="median")
+    boot_median = paired_bootstrap_ci(
+        ax, ay, n_boot=n_boot, alpha=alpha, seed=seed + 17, stat="median"
+    )
     wilc = paired_wilcoxon(ax, ay, alternative="two-sided")
     cd, cd_mag = cliffs_delta(ax, ay)
 
@@ -227,6 +229,8 @@ def paired_comparison(
         n_b_better = int(np.sum(diffs < -tie_tol))
     n_ties = int(diffs.size) - n_a_better - n_b_better
 
+    # Keep p_value_raw at full float64 precision so exact small p-values (e.g. 2 * 2^-30)
+    # don't underflow to 0.0 when formatted or multiplied by Holm factors.
     return {
         "n_pairs": int(diffs.size),
         "lower_is_better": bool(lower_is_better),
@@ -262,9 +266,11 @@ def compare_reference_against_arms(
     alpha: float = 0.05,
     seed: int = 42,
 ) -> dict[str, dict[str, Any]]:
-    """Run paired comparisons of `reference_arm` vs every other arm + Holm-Bonferroni correction."""
+    """Run paired comparisons of `reference_arm` vs every other arm with Holm correction."""
     if reference_arm not in arm_series:
-        raise KeyError(f"Reference arm {reference_arm!r} missing from arm_series: {sorted(arm_series)}.")
+        raise KeyError(
+            f"Reference arm {reference_arm!r} missing from arm_series: {sorted(arm_series)}."
+        )
 
     ref_vals = arm_series[reference_arm]
     others = [k for k in arm_series.keys() if k != reference_arm]
@@ -286,7 +292,7 @@ def compare_reference_against_arms(
     adj_p = holm_bonferroni_dict(raw_p)
     for other in others:
         p_h = float(adj_p[other])
-        results[other]["p_value_holm"] = float(p_h)
+        results[other]["p_value_holm"] = p_h
         results[other]["significant_holm_05"] = bool(p_h < 0.05)
 
     return results
@@ -312,11 +318,11 @@ def _ep_int(ep: Mapping[str, Any], *keys: str, default: int = 0) -> int:
 
 
 def aggregate_episode_metrics(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Aggregate per-episode metric dicts cleanly into a complete cohort summary.
+    """Aggregate per-episode metric dicts into a cohort summary.
 
-    Supports raw `TrafficSimulator.episode_metrics()` dicts as well as enriched episode records
-    carrying `mean_upstream_mod_dist_m`. Sanitizes non-finite clearances to `None` for strict
-    RFC 8259 JSON compliance (`allow_nan=False`).
+    Accepts raw `TrafficSimulator.episode_metrics()` dicts as well as enriched records
+    with `mean_upstream_mod_dist_m`. Non-finite clearances become `None` so outputs stay
+    strictly RFC 8259 JSON-compliant (`allow_nan=False`).
     """
     if not episodes:
         raise ValueError("aggregate_episode_metrics requires at least one episode dict.")
@@ -344,25 +350,27 @@ def aggregate_episode_metrics(episodes: Sequence[Mapping[str, Any]]) -> dict[str
         ("nonstop_rate", nonstops),
     ):
         if not all(math.isfinite(v) for v in vals):
-            raise ValueError(f"aggregate_episode_metrics received non-finite values in {metric_lbl!r}.")
+            raise ValueError(
+                f"aggregate_episode_metrics received non-finite values in {metric_lbl!r}."
+            )
 
     finite_clrs = [
         float(ep["min_obb_clearance_m"])
         for ep in episodes
-        if ep.get("min_obb_clearance_m") is not None and math.isfinite(float(ep["min_obb_clearance_m"]))
+        if ep.get("min_obb_clearance_m") is not None
+        and math.isfinite(float(ep["min_obb_clearance_m"]))
     ]
 
-    kin_viols: list[float] = []
-    for ep in episodes:
-        kin_viols.append(
-            max(
-                _ep_float(ep, "max_v_violation_mps", "max_v_viol"),
-                _ep_float(ep, "max_a_violation_mps2", "max_a_viol"),
-                _ep_float(ep, "max_jerk_violation_mps3", "max_jerk_viol"),
-                _ep_float(ep, "max_friction_violation_mps2", "max_fric_viol"),
-                _ep_float(ep, "max_kinematic_violation"),
-            )
+    kin_viols = [
+        max(
+            _ep_float(ep, "max_v_violation_mps", "max_v_viol"),
+            _ep_float(ep, "max_a_violation_mps2", "max_a_viol"),
+            _ep_float(ep, "max_jerk_violation_mps3", "max_jerk_viol"),
+            _ep_float(ep, "max_friction_violation_mps2", "max_fric_viol"),
+            _ep_float(ep, "max_kinematic_violation"),
         )
+        for ep in episodes
+    ]
 
     total_veh = int(sum(n_totals))
     total_comp = int(sum(n_completeds))
@@ -420,7 +428,7 @@ def verify_arm_cohort_parity(
     *,
     expected_keys: Sequence[str] | None = None,
 ) -> tuple[bool, list[str], dict[str, str]]:
-    """Verify 100% `cohort_sha256` and episode-key parity across all benchmark arms (I-R1).
+    """Verify every arm ran on identical demand cohorts (matching keys and `cohort_sha256`).
 
     Returns `(is_valid, errors, canonical_sha_by_key)`.
     """
@@ -433,9 +441,8 @@ def verify_arm_cohort_parity(
     arm_key_sets: dict[str, set[str]] = {}
 
     for arm in arm_names:
-        eps = arm_episodes[arm]
         seen_keys: set[str] = set()
-        for ep in eps:
+        for ep in arm_episodes[arm]:
             key = _episode_pair_key(ep)
             if key in seen_keys:
                 errors.append(f"Duplicate episode key {key!r} in arm {arm!r}.")
@@ -443,7 +450,9 @@ def verify_arm_cohort_parity(
 
             sha = ep.get("cohort_sha256")
             if not isinstance(sha, str) or len(sha) != 64:
-                errors.append(f"Missing or malformed cohort_sha256 in arm {arm!r} for {key!r}: {sha!r}.")
+                errors.append(
+                    f"Missing or malformed cohort_sha256 in arm {arm!r} for {key!r}: {sha!r}."
+                )
                 continue
 
             if key not in canonical_sha:
@@ -486,7 +495,7 @@ def assert_arm_cohort_parity(
     """Raise `ValueError` immediately on any cohort SHA-256 or seed-set mismatch."""
     ok, errs, sha_map = verify_arm_cohort_parity(arm_episodes, expected_keys=expected_keys)
     if not ok:
-        raise ValueError("I-R1 cohort parity check failed:\n  - " + "\n  - ".join(errs))
+        raise ValueError("Cohort parity check failed:\n  - " + "\n  - ".join(errs))
     return sha_map
 
 
