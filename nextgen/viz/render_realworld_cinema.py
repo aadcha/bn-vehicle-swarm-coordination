@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Render an audited 24-second photorealistic Blender 4.x cinema clip on a heavy real-world municipal flow.
+"""Render an audited 24-second Blender 4.x cinema clip on a heavy real-world municipal flow.
 
-Strictly enforces Auditor Gates `I-V1`, `I-V2`, and `I-R2`:
-- Uses frozen zero-shot v2.1 DBN & policy checkpoints verified by SHA-256 sidecar metadata.
-- Runs unscripted `TrafficSimulator(dt_ctrl=0.10, dt_phys=0.02, signal_mode="none")` on real-world
-  municipal demand cohorts with zero trajectory smoothing or cherry-picking.
-- Verifies exact `0.00000000 m` knot pass-through and exact 1:1 collider dimensions before rendering.
-- Overlays a 100% trace-grounded live telemetry HUD and writes a SHA-256 manifest.
+Runs unscripted `TrafficSimulator(dt_ctrl=0.10, dt_phys=0.02, signal_mode="none")` on real-world
+municipal demand cohorts (or loads a SHA-verified pre-registered trace), verifies 0.0 m knot
+pass-through and 1:1 collider dimensions, overlays a trace-grounded live telemetry HUD, and writes
+a portable SHA-256 manifest.
 """
 
 from __future__ import annotations
@@ -46,12 +44,13 @@ from nextgen.viz.blender_bridge import (
     load_blender_render_engine,
     overlay_single_view_hud_image,
 )
-from nextgen.viz.run_stage7_viz import (
-    _extract_named_qa_frames,
+from nextgen.viz.manifest import (
+    _assert_manifest_paths_portable,
+    _load_dbn_snapshots_payload,
     _resolve_checkpoint_and_meta,
     _to_repo_relative_path,
-    render_single_clip_with_hud,
 )
+from nextgen.viz.clip_renderer import _extract_named_qa_frames, render_single_clip_with_hud
 
 
 def _format_scenario_label(benchmark_id: str, window_idx: int, n_total: int, dur_s: float) -> str:
@@ -65,35 +64,13 @@ def _format_scenario_label(benchmark_id: str, window_idx: int, n_total: int, dur
     return f"{benchmark_id} W{window_idx}  ·  {rate_vph:,} veh/h demand"
 
 
-def _load_dbn_snapshots_payload(snaps_path: Path, expected_trace_sha256: str) -> list[dict[str, Any]]:
-    """Load DBN snapshots from either a raw list JSON or a pre-registered `{snapshots, trace_sha256}` bundle."""
-    raw = json.loads(snaps_path.read_text(encoding="utf-8"))
-    if isinstance(raw, dict):
-        snap_sha = str(raw.get("trace_sha256", ""))
-        if snap_sha and expected_trace_sha256 and snap_sha != expected_trace_sha256:
-            msg = (
-                f"Snapshot bundle trace_sha256 mismatch for {snaps_path}: "
-                f"bundle={snap_sha} != trace={expected_trace_sha256}"
-            )
-            logger.error(msg)
-            raise ValueError(msg)
-        dbn_snaps = raw.get("snapshots")
-    else:
-        dbn_snaps = raw
-    if not isinstance(dbn_snaps, list) or not dbn_snaps:
-        msg = f"Cached DBN snapshots file is empty or malformed: {snaps_path}"
-        logger.error(msg)
-        raise ValueError(msg)
-    return dbn_snaps
-
-
 def run_realworld_cinema(
     *,
     benchmark_id: str = "saltlake2_udot",
     window_idx: int = 4,
-    dbn_checkpoint: Path | str = "outputs/nextgen/models/dbn_updater_v21.pt",
-    policy_checkpoint: Path | str = "outputs/nextgen/models/weaving_policy_v21.pt",
-    output_dir: Path | str = "outputs/nextgen/viz_v21",
+    dbn_checkpoint: Path | str = "outputs/nextgen/models/dbn_updater_v22.pt",
+    policy_checkpoint: Path | str = "outputs/nextgen/models/weaving_policy_v22.pt",
+    output_dir: Path | str = "outputs/nextgen/viz_v22",
     max_time_s: float = 420.0,
     clip_duration_s: float = 24.0,
     fps: int = 24,
@@ -107,20 +84,21 @@ def run_realworld_cinema(
     reuse_trace: bool = False,
     trace_path_override: Path | str | None = None,
     snapshots_path_override: Path | str | None = None,
-    version_tag: str = "v21",
+    version_tag: str = "v22",
     min_dbn_omega: float = 0.45,
     max_dbn_arcs_per_frame: int = 6,
     policy_label_override: str | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
+    """Run or load an unscripted real-world municipal rollout and render a 24s Blender cinema clip."""
     t0_all = time.perf_counter()
     if version_tag not in ("v21", "v22"):
         msg = f"Unsupported version_tag {version_tag!r}; expected 'v21' or 'v22'."
         logger.error(msg)
         raise ValueError(msg)
+
     out_dir = Path(output_dir).expanduser().resolve()
-    rw_dir = out_dir / "realworld"
-    blender_dir = out_dir / "blender"
+    rw_dir, blender_dir = out_dir / "realworld", out_dir / "blender"
     rw_dir.mkdir(parents=True, exist_ok=True)
     blender_dir.mkdir(parents=True, exist_ok=True)
 
@@ -130,16 +108,8 @@ def run_realworld_cinema(
     win_dur_s = float(win.source_t_end_s) - float(win.source_t_start_s)
 
     stem = f"{benchmark_id}_W{window_idx}_neural_dbn_meu"
-    trace_path = (
-        Path(trace_path_override).expanduser().resolve()
-        if trace_path_override is not None
-        else (rw_dir / f"{stem}.json")
-    )
-    snaps_path = (
-        Path(snapshots_path_override).expanduser().resolve()
-        if snapshots_path_override is not None
-        else (rw_dir / f"{stem}_dbn_snapshots.json")
-    )
+    trace_path = Path(trace_path_override).expanduser().resolve() if trace_path_override is not None else (rw_dir / f"{stem}.json")
+    snaps_path = Path(snapshots_path_override).expanduser().resolve() if snapshots_path_override is not None else (rw_dir / f"{stem}_dbn_snapshots.json")
 
     dbn_ckpt_p, dbn_meta_p = _resolve_checkpoint_and_meta(dbn_checkpoint, require_meta=True)
     pol_ckpt_p, pol_meta_p = _resolve_checkpoint_and_meta(policy_checkpoint, require_meta=True)
@@ -172,36 +142,17 @@ def run_realworld_cinema(
         dbn_model, _ = load_trained_dbn(dbn_ckpt_p, meta_path=dbn_meta_p, verify_sha256=True)
         pol_model, _ = load_trained_policy(pol_ckpt_p, meta_path=pol_meta_p, verify_sha256=True)
         coord = EmergentDBNCoordinator(
-            dbn_model,
-            pol_model,
-            mode="meu",
-            ablation="none",
-            meu_config=MEUConfig(),
-            deterministic=True,
-            record_snapshots=True,
-            device="cpu",
+            dbn_model, pol_model, mode="meu", ablation="none", meu_config=MEUConfig(),
+            deterministic=True, record_snapshots=True, device="cpu",
         )
-        sim = TrafficSimulator(
-            network,
-            win.cohort,
-            dt_ctrl=0.10,
-            dt_phys=0.02,
-            signal_mode="none",
-            record_trace=True,
-        )
+        sim = TrafficSimulator(network, win.cohort, dt_ctrl=0.10, dt_phys=0.02, signal_mode="none", record_trace=True)
         coord.reset(network)
         while not sim.is_done and sim.t < float(max_time_s) - 1e-9:
             sim.step(coord.act(sim))
         trace_dict = sim.export_trace()
         dbn_snaps = list(coord.snapshots)
-        trace_path.write_text(
-            json.dumps(trace_dict, separators=(",", ":"), ensure_ascii=True, allow_nan=False),
-            encoding="utf-8",
-        )
-        snaps_path.write_text(
-            json.dumps(dbn_snaps, separators=(",", ":"), ensure_ascii=True, allow_nan=False),
-            encoding="utf-8",
-        )
+        trace_path.write_text(json.dumps(trace_dict, separators=(",", ":"), ensure_ascii=True, allow_nan=False), encoding="utf-8")
+        snaps_path.write_text(json.dumps(dbn_snaps, separators=(",", ":"), ensure_ascii=True, allow_nan=False), encoding="utf-8")
         m = trace_dict["metrics"]
         if verbose:
             print(
@@ -212,7 +163,6 @@ def run_realworld_cinema(
                 flush=True,
             )
 
-    # Export Blender package & strictly verify 0.0 m knot fidelity
     city_scene = build_blender_city_scene(network, is_signal_free=True)
     pkg_path = blender_dir / f"{version_tag}_realworld_{benchmark_id}_W{window_idx}_package.json"
     pkg = export_nextgen_blender_package(
@@ -220,17 +170,10 @@ def run_realworld_cinema(
         network,
         dbn_snapshots=dbn_snaps,
         config=NextGenBlenderExportConfig(
-            target_fps=fps,
-            clip_duration_s=clip_duration_s,
-            focus_junction_id=focus_junction_id,
-            camera_mode="approach",
-            include_dbn_arcs=True,
-            min_dbn_omega=float(min_dbn_omega),
-            max_dbn_arcs_per_frame=int(max_dbn_arcs_per_frame),
-            dbn_arc_radius_m=32.0,
-            is_signal_free=True,
-            is_av_fleet=True,
-            policy_name="neural_dbn_meu",
+            target_fps=fps, clip_duration_s=clip_duration_s, focus_junction_id=focus_junction_id,
+            camera_mode="approach", include_dbn_arcs=True, min_dbn_omega=float(min_dbn_omega),
+            max_dbn_arcs_per_frame=int(max_dbn_arcs_per_frame), dbn_arc_radius_m=32.0,
+            is_signal_free=True, is_av_fleet=True, policy_name="neural_dbn_meu",
         ),
         city_scene_override=city_scene,
         output_json_path=pkg_path,
@@ -239,35 +182,16 @@ def run_realworld_cinema(
     assert fid["max_pos_err_m"] == 0.0, f"Knot fidelity failure: {fid}"
     assert fid["max_dim_err_m"] == 0.0, f"Collider dim fidelity failure: {fid}"
 
-    # Summarize real vehicle activity inside the automatically chosen 24s window
     t_lo, t_hi = float(pkg["t_start_s"]), float(pkg["t_end_s"])
     j_focus = network.junctions[pkg["hero_focus"]["junction_id"]]
     jx, jy = float(j_focus.xy[0]), float(j_focus.xy[1])
     win_frames = [fr for fr in trace_dict["frames"] if t_lo - 1e-6 <= float(fr["t"]) <= t_hi + 1e-6]
-    near_counts = [
-        sum(1 for v in fr["vehicles"] if math.hypot(float(v["x"]) - jx, float(v["y"]) - jy) <= 60.0)
-        for fr in win_frames
-    ]
+    near_counts = [sum(1 for v in fr["vehicles"] if math.hypot(float(v["x"]) - jx, float(v["y"]) - jy) <= 60.0) for fr in win_frames]
     moving_counts = [
-        sum(
-            1
-            for v in fr["vehicles"]
-            if math.hypot(float(v["x"]) - jx, float(v["y"]) - jy) <= 60.0 and float(v.get("v", 0.0)) >= 1.5
-        )
+        sum(1 for v in fr["vehicles"] if math.hypot(float(v["x"]) - jx, float(v["y"]) - jy) <= 60.0 and float(v.get("v", 0.0)) >= 1.5)
         for fr in win_frames
     ]
     mean_arcs = float(np.mean([len(fr["arcs"]) for fr in pkg["dbn_arcs_by_frame"]])) if pkg["dbn_arcs_by_frame"] else 0.0
-    if verbose:
-        hf = pkg["hero_focus"]
-        print(
-            f"[RealWorld Cinema] Package verified (0.0m err) | junc={hf['junction_id']} "
-            f"window=[{t_lo:.1f}s..{t_hi:.1f}s] ({pkg['frame_count']} frames) | "
-            f"cam standoff={hf['approach_standoff_m']:.1f}m height={hf['approach_height_m']:.1f}m "
-            f"elev={hf['approach_elevation_deg']:.1f}deg occ={hf['approach_occluded_rays']} | "
-            f"cars<=60m avg={np.mean(near_counts):.1f} (max {max(near_counts)}), moving avg={np.mean(moving_counts):.1f}, "
-            f"avg_dbn_arcs={mean_arcs:.1f}",
-            flush=True,
-        )
 
     bmod = load_blender_render_engine()
     m = trace_dict["metrics"]
@@ -282,20 +206,10 @@ def run_realworld_cinema(
         n_f = int(pkg["frame_count"])
         sample_f = (max(1, int(round(0.10 * n_f))), max(1, int(round(0.50 * n_f))), max(1, int(round(0.90 * n_f))))
         cfg = bmod.BlenderRenderConfig(
-            camera_preset=camera_preset,
-            resolution_x=res_x,
-            resolution_y=res_y,
-            samples=samples,
-            still_samples=samples,
-            render_video=False,
-            render_stills=True,
-            still_frames=sample_f,
-            motion_blur=True,
-            use_dof=True,
-            fstop=9.0,
-            time_of_day="golden_afternoon",
-            show_dbn_arcs=True,
-            prefer_gpu=True,
+            camera_preset=camera_preset, resolution_x=res_x, resolution_y=res_y, samples=samples,
+            still_samples=samples, render_video=False, render_stills=True, still_frames=sample_f,
+            motion_blur=True, use_dof=True, fstop=9.0, time_of_day="golden_afternoon",
+            show_dbn_arcs=True, prefer_gpu=True,
         )
         man = bmod.render_blender_scene(pkg_path, prev_dir, config=cfg)
         preview_out: list[str] = []
@@ -304,20 +218,13 @@ def run_realworld_cinema(
         for still_p_str, f_1b in zip(sorted(man.get("still_paths") or ()), sample_f):
             src_im = Image.open(still_p_str).convert("RGB")
             if enable_hud:
-                f_idx = max(0, min(len(hud_frames) - 1, f_1b - 1))
                 src_im = overlay_single_view_hud_image(
-                    src_im,
-                    hud_frames[f_idx],
-                    policy_label=policy_label,
-                    scenario_label=scenario_label,
-                    trace_sha256=t_sha,
-                    show_dbn_legend=True,
+                    src_im, hud_frames[max(0, min(len(hud_frames) - 1, f_1b - 1))],
+                    policy_label=policy_label, scenario_label=scenario_label, trace_sha256=t_sha, show_dbn_legend=True,
                 )
             dst_p = rw_dir / f"preview_{benchmark_id}_W{window_idx}_f{f_1b:04d}.png"
             src_im.save(dst_p)
             preview_out.append(str(dst_p))
-            if verbose:
-                print(f"  Saved preview still: {dst_p}", flush=True)
         return {"preview_stills": preview_out, "hero_focus": pkg["hero_focus"], "fidelity_audit": fid}
 
     dur_tag = f"{int(round(clip_duration_s))}s"
@@ -328,29 +235,13 @@ def run_realworld_cinema(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     man = render_single_clip_with_hud(
-        bmod,
-        pkg_path,
-        pkg,
-        mp4_path,
-        work_dir,
-        camera_preset=camera_preset,
-        res_x=res_x,
-        res_y=res_y,
-        fps=fps,
-        samples=samples,
-        show_dbn_arcs=True,
-        enable_hud=enable_hud,
-        policy_label=policy_label,
-        scenario_label=scenario_label,
+        bmod, pkg_path, pkg, mp4_path, work_dir,
+        camera_preset=camera_preset, res_x=res_x, res_y=res_y, fps=fps, samples=samples,
+        show_dbn_arcs=True, enable_hud=enable_hud, policy_label=policy_label, scenario_label=scenario_label,
     )
     qa_entries = _extract_named_qa_frames(
-        bmod,
-        mp4_path,
-        blender_dir,
-        f"qa_{version_tag}_realworld_{short_city}",
-        int(pkg["frame_count"]),
-        6,
-        manifest_root_dir=out_dir,
+        bmod, mp4_path, blender_dir, f"qa_{version_tag}_realworld_{short_city}",
+        int(pkg["frame_count"]), 6, manifest_root_dir=out_dir,
     )
     shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -394,11 +285,11 @@ def run_realworld_cinema(
         "qa_frames": qa_entries,
     }
     manifest_name = "realworld_cinema_manifest_v22.json" if version_tag == "v22" else "realworld_cinema_manifest.json"
-    manifest_path = out_dir / manifest_name
-    manifest_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _assert_manifest_paths_portable(result, label=manifest_name)
+    (out_dir / manifest_name).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if verbose:
         print(
-            f"[RealWorld Cinema] DONE: {mp4_path.name} ({mp4_path.stat().st_size / (1024*1024):.2f} MB, "
+            f"[RealWorld Cinema] DONE: {mp4_path.name} ({mp4_path.stat().st_size / (1024 * 1024):.2f} MB, "
             f"sha={result['video_sha256'][:12]}, render={man['video_render_s']:.1f}s)",
             flush=True,
         )
@@ -409,8 +300,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Render 24s cinematic Blender video of heavy real-world traffic.")
     ap.add_argument("--benchmark", default="saltlake2_udot")
     ap.add_argument("--window", type=int, default=4)
-    ap.add_argument("--dbn-checkpoint", default="outputs/nextgen/models/dbn_updater_v21.pt")
-    ap.add_argument("--policy-checkpoint", default="outputs/nextgen/models/weaving_policy_v21.pt")
+    ap.add_argument("--dbn-checkpoint", default="outputs/nextgen/models/dbn_updater_v22.pt")
+    ap.add_argument("--policy-checkpoint", default="outputs/nextgen/models/weaving_policy_v22.pt")
     ap.add_argument("--clip-s", type=float, default=24.0)
     ap.add_argument("--fps", type=int, default=24)
     ap.add_argument("--res-x", type=int, default=1280)
@@ -418,40 +309,36 @@ def main() -> None:
     ap.add_argument("--samples", type=int, default=24)
     ap.add_argument("--camera-preset", default="cinematic_approach_weave")
     ap.add_argument("--focus-junction", default=None)
-    ap.add_argument("--output-dir", default="outputs/nextgen/viz_v21")
+    ap.add_argument("--output-dir", default="outputs/nextgen/viz_v22")
     ap.add_argument("--preview-only", action="store_true")
     ap.add_argument("--reuse-trace", action="store_true")
     ap.add_argument("--trace-path", default=None)
     ap.add_argument("--snapshots-path", default=None)
-    ap.add_argument("--version-tag", default="v21", choices=("v21", "v22"))
+    ap.add_argument("--version-tag", default="v22", choices=("v21", "v22"))
     ap.add_argument("--min-dbn-omega", type=float, default=0.45)
     ap.add_argument("--max-dbn-arcs", type=int, default=6)
     ap.add_argument("--no-hud", action="store_true")
     args = ap.parse_args()
 
     run_realworld_cinema(
-        benchmark_id=args.benchmark,
-        window_idx=args.window,
-        dbn_checkpoint=args.dbn_checkpoint,
-        policy_checkpoint=args.policy_checkpoint,
-        output_dir=args.output_dir,
-        clip_duration_s=args.clip_s,
-        fps=args.fps,
-        res_x=args.res_x,
-        res_y=args.res_y,
-        samples=args.samples,
-        camera_preset=args.camera_preset,
-        focus_junction_id=args.focus_junction,
-        enable_hud=not args.no_hud,
-        preview_only=args.preview_only,
-        reuse_trace=args.reuse_trace,
-        trace_path_override=args.trace_path,
-        snapshots_path_override=args.snapshots_path,
-        version_tag=args.version_tag,
-        min_dbn_omega=args.min_dbn_omega,
-        max_dbn_arcs_per_frame=args.max_dbn_arcs,
+        benchmark_id=args.benchmark, window_idx=args.window,
+        dbn_checkpoint=args.dbn_checkpoint, policy_checkpoint=args.policy_checkpoint,
+        output_dir=args.output_dir, clip_duration_s=args.clip_s, fps=args.fps,
+        res_x=args.res_x, res_y=args.res_y, samples=args.samples,
+        camera_preset=args.camera_preset, focus_junction_id=args.focus_junction,
+        enable_hud=not args.no_hud, preview_only=args.preview_only,
+        reuse_trace=args.reuse_trace, trace_path_override=args.trace_path,
+        snapshots_path_override=args.snapshots_path, version_tag=args.version_tag,
+        min_dbn_omega=args.min_dbn_omega, max_dbn_arcs_per_frame=args.max_dbn_arcs,
     )
 
 
 if __name__ == "__main__":
     main()
+
+
+__all__ = [
+    "_format_scenario_label",
+    "_load_dbn_snapshots_payload",
+    "run_realworld_cinema",
+]

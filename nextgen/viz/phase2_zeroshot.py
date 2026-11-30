@@ -1,19 +1,17 @@
-"""Stage 7 Zero-Shot Phase 2 Crosswalk Pedestrian Benchmark on unseen `unseen_grid3x3_asym`.
+"""Zero-shot crosswalk pedestrian benchmark & causal MUTCD pedestrian-yield wrapper for signals.
 
-Compares 5 controllers on the EXACT SAME SHA-256-verified `(cohort_sha256, ped_cohort_sha256)`
-across 5 pre-registered zero-shot seeds (`5000..5004`, `duration_s=75.0`, `veh_rate=0.75 veh/s`,
-`ped_rate=0.15 ped/j/s`):
+Compares 5 controllers on identical SHA-256-verified `(cohort_sha256, ped_cohort_sha256)` cohorts
+across pre-registered zero-shot seeds on `unseen_grid3x3_asym`:
 1. `neural_dbn_meu` (`signal_mode="none"`, `ped_mode="lightless_curb_assertive"`)
-2. `ablation_empty_edges` (`neural_dbn_meu` with `ablation="empty_edges"`, `I-D2` causal proof)
-3. `signal_matched_maxpressure_ped` (`MatchedMaxPressureSignalController` + `signalized_walk` +
-   clean causal MUTCD crosswalk pedestrian-yield wrapper)
-4. `signal_matched_fixed_ped` (`MatchedFixedSignalController` + `signalized_walk` + yield wrapper)
-5. `signal_human_realistic_ped` (`RealisticHumanSignalController` + `signalized_walk` + yield wrapper)
+2. `ablation_empty_edges` (`neural_dbn_meu` with `ablation="empty_edges"`)
+3. `signal_matched_maxpressure_ped` (`MatchedMaxPressureSignalController` + pedestrian-yield wrapper)
+4. `signal_matched_fixed_ped` (`MatchedFixedSignalController` + pedestrian-yield wrapper)
+5. `signal_human_realistic_ped` (`RealisticHumanSignalController` + pedestrian-yield wrapper)
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import math
@@ -37,31 +35,31 @@ from nextgen.env.demand import DemandCohort, generate_random_demand
 from nextgen.env.network import RoadNetwork
 from nextgen.env.pedestrians import (
     PedestrianCohort,
+    check_all_veh_ped_obb_circle,
     generate_pedestrian_demand,
     get_crosswalk_conflict_table,
 )
 from nextgen.env.simulator import TrafficSimulator
-from nextgen.policy.coordinator import EmergentDBNCoordinator, resolve_artifact_path
+from nextgen.policy.coordinator import EmergentDBNCoordinator
 from nextgen.policy.meu import MEUConfig
 from nextgen.policy.weaving_policy import DBNWeavingPolicy
 from nextgen.train.train_dbn import load_trained_dbn
 from nextgen.train.train_policy import load_trained_policy
+from nextgen.viz.manifest import _resolve_checkpoint_and_meta
 
 
 # =============================================================================
-# Clean Causal MUTCD Crosswalk Pedestrian-Yield Wrapper for Signalized Baselines
+# Causal MUTCD Crosswalk Pedestrian-Yield Wrapper for Signalized Baselines
 # =============================================================================
 
 
 class SignalPedestrianYieldWrapper:
-    """Strictly causal MUTCD crosswalk pedestrian-yield wrapper for signalized vehicle controllers.
+    """Strictly causal MUTCD crosswalk yield wrapper for signalized vehicle controllers.
 
-    In standard municipal `signalized_walk` operation on 4-phase grids, turning movements (`L`/`R`)
-    receive green concurrently with the parallel exit crosswalk's WALK phase, and pedestrians may
-    also finish late Flashing Don't-Walk clearance right as a phase changes. This wrapper wraps any
-    signalized controller (`MatchedFixedSignalController`, `MatchedMaxPressureSignalController`,
-    `RealisticHumanSignalController`) so vehicles yield cleanly to pedestrians occupying a
-    conflicting crosswalk on their movement — providing a fair, 0-collision municipal baseline.
+    In municipal `signalized_walk` operation, turning vehicles share green with the parallel exit
+    crosswalk's WALK phase and pedestrians may finish Flashing Don't-Walk right as phases change.
+    Wrapping signalized baselines here yields cleanly to conflicting crosswalk pedestrians so the
+    baseline comparison is fair and 0-collision.
     """
 
     def __init__(
@@ -100,8 +98,7 @@ class SignalPedestrianYieldWrapper:
         b_yield = max(2.2, min(3.2, b_comf + 0.4))
 
         for vid, st in v2v.items():
-            jid = st.current_junction
-            mov_id = st.upcoming_movement_id
+            jid, mov_id = st.current_junction, st.upcoming_movement_id
             if jid is None or mov_id is None or jid not in peds_by_junc:
                 continue
             mov = sim.network.movements.get(mov_id)
@@ -115,9 +112,7 @@ class SignalPedestrianYieldWrapper:
                 if cc is None:
                     continue
 
-                # Straight/approach movements only yield to actively crossing pedestrians (not pedestrians
-                # waiting on DON'T WALK); turning movements also yield proactively to curb pedestrians
-                # about to step off on concurrent exit-crosswalk WALK so cars never get ambushed mid-turn.
+                # Straight movements yield only to active crossers; turns also yield proactively to curb peds on exit WALK
                 if ped.state != "crossing":
                     if not (is_turn and cc.is_exit_crosswalk and float(ped.est_time_to_step_off_s) <= 2.0):
                         continue
@@ -134,15 +129,11 @@ class SignalPedestrianYieldWrapper:
 
                 d_phys_enter = float(st.dist_to_junction) + float(cc.s_enter_veh)
                 d_enter = d_phys_enter - len_pad
-                # Don't block the box / trap rear bumper on approach crosswalk while waiting for an exit crosswalk!
+                # Don't trap rear bumper on approach crosswalk while waiting for an exit crosswalk
                 if cc.is_exit_crosswalk and float(st.dist_to_junction) > 0.40:
                     d_enter = min(d_enter, float(st.dist_to_junction) - len_pad)
                 d_exit = float(st.dist_to_junction) + float(cc.s_exit_veh) + len_pad
-                if d_exit <= -0.25:
-                    continue
-
-                # NEVER brake to a stop on top of the crosswalk once physically committed (`d_phys_enter <= 0.05`)
-                if d_phys_enter <= 0.05:
+                if d_exit <= -0.25 or d_phys_enter <= 0.05:
                     continue
 
                 v_w = max(0.8, float(ped.v_walk))
@@ -150,27 +141,19 @@ class SignalPedestrianYieldWrapper:
                 t_ped_in = t_step + max(0.0, (u_enter - self.ped_u_pad_m - u_cur) / v_w)
                 t_ped_out = max(t_ped_in + 0.30, t_step + (u_exit + self.ped_u_pad_m - u_cur) / v_w)
 
-                # Strictly outside physical crosswalk (`d_phys_enter > 0.05`), inside comfort buffer -> hold cleanly!
                 if d_enter <= 0.15:
-                    # For curb-waiting pedestrians when vehicle is already right at the edge while moving briskly,
-                    # curb self-preservation holds the pedestrian so box-clearing car can exit without deadlock.
+                    # Box-clearing vehicle moving briskly right at curb edge clears cleanly; curb ped holds
                     if ped.state != "crossing" and st.in_junction and float(st.v) >= 2.0:
                         continue
                     a_cap = min(a_cap, float(st.a_min))
                     continue
 
-                # Conservative earliest-entry / latest-exit temporal overlap bounds (accounts for acceleration & turning)
                 t_v_in_min = d_enter / max(7.5, float(st.v) + 3.5)
                 t_v_out_max = d_exit / max(2.0, min(float(st.v), 5.0)) if float(st.v) > 0.5 else float("inf")
                 if t_v_out_max >= t_ped_in - 0.65 and t_v_in_min <= t_ped_out + 1.00:
                     a_stop = jerk_safe_stop_accel(
-                        float(st.v),
-                        float(st.a),
-                        d_enter,
-                        b_comf=b_yield,
-                        a_min=float(st.a_min),
-                        j_max=4.0,
-                        dt_ctrl=dt_ctrl,
+                        float(st.v), float(st.a), d_enter,
+                        b_comf=b_yield, a_min=float(st.a_min), j_max=4.0, dt_ctrl=dt_ctrl,
                     )
                     if math.isfinite(a_stop):
                         a_cap = min(a_cap, a_stop)
@@ -186,13 +169,13 @@ class SignalPedestrianYieldWrapper:
 
 
 # =============================================================================
-# Phase 2 Zero-Shot Evaluation Runner & Statistical Aggregation
+# Phase 2 Zero-Shot Benchmark Runner & Aggregation
 # =============================================================================
 
 
 @dataclass(frozen=True)
 class Phase2ZeroShotConfig:
-    """Pre-registered configuration for Stage 7 Phase 2 zero-shot pedestrian benchmark."""
+    """Configuration for the zero-shot crosswalk pedestrian benchmark."""
 
     topology_name: str = "unseen_grid3x3_asym"
     seeds: tuple[int, ...] = (5000, 5001, 5002, 5003, 5004)
@@ -205,9 +188,7 @@ class Phase2ZeroShotConfig:
 
 def _t_critical_95(df: int) -> float:
     table = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}
-    if df <= 0:
-        return 0.0
-    return table.get(df, 1.96)
+    return 0.0 if df <= 0 else table.get(df, 1.96)
 
 
 def _mean_ci95(values: Sequence[float]) -> dict[str, float]:
@@ -239,7 +220,7 @@ def run_phase2_episode_with_audit(
     max_time_s: float = 210.0,
     record_trace: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
-    """Run one Phase 2 episode and capture exact 50 Hz clearance timelines for honesty audit."""
+    """Run one Phase 2 episode and capture exact 50 Hz clearance timelines for Fig 3 audit."""
     sim = TrafficSimulator(
         network,
         demand,
@@ -254,8 +235,8 @@ def run_phase2_episode_with_audit(
         controller.reset(network)
 
     timeline_t: list[float] = []
-    timeline_veh_clr: list[float] = []
-    timeline_ped_clr: list[float] = []
+    timeline_veh_clr: list[float | None] = []
+    timeline_ped_clr: list[float | None] = []
     worst_veh_moment: dict[str, Any] | None = None
     worst_ped_moment: dict[str, Any] | None = None
     best_veh_clr = float("inf")
@@ -263,32 +244,28 @@ def run_phase2_episode_with_audit(
 
     while not sim.is_done and sim.t < float(max_time_s) - 1e-9:
         prev_ped_min = sim.min_ped_clearance_m
-        cmds = controller.act(sim)
-        step_res = sim.step(cmds)
+        step_res = sim.step(controller.act(sim))
 
-        # Capture exact 50 Hz per-step vehicle clearance & track global minimum
         step_v_clr = float(step_res.step_min_clearance_m)
         step_p_clr = float("inf")
         if sim._ped_manager is not None and sim._active and sim._ped_manager._active:
-            # Compute instantaneous OBB-circle clearance at step end for continuous timeline
-            from nextgen.env.pedestrians import check_all_veh_ped_obb_circle
-
             vehs = list(sim._active.values())
             peds_a = list(sim._ped_manager._active.values())
-            v_xy = np.array([[av.x, av.y] for av in vehs], dtype=np.float64)
-            v_yaw = np.array([av.yaw for av in vehs], dtype=np.float64)
-            v_L = np.array([av.spec.length_m for av in vehs], dtype=np.float64)
-            v_W = np.array([av.spec.width_m for av in vehs], dtype=np.float64)
-            p_xy = np.array([[ap.x, ap.y] for ap in peds_a], dtype=np.float64)
-            p_r = np.array([ap.spec.radius_m for ap in peds_a], dtype=np.float64)
-            step_p_clr, _ = check_all_veh_ped_obb_circle(v_xy, v_yaw, v_L, v_W, p_xy, p_r)
+            step_p_clr, _ = check_all_veh_ped_obb_circle(
+                np.array([[av.x, av.y] for av in vehs], dtype=np.float64),
+                np.array([av.yaw for av in vehs], dtype=np.float64),
+                np.array([av.spec.length_m for av in vehs], dtype=np.float64),
+                np.array([av.spec.width_m for av in vehs], dtype=np.float64),
+                np.array([[ap.x, ap.y] for ap in peds_a], dtype=np.float64),
+                np.array([ap.spec.radius_m for ap in peds_a], dtype=np.float64),
+            )
 
         if record_trace:
             timeline_t.append(round(float(sim.t), 3))
-            timeline_veh_clr.append(round(step_v_clr, 5) if math.isfinite(step_v_clr) else None)  # type: ignore[arg-type]
-            # If 50 Hz substep hit a tighter ped clearance during this 0.10 s step, reflect that exact min!
+            timeline_veh_clr.append(round(step_v_clr, 5) if math.isfinite(step_v_clr) else None)
+            # Reflect exact 50 Hz substep minimum if a tighter clearance happened mid-step
             eff_p_clr = min(step_p_clr, sim.min_ped_clearance_m) if sim.min_ped_clearance_m < prev_ped_min - 1e-12 else step_p_clr
-            timeline_ped_clr.append(round(eff_p_clr, 5) if math.isfinite(eff_p_clr) else None)  # type: ignore[arg-type]
+            timeline_ped_clr.append(round(eff_p_clr, 5) if math.isfinite(eff_p_clr) else None)
 
             if step_v_clr < best_veh_clr:
                 best_veh_clr = step_v_clr
@@ -297,9 +274,7 @@ def run_phase2_episode_with_audit(
                     "min_obb_clearance_m": round(step_v_clr, 6),
                     "vehicles": list(sim._trace_frames[-1]["vehicles"]) if sim._trace_frames else [],
                 }
-            if sim.min_ped_clearance_m < prev_ped_min - 1e-12 or (
-                worst_ped_moment is None and math.isfinite(step_p_clr)
-            ):
+            if sim.min_ped_clearance_m < prev_ped_min - 1e-12 or (worst_ped_moment is None and math.isfinite(step_p_clr)):
                 if sim.min_ped_clearance_m < best_ped_clr:
                     best_ped_clr = float(sim.min_ped_clearance_m)
                     worst_ped_moment = {
@@ -312,14 +287,13 @@ def run_phase2_episode_with_audit(
     metrics = sim.episode_metrics()
     metrics["policy_name"] = policy_name
     trace_dict = sim.export_trace() if record_trace else None
-    audit_extra = {
+    return metrics, trace_dict, {
         "timeline_t": timeline_t,
         "timeline_veh_clr": timeline_veh_clr,
         "timeline_ped_clr": timeline_ped_clr,
         "worst_veh_moment": worst_veh_moment,
         "worst_ped_moment": worst_ped_moment,
     }
-    return metrics, trace_dict, audit_extra
 
 
 def run_phase2_zeroshot_benchmark(
@@ -327,28 +301,26 @@ def run_phase2_zeroshot_benchmark(
     config: Phase2ZeroShotConfig = Phase2ZeroShotConfig(),
     dbn_model: NeuralDBNUpdater | None = None,
     policy_model: DBNWeavingPolicy | None = None,
+    dbn_checkpoint: Path | str = "outputs/nextgen/models/dbn_updater_v22.pt",
+    policy_checkpoint: Path | str = "outputs/nextgen/models/weaving_policy_v22.pt",
     output_dir: Path | str = "outputs/nextgen/viz",
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Execute the full 5-seed Phase 2 Zero-Shot Pedestrian Benchmark on `unseen_grid3x3_asym`."""
+    """Execute the multi-seed Phase 2 zero-shot pedestrian benchmark on `config.topology_name`."""
     torch.set_num_threads(4)
     out_dir = Path(output_dir)
     traces_dir = out_dir / "traces"
     out_dir.mkdir(parents=True, exist_ok=True)
     traces_dir.mkdir(parents=True, exist_ok=True)
 
-    dbn_ckpt = resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3.pt")
-    dbn_meta = resolve_artifact_path("outputs/nextgen/models/dbn_updater_stage3_meta.json")
-    pol_ckpt = resolve_artifact_path("outputs/nextgen/models/weaving_policy_stage4.pt")
-    pol_meta = resolve_artifact_path("outputs/nextgen/models/weaving_policy_stage4_meta.json")
-
+    dbn_ckpt, dbn_meta = _resolve_checkpoint_and_meta(dbn_checkpoint, require_meta=True)
+    pol_ckpt, pol_meta = _resolve_checkpoint_and_meta(policy_checkpoint, require_meta=True)
     if dbn_model is None:
         dbn_model, _ = load_trained_dbn(dbn_ckpt, dbn_meta, verify_sha256=True, device="cpu")
     if policy_model is None:
         policy_model, _ = load_trained_policy(pol_ckpt, pol_meta, verify_sha256=True, device="cpu")
 
-    spec = ALL_TOPOLOGIES[config.topology_name]
-    network = spec.build_network()
+    network = ALL_TOPOLOGIES[config.topology_name].build_network()
     meu_cfg = MEUConfig()
 
     policy_names: tuple[str, ...] = (
@@ -368,18 +340,8 @@ def run_phase2_zeroshot_benchmark(
 
     t_all = time.perf_counter()
     for seed in config.seeds:
-        demand = generate_random_demand(
-            network,
-            seed=int(seed),
-            duration_s=config.duration_s,
-            arrival_rate_veh_per_s=config.veh_rate,
-        )
-        ped_cohort = generate_pedestrian_demand(
-            network,
-            seed=int(seed),
-            duration_s=config.duration_s,
-            arrival_rate_per_junction_s=config.ped_rate,
-        )
+        demand = generate_random_demand(network, seed=int(seed), duration_s=config.duration_s, arrival_rate_veh_per_s=config.veh_rate)
+        ped_cohort = generate_pedestrian_demand(network, seed=int(seed), duration_s=config.duration_s, arrival_rate_per_junction_s=config.ped_rate)
         seed_entry: dict[str, Any] = {
             "seed": int(seed),
             "cohort_sha256": demand.cohort_sha256,
@@ -394,26 +356,14 @@ def run_phase2_zeroshot_benchmark(
             is_trace_run = (int(seed) == int(config.trace_seed)) and (pname == "neural_dbn_meu")
             if pname == "neural_dbn_meu":
                 ctrl: Any = EmergentDBNCoordinator(
-                    dbn_model,
-                    policy_model,
-                    mode="meu",
-                    ablation="none",
-                    meu_config=meu_cfg,
-                    deterministic=True,
-                    record_snapshots=is_trace_run,
-                    device="cpu",
+                    dbn_model, policy_model, mode="meu", ablation="none", meu_config=meu_cfg,
+                    deterministic=True, record_snapshots=is_trace_run, device="cpu",
                 )
                 sig_mode, ped_mode = "none", "lightless_curb_assertive"
             elif pname == "ablation_empty_edges":
                 ctrl = EmergentDBNCoordinator(
-                    dbn_model,
-                    policy_model,
-                    mode="meu",
-                    ablation="empty_edges",
-                    ablation_seed=int(seed),
-                    meu_config=meu_cfg,
-                    deterministic=True,
-                    device="cpu",
+                    dbn_model, policy_model, mode="meu", ablation="empty_edges", ablation_seed=int(seed),
+                    meu_config=meu_cfg, deterministic=True, device="cpu",
                 )
                 sig_mode, ped_mode = "none", "lightless_curb_assertive"
             elif pname == "signal_matched_maxpressure_ped":
@@ -427,15 +377,8 @@ def run_phase2_zeroshot_benchmark(
                 sig_mode, ped_mode = "fixed", "signalized_walk"
 
             metrics, trace_dict, audit_extra = run_phase2_episode_with_audit(
-                network,
-                demand,
-                ped_cohort,
-                policy_name=pname,
-                controller=ctrl,
-                signal_mode=sig_mode,
-                ped_mode=ped_mode,
-                max_time_s=config.max_time_s,
-                record_trace=is_trace_run,
+                network, demand, ped_cohort, policy_name=pname, controller=ctrl,
+                signal_mode=sig_mode, ped_mode=ped_mode, max_time_s=config.max_time_s, record_trace=is_trace_run,
             )
             wall_s = round(time.perf_counter() - t0, 2)
             assert metrics["cohort_sha256"] == demand.cohort_sha256
@@ -458,9 +401,7 @@ def run_phase2_zeroshot_benchmark(
                 "collision_pairs": int(metrics["collision_pairs"]),
                 "collision_events": int(metrics["collision_events"]),
                 "min_obb_clearance_m": (
-                    round(float(metrics["min_obb_clearance_m"]), 5)
-                    if math.isfinite(float(metrics["min_obb_clearance_m"]))
-                    else None
+                    round(float(metrics["min_obb_clearance_m"]), 5) if math.isfinite(float(metrics["min_obb_clearance_m"])) else None
                 ),
                 "ped_total": int(metrics["ped_total"]),
                 "ped_completed": int(metrics["ped_completed"]),
@@ -471,9 +412,7 @@ def run_phase2_zeroshot_benchmark(
                 "ped_collision_pairs": int(metrics["ped_collision_pairs"]),
                 "ped_collision_events": int(metrics["ped_collision_events"]),
                 "min_ped_clearance_m": (
-                    round(float(metrics["min_ped_clearance_m"]), 5)
-                    if math.isfinite(float(metrics["min_ped_clearance_m"]))
-                    else None
+                    round(float(metrics["min_ped_clearance_m"]), 5) if math.isfinite(float(metrics["min_ped_clearance_m"])) else None
                 ),
                 "wall_s": wall_s,
             }
@@ -482,9 +421,7 @@ def run_phase2_zeroshot_benchmark(
                 seed5000_trace = trace_dict
                 seed5000_snapshots = list(ctrl.snapshots)
                 seed5000_audit = audit_extra
-                seed5000_trace_path.write_text(
-                    json.dumps(trace_dict, separators=(",", ":")) + "\n", encoding="utf-8"
-                )
+                seed5000_trace_path.write_text(json.dumps(trace_dict, separators=(",", ":")) + "\n", encoding="utf-8")
 
             seed_entry["policies"][pname] = row
             by_policy[pname].append(row)
@@ -501,7 +438,6 @@ def run_phase2_zeroshot_benchmark(
 
         per_seed_records[int(seed)] = seed_entry
 
-    # Aggregate statistics & paired deltas vs neural_dbn_meu
     summary_by_policy: dict[str, Any] = {}
     for pname in policy_names:
         rows = by_policy[pname]
@@ -531,14 +467,8 @@ def run_phase2_zeroshot_benchmark(
         other_rows = by_policy[pname]
         d_delay = [o["mean_delay_all_s"] - d["mean_delay_all_s"] for d, o in zip(dbn_rows, other_rows, strict=True)]
         d_pwait = [o["ped_mean_wait_s"] - d["ped_mean_wait_s"] for d, o in zip(dbn_rows, other_rows, strict=True)]
-        delay_ratio = (
-            float(np.mean([o["mean_delay_all_s"] for o in other_rows]))
-            / max(1e-6, float(np.mean([d["mean_delay_all_s"] for d in dbn_rows])))
-        )
-        pwait_ratio = (
-            float(np.mean([o["ped_mean_wait_s"] for o in other_rows]))
-            / max(1e-6, float(np.mean([d["ped_mean_wait_s"] for d in dbn_rows])))
-        )
+        delay_ratio = float(np.mean([o["mean_delay_all_s"] for o in other_rows])) / max(1e-6, float(np.mean([d["mean_delay_all_s"] for d in dbn_rows])))
+        pwait_ratio = float(np.mean([o["ped_mean_wait_s"] for o in other_rows])) / max(1e-6, float(np.mean([d["ped_mean_wait_s"] for d in dbn_rows])))
         paired_vs_dbn[pname] = {
             "veh_delay_saved_s": _mean_ci95(d_delay),
             "veh_delay_reduction_pct": round(100.0 * (1.0 - 1.0 / max(1e-6, delay_ratio)), 2),
@@ -547,7 +477,7 @@ def run_phase2_zeroshot_benchmark(
         }
 
     results = {
-        "benchmark": "stage7_phase2_zeroshot_pedestrians",
+        "benchmark": "phase2_zeroshot_pedestrians",
         "topology": config.topology_name,
         "seeds": list(config.seeds),
         "duration_s": config.duration_s,
@@ -574,7 +504,6 @@ def run_phase2_zeroshot_benchmark(
 
     results_path = out_dir / "phase2_zeroshot_results.json"
     results_path.write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
     return {
         "results": results,
         "results_path": str(results_path.resolve()),

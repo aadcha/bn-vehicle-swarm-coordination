@@ -1,4 +1,4 @@
-"""Unit & integration tests for Stage 7 visualization bridge, 2D diagnostics, and Phase 2 yield parity."""
+"""Unit & integration tests for the Blender visualization bridge, 2D diagnostics, and pedestrian suite."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from nextgen.dbn.neural_updater import UnlearnedPriorDBN
 from nextgen.env.demand import generate_random_demand
 from nextgen.env.network import build_grid_network
 from nextgen.env.pedestrians import generate_pedestrian_demand
-from nextgen.env.simulator import TrafficSimulator
 from nextgen.policy.coordinator import EmergentDBNCoordinator
 from nextgen.policy.meu import MEUConfig
 from nextgen.policy.weaving_policy import DBNWeavingPolicy
@@ -48,24 +47,27 @@ from nextgen.viz.phase2_zeroshot import (
     SignalPedestrianYieldWrapper,
     run_phase2_episode_with_audit,
 )
-from nextgen.viz.run_stage7_viz import _InspectingDBNCoordinator, _run_phase1_traced_episode
+from nextgen.viz.pipeline import InspectingDBNCoordinator, _run_phase1_traced_episode
 
 
 def test_zero_legacy_swarm_control_imports() -> None:
-    """Verify `nextgen.viz` and standalone Blender engine loader NEVER import `swarm.control`."""
+    """Verify `nextgen.viz` and the standalone Blender renderer live inside `nextgen.viz` with zero `swarm` imports."""
     bmod = load_blender_render_engine()
+    assert bmod.__name__ == "nextgen.viz.blender_render"
     assert hasattr(bmod, "render_blender_scene")
     assert hasattr(bmod, "BlenderRenderConfig")
     assert hasattr(bmod, "encode_png_sequence_to_mp4")
     assert hasattr(bmod, "extract_mp4_sample_frames")
 
-    # Verify in a clean isolated Python interpreter so collecting legacy tests in the same pytest run never pollutes sys.modules
+    # Isolated interpreter check so collecting unrelated tests never pollutes sys.modules
     code = (
         "import sys; "
         "import nextgen.viz.blender_bridge as bb; "
+        "import nextgen.viz.pipeline; "
         "import nextgen.viz.run_stage7_viz; "
-        "bb.load_blender_render_engine(); "
-        "bad = [m for m in sys.modules if m == 'swarm' or m.startswith('swarm.control') or m.startswith('swarm.pipelines')]; "
+        "bmod = bb.load_blender_render_engine(); "
+        "assert bmod.__name__ == 'nextgen.viz.blender_render'; "
+        "bad = [m for m in sys.modules if m == 'swarm' or m.startswith('swarm.')]; "
         "assert not bad, f'Forbidden legacy swarm imports detected: {bad}'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
@@ -111,7 +113,7 @@ def test_blender_bridge_phase1_and_signalized_exact_knot_fidelity(tmp_path: Path
     assert fid["max_dim_err_m"] == 0.0
     assert fid["evaluated_vehicle_knots"] > 10
 
-    # Strict audit hash & metric binding (I-V1 / I-V2)
+    # Exact audit hash & metric binding
     ab = pkg["audit_binding"]
     assert ab["trace_sha256"] == tr_dbn["trace_sha256"]
     assert ab["cohort_sha256"] == demand.cohort_sha256
@@ -259,7 +261,7 @@ def test_diagnostics_2d_generates_all_four_figures(tmp_path: Path) -> None:
     demand = generate_random_demand(net, seed=404, duration_s=28.0, arrival_rate_veh_per_s=0.70)
     peds = generate_pedestrian_demand(net, seed=404, duration_s=28.0, arrival_rate_per_junction_s=0.30)
 
-    dbn_ctrl = _InspectingDBNCoordinator(
+    dbn_ctrl = InspectingDBNCoordinator(
         UnlearnedPriorDBN(),
         DBNWeavingPolicy(),
         mode="meu",
@@ -474,7 +476,7 @@ def test_cinema_camera_presets_corridor_solver_and_24s_defaults(tmp_path: Path) 
 
 
 def test_live_hud_trace_grounding_and_dynamic_collision_honesty() -> None:
-    """Verify HUD telemetry is 100% trace-grounded (I-V2), bound to trace_sha256, and NEVER hardcodes 0 collisions."""
+    """Verify HUD telemetry is 100% trace-grounded, bound to trace_sha256, and never hardcodes 0 collisions."""
     frames = []
     for k in range(101):
         t = round(0.1 * k, 4)
@@ -607,8 +609,8 @@ def test_reuse_blender_manifest_guard(tmp_path: Path) -> None:
     assert _verify_reusable_blender_manifest(no_cor, **{**kw, "include_corridor_overview": False}) is True
 
 
-def test_v21_checkpoint_resolution_and_unified_horizon_defaults() -> None:
-    """Verify V2.1 checkpoint/meta resolution and unified 420.0s Phase 1 horizon matching benchmark.py."""
+def test_v21_checkpoint_resolution_and_unified_horizon_defaults(tmp_path: Path) -> None:
+    """Verify checkpoint/meta sidecar resolution and unified 420.0s Phase 1 horizon matching benchmark.py."""
     import inspect
     from nextgen.viz.run_stage7_viz import (
         _resolve_checkpoint_and_meta,
@@ -624,10 +626,13 @@ def test_v21_checkpoint_resolution_and_unified_horizon_defaults() -> None:
     for param_name in ("dbn_checkpoint", "policy_checkpoint", "skip_phase2_benchmark", "v21_naming"):
         assert param_name in sig_pipe.parameters
 
-    dbn_ckpt, dbn_meta = _resolve_checkpoint_and_meta("outputs/nextgen/models/dbn_updater_v21.pt")
-    assert dbn_ckpt.is_file() and dbn_meta is not None and dbn_meta.is_file()
-    pol_ckpt, pol_meta = _resolve_checkpoint_and_meta("outputs/nextgen/models/weaving_policy_v21.pt")
-    assert pol_ckpt.is_file() and pol_meta is not None and pol_meta.is_file()
+    # Self-contained sidecar resolution check (works on fresh clones without gitignored outputs/)
+    fake_dbn = tmp_path / "dbn_updater_v22.pt"
+    fake_dbn_meta = tmp_path / "dbn_updater_v22_meta.json"
+    fake_dbn.write_bytes(b"weights")
+    fake_dbn_meta.write_text('{"schema_version": "v2.2"}', encoding="utf-8")
+    dbn_ckpt, dbn_meta = _resolve_checkpoint_and_meta(fake_dbn)
+    assert dbn_ckpt == fake_dbn.resolve() and dbn_meta == fake_dbn_meta.resolve()
 
 
 def test_multilane_city_scene_and_curb_signals() -> None:
@@ -1069,10 +1074,18 @@ def test_empty_frame_penalty_hud_labels_manifest_hygiene_and_zero_fallbacks(tmp_
     with pytest.raises(FileNotFoundError, match="Missing required checkpoint metadata"):
         _resolve_checkpoint_and_meta(orphan_ckpt, require_meta=True)
 
+    fake_dbn = tmp_path / "dbn_fake.pt"
+    fake_pol = tmp_path / "pol_fake.pt"
+    fake_dbn.write_bytes(b"w")
+    (tmp_path / "dbn_fake_meta.json").write_text("{}", encoding="utf-8")
+    fake_pol.write_bytes(b"w")
+    (tmp_path / "pol_fake_meta.json").write_text("{}", encoding="utf-8")
     with pytest.raises(FileNotFoundError, match="--reuse-trace"):
         run_realworld_cinema(
             benchmark_id="saltlake2_udot",
             window_idx=4,
+            dbn_checkpoint=fake_dbn,
+            policy_checkpoint=fake_pol,
             output_dir=tmp_path / "rw_empty",
             reuse_trace=True,
             verbose=False,
@@ -1139,7 +1152,7 @@ def test_empty_frame_penalty_hud_labels_manifest_hygiene_and_zero_fallbacks(tmp_
 
 
 def test_v22_preregistered_snapshot_loader_and_manifest_portability_guard(tmp_path: Path) -> None:
-    """Verify V2.2 dict-wrapped DBN snapshot loading, SHA mismatch rejection, and strict portable-path guard."""
+    """Verify dict-wrapped DBN snapshot loading, SHA mismatch rejection, and portable-path manifest guard."""
     import json
     from nextgen.viz.render_realworld_cinema import _load_dbn_snapshots_payload
     from nextgen.viz.run_stage7_viz import (
