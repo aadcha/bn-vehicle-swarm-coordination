@@ -22,6 +22,7 @@ outputs/
 data/realworld/
 models/
 *.pt
+!checkpoints/**/*.pt
 *.pth
 *.ckpt
 *.mp4
