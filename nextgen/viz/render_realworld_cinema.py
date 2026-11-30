@@ -102,11 +102,6 @@ def run_realworld_cinema(
     rw_dir.mkdir(parents=True, exist_ok=True)
     blender_dir.mkdir(parents=True, exist_ok=True)
 
-    bundle = load_municipal_benchmark(benchmark_id)
-    network = bundle.network
-    win = bundle.windows[int(window_idx)]
-    win_dur_s = float(win.source_t_end_s) - float(win.source_t_start_s)
-
     stem = f"{benchmark_id}_W{window_idx}_neural_dbn_meu"
     trace_path = Path(trace_path_override).expanduser().resolve() if trace_path_override is not None else (rw_dir / f"{stem}.json")
     snaps_path = Path(snapshots_path_override).expanduser().resolve() if snapshots_path_override is not None else (rw_dir / f"{stem}_dbn_snapshots.json")
@@ -123,6 +118,13 @@ def run_realworld_cinema(
             msg = f"Cannot --reuse-trace: cached DBN snapshots file does not exist: {snaps_path}"
             logger.error(msg)
             raise FileNotFoundError(msg)
+
+    bundle = load_municipal_benchmark(benchmark_id)
+    network = bundle.network
+    win = bundle.windows[int(window_idx)]
+    win_dur_s = float(win.source_t_end_s) - float(win.source_t_start_s)
+
+    if reuse_trace or trace_path_override is not None:
         if verbose:
             print(f"[RealWorld Cinema] Loading pre-registered trace & DBN snapshots from {trace_path}...", flush=True)
         trace_dict = json.loads(trace_path.read_text(encoding="utf-8"))

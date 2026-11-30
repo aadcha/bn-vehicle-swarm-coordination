@@ -1,5 +1,10 @@
 """Unscripted 3D Blender visualization bridge, 300-DPI 2D diagnostics, and pedestrian benchmark suite."""
 
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
 from nextgen.viz.blender_bridge import (
     BLENDER_BRIDGE_SCHEMA_VERSION,
     NextGenBlenderExportConfig,
@@ -31,8 +36,18 @@ from nextgen.viz.phase2_zeroshot import (
     run_phase2_zeroshot_benchmark,
 )
 
+# Lazily exported to avoid eagerly importing `nextgen.viz.pipeline` before `python -m nextgen.viz.pipeline`
+_PIPELINE_EXPORTS = frozenset(
+    {
+        "InspectingDBNCoordinator",
+        "run_preregistered_viz_pipeline",
+        "run_viz_pipeline",
+    }
+)
+
 __all__ = [
     "BLENDER_BRIDGE_SCHEMA_VERSION",
+    "InspectingDBNCoordinator",
     "NextGenBlenderExportConfig",
     "Phase2ZeroShotConfig",
     "SignalPedestrianYieldWrapper",
@@ -52,8 +67,17 @@ __all__ = [
     "resample_vehicle_track_c2",
     "run_phase2_episode_with_audit",
     "run_phase2_zeroshot_benchmark",
+    "run_preregistered_viz_pipeline",
+    "run_viz_pipeline",
     "select_city_corridor_window",
     "select_peak_weaving_window",
     "select_synchronized_split_window",
     "verify_nextgen_package_fidelity",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _PIPELINE_EXPORTS:
+        mod = importlib.import_module("nextgen.viz.pipeline")
+        return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

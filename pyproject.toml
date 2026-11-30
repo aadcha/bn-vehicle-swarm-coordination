@@ -26,6 +26,7 @@ dev = [
 nextgen-train-dbn = "nextgen.train.train_dbn:main"
 nextgen-train-policy = "nextgen.train.train_policy:main"
 nextgen-benchmark = "nextgen.eval.benchmark:main"
+nextgen-viz = "nextgen.viz.pipeline:main"
 
 [tool.setuptools.packages.find]
 include = ["nextgen*"]

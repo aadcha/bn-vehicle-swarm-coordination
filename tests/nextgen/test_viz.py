@@ -63,8 +63,8 @@ def test_zero_legacy_swarm_control_imports() -> None:
     code = (
         "import sys; "
         "import nextgen.viz.blender_bridge as bb; "
+        "import nextgen.viz.manifest; "
         "import nextgen.viz.pipeline; "
-        "import nextgen.viz.run_stage7_viz; "
         "bmod = bb.load_blender_render_engine(); "
         "assert bmod.__name__ == 'nextgen.viz.blender_render'; "
         "bad = [m for m in sys.modules if m == 'swarm' or m.startswith('swarm.')]; "
@@ -550,7 +550,7 @@ def test_live_hud_trace_grounding_and_dynamic_collision_honesty() -> None:
 
 def test_reuse_blender_manifest_guard(tmp_path: Path) -> None:
     """Verify --reuse-blender rejects mismatched camera_preset, hud, frame_count, corridor clip, or trace_sha256."""
-    from nextgen.viz.run_stage7_viz import _verify_reusable_blender_manifest
+    from nextgen.viz.manifest import _verify_reusable_blender_manifest
 
     dummy_mp4 = tmp_path / "clip.mp4"
     dummy_mp4.write_bytes(b"fake-mp4")
@@ -612,16 +612,13 @@ def test_reuse_blender_manifest_guard(tmp_path: Path) -> None:
 def test_v21_checkpoint_resolution_and_unified_horizon_defaults(tmp_path: Path) -> None:
     """Verify checkpoint/meta sidecar resolution and unified 420.0s Phase 1 horizon matching benchmark.py."""
     import inspect
-    from nextgen.viz.run_stage7_viz import (
-        _resolve_checkpoint_and_meta,
-        _run_phase1_traced_episode,
-        run_stage7_pipeline,
-    )
+    from nextgen.viz.manifest import _resolve_checkpoint_and_meta
+    from nextgen.viz.pipeline import _run_phase1_traced_episode, run_viz_pipeline
 
     sig_ep = inspect.signature(_run_phase1_traced_episode)
     assert float(sig_ep.parameters["max_time_s"].default) == 420.0
 
-    sig_pipe = inspect.signature(run_stage7_pipeline)
+    sig_pipe = inspect.signature(run_viz_pipeline)
     assert float(sig_pipe.parameters["max_time_s"].default) == 420.0
     for param_name in ("dbn_checkpoint", "policy_checkpoint", "skip_phase2_benchmark", "v21_naming"):
         assert param_name in sig_pipe.parameters
@@ -873,9 +870,9 @@ def test_interior_corridor_preference_hud_safe_framing_and_perimeter_infill() ->
 def test_split_screen_requires_gyr_cycle_and_defaults_to_maxpressure() -> None:
     """Verify select_synchronized_split_window chooses a G->Y->R cycling window (never frozen red) & default is maxpressure."""
     import inspect
-    from nextgen.viz.run_stage7_viz import run_stage7_pipeline
+    from nextgen.viz.pipeline import run_viz_pipeline
 
-    sig = inspect.signature(run_stage7_pipeline)
+    sig = inspect.signature(run_viz_pipeline)
     assert sig.parameters["split_comparator"].default == "signal_matched_maxpressure"
 
     net = build_grid_network(1, 1, fringe_length=95.0, name="test_split_gyr")
@@ -1011,8 +1008,9 @@ def test_empty_frame_penalty_hud_labels_manifest_hygiene_and_zero_fallbacks(tmp_
     """Verify empty-frame penalties, explicit HUD scope/demand labels, repo-relative manifests, trace_file_sha256, & zero fallbacks."""
     import inspect
     from nextgen.viz.blender_bridge import select_peak_weaving_window
+    from nextgen.viz.manifest import _resolve_checkpoint_and_meta, _to_repo_relative_path
+    from nextgen.viz.pipeline import run_viz_pipeline
     from nextgen.viz.render_realworld_cinema import _format_scenario_label, run_realworld_cinema
-    from nextgen.viz.run_stage7_viz import _resolve_checkpoint_and_meta, _to_repo_relative_path, run_stage7_pipeline
 
     # 1. Empty-frame penalty in select_peak_weaving_window
     net = build_grid_network(1, 1, fringe_length=95.0, name="test_sparse_pen")
@@ -1092,10 +1090,10 @@ def test_empty_frame_penalty_hud_labels_manifest_hygiene_and_zero_fallbacks(tmp_
         )
 
     with pytest.raises(ValueError, match="outside pre-registered zero-shot range"):
-        run_stage7_pipeline(output_dir=tmp_path / "bad_seed", phase1_seed=1001, skip_blender=True, verbose=False)
+        run_viz_pipeline(output_dir=tmp_path / "bad_seed", phase1_seed=1001, skip_blender=True, verbose=False)
 
     # Verify --reuse-blender rejects tampered/mismatched video_sha256 with explicit mismatch reasons
-    from nextgen.viz.run_stage7_viz import _check_reusable_blender_manifest
+    from nextgen.viz.manifest import _check_reusable_blender_manifest
 
     bad_mp4 = tmp_path / "tampered.mp4"
     bad_mp4.write_bytes(b"actual-bytes")
@@ -1148,17 +1146,17 @@ def test_empty_frame_penalty_hud_labels_manifest_hygiene_and_zero_fallbacks(tmp_
         output_dir=tmp_path,
     )
     assert any("video_sha256 mismatch" in r for r in reasons)
-    assert "if reuse_blender:\n        if not existing_manifest_path.is_file():" in inspect.getsource(run_stage7_pipeline)
+    assert "if reuse_blender:\n        if not existing_manifest_path.is_file():" in inspect.getsource(run_viz_pipeline)
 
 
 def test_v22_preregistered_snapshot_loader_and_manifest_portability_guard(tmp_path: Path) -> None:
     """Verify dict-wrapped DBN snapshot loading, SHA mismatch rejection, and portable-path manifest guard."""
     import json
-    from nextgen.viz.render_realworld_cinema import _load_dbn_snapshots_payload
-    from nextgen.viz.run_stage7_viz import (
+    from nextgen.viz.manifest import (
         _assert_manifest_paths_portable,
         _load_preregistered_trace_and_snapshots,
     )
+    from nextgen.viz.render_realworld_cinema import _load_dbn_snapshots_payload
 
     tr_p = tmp_path / "trace.json"
     sn_p = tmp_path / "snaps.json"

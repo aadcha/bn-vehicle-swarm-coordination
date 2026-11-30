@@ -43,11 +43,11 @@ flowchart LR
 
 All learned policies, ablations, and traffic-signal baselines execute inside the exact same pure-NumPy 50 Hz physics engine (`dt_phys = 0.02 s`, `dt_ctrl = 0.10 s`, 5 physics substeps per control tick):
 
-- **Curvilinear-Bicycle Kinematics (`geometry.py`, `simulator.py`)**: Vehicles follow smooth arc-length-parameterized route polylines spanning lanes and intersection movements. Commands are strictly longitudinal accelerations $a_i \in [a_{\min}, a_{\max}]$ subject to exact jerk bounds ($|j| \le j_{\max} = 4.0\text{ m/s}^3$), speed limits, and combined lateral-longitudinal friction-circle limits ($\mu_{\text{lat}} = 0.65$).
+- **Curvilinear-Bicycle Kinematics (`geometry.py`, `kinematics.py`, `simulator.py`)**: Vehicles follow smooth arc-length-parameterized route polylines spanning lanes and intersection movements. Commands are strictly longitudinal accelerations $a_i \in [a_{\min}, a_{\max}]$ subject to exact jerk bounds ($|j| \le j_{\max} = 4.0\text{ m/s}^3$), speed limits, and combined lateral-longitudinal friction-circle limits ($\mu_{\text{lat}} = 0.65$).
 - **Zero Hidden Simulator Overrides**: The physics engine contains no hidden right-of-way rules, no implicit IDM car-following overrides, and no collision-avoidance clamping for autonomous policies. If a controller commands an unsafe acceleration, the vehicles collide.
-- **Zero-Shrinkage Continuous Collision Auditing**: Every physics substep evaluates exact unshrunk 2D Oriented Bounding Box (OBB) Separating Axis Theorem (SAT) signed distance (`shrink = 0.0 m`, vehicle footprint `4.5 m × 1.85 m`) plus continuous golden-section substep interpolation to prevent high-speed tunneling. Crosswalk pedestrians are modeled as unshrunk circles (`radius = 0.35 m`) audited via exact OBB-to-circle signed distance (`pedestrians.py`).
-- **Exogenous Demand & FIFO Entry Accounting (`demand.py`)**: Vehicle cohorts and pedestrian arrivals are deterministically generated per `(network, seed)` and hashed (`cohort_sha256`, `ped_cohort_sha256`) so every policy and baseline faces the exact same arrival stream. Vehicles unable to enter a congested fringe lane wait in a FIFO queue whose wait time is counted directly into trip delay.
-- **Road Networks (`network.py`)**: Supports both procedural urban grids (single- and multi-lane, symmetric and asymmetric block lengths) and real-world OpenStreetMap / SUMO `.net.xml` corridors imported via `sumolib`. Every geometric conflict node (`is_intersection` or `len(conflicts) > 0`, including Y-merges and splits) participates in the DBN.
+- **Zero-Shrinkage Continuous Collision Auditing (`obb.py`, `crosswalk.py`, `pedestrians.py`)**: Every physics substep evaluates exact unshrunk 2D Oriented Bounding Box (OBB) Separating Axis Theorem (SAT) signed distance (`shrink = 0.0 m`, vehicle footprint `4.5 m × 1.85 m`) plus continuous golden-section substep interpolation to prevent high-speed tunneling. Crosswalk pedestrians are modeled as unshrunk circles (`radius = 0.35 m`) audited via exact OBB-to-circle signed distance.
+- **Exogenous Demand & FIFO Entry Accounting (`demand.py`, `ped_demand.py`)**: Vehicle cohorts and pedestrian arrivals are deterministically generated per `(network, seed)` and hashed (`cohort_sha256`, `ped_cohort_sha256`) so every policy and baseline faces the exact same arrival stream. Vehicles unable to enter a congested fringe lane wait in a FIFO queue whose wait time is counted directly into trip delay.
+- **Road Networks (`network.py`, `grid_builder.py`, `sumo_loader.py`)**: Supports both procedural urban grids (single- and multi-lane, symmetric and asymmetric block lengths) and real-world OpenStreetMap / SUMO `.net.xml` corridors imported via `sumolib`. Every geometric conflict node (`is_intersection` or `len(conflicts) > 0`, including Y-merges and splits) participates in the DBN.
 
 ---
 
@@ -59,7 +59,7 @@ At each conflict junction $J$ and control step $t$, `extract_candidate_graph` co
 
 *Live directed DBN conflict dependencies ($\omega_{j\to i}^t$, cyan arcs) coordinating approaching vehicles at an unseen signal-free intersection (`seed=5010`, `1.20 veh/s`, `0` collisions).*
 
-### 3.1 Graph Structure & Strict DAG Orientation (`graph.py`)
+### 3.1 Graph Structure & Strict DAG Orientation (`graph.py`, `dag.py`, `features.py`, `kinematics.py`)
 
 Three edge types capture all physical interactions within a single unified schema:
 
@@ -109,6 +109,8 @@ Per-junction temporal caches (`DBNBeliefCache`) are maintained identically acros
 
 ## 4. DBN-Conditioned Weaving Policy & Pure-DBN MEU (`nextgen/policy/`)
 
+`EmergentDBNCoordinator` (`coordinator.py`) orchestrates per-junction DBN inference, optional causal ablations, policy evaluation, and optional MEU action selection at each `10 Hz` control step.
+
 ### 4.1 Standalone Weaving Policy (`weaving_policy.py`)
 
 `DBNWeavingPolicy` (`108,545` parameters) maps an agent's ego state and its DBN parents' inferred posteriors directly to a continuous longitudinal acceleration $a_i \in [a_{\min}, a_{\max}]$:
@@ -130,7 +132,7 @@ where $P_{\text{DBN}}(\text{coll}_i \mid a)$ is computed strictly from single-ve
 
 ## 5. Training & Strict Zero-Shot Split Protocol (`nextgen/data/`, `nextgen/train/`)
 
-### 5.1 Disjoint Procedural Splits (`splits.py`)
+### 5.1 Disjoint Procedural Splits & Dataset Generation (`splits.py`, `dataset.py`)
 
 Split disjointness is enforced programmatically at import and runtime (`assert_split_disjoint()`): zero topology overlap, zero geometry-signature overlap, and zero seed overlap across splits.
 
@@ -141,7 +143,7 @@ Split disjointness is enforced programmatically at import and runtime (`assert_s
 | **`zero_shot_test`** | `unseen_grid3x3_asym` (9 junctions), `unseen_grid4x4_city` (16 junctions) | `5000..5019`, `6000..6009` | Strictly held-out zero-shot evaluation (Suites A, B, D) |
 | **Real-World Municipal** | `saltlake2_udot`, `berlin_doerpfeldstr`, `cologne8`, `ingolstadt7` | 5 disjoint windows (`W0..W4`) each | Zero-shot real-world municipal domain transfer (Suite C) |
 
-### 5.2 Two-Stage Training (`train_dbn.py`, `train_policy.py`)
+### 5.2 Two-Stage Training (`train_dbn.py`, `train_policy.py`, `teacher.py`, `rewards.py`, `common.py`)
 
 1. **DBN Training (`train_dbn.py`)**: Trained via Truncated Backpropagation Through Time (`tbptt_steps = 24`) over mixed behavioral, on-policy, and pedestrian `train` episodes (`40` episodes) using proper scoring rules on both vehicles and pedestrian roots: action NLL, time-bin NLL, yield BCE, precedence BCE, edge-interaction BCE (including `EDGE_TYPE_PEDESTRIAN`), and mild smoothness regularization.
 2. **Policy Training (`train_policy.py`)**: With the trained `NeuralDBNUpdater` frozen, `DBNWeavingPolicy` is trained first via 3 rounds of iterative on-policy DAgger (with 3× asymmetric penalty on under-braking against a training-time-only DBN-grounded teacher that is never deployed at runtime), followed by 36 iterations of closed-loop MAPPO (`216` procedural episodes) using:
@@ -169,6 +171,6 @@ To verify that the explicit DBN structure and learned CPDs causally drive coordi
 - **`ablation_uniform_cpd`**: Replaces learned pairwise and temporal CPDs with uniform distributions while keeping the graph topology intact.
 - **`ablation_uniform_cpd_meu`**: Same uniform-CPD corruption evaluated under the secondary MEU decision layer.
 
-### 6.3 Non-Parametric Paired Statistics (`statistics.py`)
+### 6.3 Benchmark Orchestration & Non-Parametric Paired Statistics (`benchmark.py`, `runner.py`, `suites.py`, `worker.py`, `metrics.py`, `calibration.py`, `reporting.py`, `statistics.py`)
 
 All cross-policy comparisons use paired per-seed / per-window differences with exact two-sided Wilcoxon signed-rank tests, step-down Holm-Bonferroni family-wise error correction, seeded paired bootstrap 95% confidence intervals (`n_boot = 5,000`, `seed = 42`), and Cliff's $\delta$ effect sizes.

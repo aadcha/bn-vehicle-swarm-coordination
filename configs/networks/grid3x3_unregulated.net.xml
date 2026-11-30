@@ -1,34 +1,4 @@
 <?xml version="1.0" encoding="UTF-8"?>
-
-<!-- generated on 2026-11-14T20:37:08.419515-08:00 by Eclipse SUMO netconvert 1.28.0
-<netconvertConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/netconvertConfiguration.xsd">
-
-    <input>
-        <node-files value="/var/folders/4x/gtrwnl511qvbkvtpksqmvyc80000gn/T/sumo_unreg_xy3vfjv3/plain.nod.xml"/>
-        <edge-files value="/var/folders/4x/gtrwnl511qvbkvtpksqmvyc80000gn/T/sumo_unreg_xy3vfjv3/plain.edg.xml"/>
-        <connection-files value="/var/folders/4x/gtrwnl511qvbkvtpksqmvyc80000gn/T/sumo_unreg_xy3vfjv3/plain.con.xml"/>
-    </input>
-
-    <output>
-        <output-file value="/Users/kieranpi/Desktop/Projects/Stanford/CS 238/Final Project/configs/networks/grid3x3_unregulated.net.xml"/>
-        <output.street-names value="true"/>
-    </output>
-
-    <building_defaults>
-        <default.junctions.keep-clear value="true"/>
-    </building_defaults>
-
-    <junctions>
-        <no-turnarounds value="true"/>
-    </junctions>
-
-    <report>
-        <no-warnings value="true"/>
-    </report>
-
-</netconvertConfiguration>
--->
-
 <net version="1.20" junctionCornerDetail="5" limitTurnSpeed="5.50" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/net_file.xsd">
 
     <location netOffset="0.00,0.00" convBoundary="0.00,0.00,540.00,540.00" origBoundary="0.00,0.00,540.00,540.00" projParameter="!"/>

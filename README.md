@@ -165,7 +165,7 @@ python -m nextgen.eval.benchmark \
   --suites A,B,C,D --workers 4 --n-boot 5000
 
 # 5. Generate 300-DPI diagnostic figures (and optional Blender Cycles 3D renders)
-python -m nextgen.viz.run_stage7_viz --skip-blender
+python -m nextgen.viz.pipeline --skip-blender
 ```
 
 ---
@@ -181,17 +181,22 @@ python -m nextgen.viz.run_stage7_viz --skip-blender
 │   ├── METHODS.md                # Physics engine, explicit DBN, policy, MEU, & training specification
 │   └── RESULTS.md                # Full empirical record, paired statistics, & failure-mode analysis
 ├── nextgen/
-│   ├── env/                      # 50 Hz 2D physics, zero-shrinkage SAT OBB, road networks, demand, pedestrians
-│   ├── dbn/                      # Unified candidate graph, strict DAG orientation, CPDs/BP, NeuralDBNUpdater
-│   ├── policy/                   # DBNWeavingPolicy, pure-DBN MEU decision layer, EmergentDBNCoordinator
-│   ├── baselines/                # Kinematics-matched Max-Pressure & Fixed signals, NGSIM human IDM, yield
-│   ├── realworld/                # Verified municipal corridor loaders & NGSIM empirical calibration
-│   ├── data/                     # Disjoint train/val/zero-shot split registry & episode dataset generator
-│   ├── train/                    # TBPTT NeuralDBNUpdater trainer & DAgger + MAPPO policy trainer
-│   ├── eval/                     # Zero-shot benchmark suites (A/B/C/D), causal ablations, & paired statistics
-│   └── viz/                      # 300-DPI diagnostics & Blender Cycles trace-bound 3D cinema pipeline
+│   ├── env/                      # 50 Hz physics: simulator, kinematics, geometry, obb, network, grid_builder,
+│   │                             #   sumo_loader, demand, pedestrians, crosswalk, ped_demand
+│   ├── dbn/                      # Explicit DBN: graph, dag, features, kinematics, cpd, neural_updater
+│   ├── policy/                   # Control: weaving_policy, meu, coordinator
+│   ├── baselines/                # Baselines: idm, signals (Max-Pressure/Fixed), unsignalized
+│   ├── realworld/                # Real-world loaders: municipal corridors & NGSIM calibration
+│   ├── data/                     # Disjoint splits registry & episode dataset generator
+│   ├── train/                    # Training: train_dbn, train_policy, teacher, rewards, common
+│   ├── eval/                     # Benchmarks: benchmark, runner, suites, worker, metrics, calibration,
+│   │                             #   reporting, statistics
+│   └── viz/                      # Figures & 3D cinema: pipeline, diagnostics_2d, phase2_zeroshot,
+│                                 #   blender_bridge, blender_render, city_scene, camera_solver,
+│                                 #   clip_renderer, hud_compositor, manifest, track_resample,
+│                                 #   render_realworld_cinema
 └── tests/
-    └── nextgen/                  # Unit, physics, invariance, calibration, policy, benchmark, & viz tests
+    └── nextgen/                  # Unit, physics, pedestrians, graph, DBN, policy, training, eval, & viz tests
 ```
 
 ---
