@@ -1,19 +1,28 @@
+# Python & environments
 .venv/
+venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
-.DS_Store
-.pytest_cache/
-.mplconfig/
-outputs/
-outputs/realworld/
-data/realworld/
-models/
 build/
 dist/
-error_report_*.json
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.mplconfig/
+
+# OS & editor clutter
+.DS_Store
 *.tmp
-!configs/networks/*
-!configs/scenarios/*
-!scripts/*
-!examples/validation/*
+*.log
+error_report_*.json
+
+# Generated outputs, datasets, checkpoints, & heavy media
+outputs/
+data/realworld/
+models/
+*.pt
+*.pth
+*.ckpt
+*.mp4
+*.blend

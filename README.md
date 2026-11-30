@@ -1,186 +1,210 @@
-# City-Scale Neurally Updated Dynamic Bayesian Networks for Regulated & Signal-Free Autonomous Vehicle Swarm Coordination (`v0.3.0`)
+# Emergent Dynamic Bayesian Network Coordination for Signal-Free Autonomous Vehicle Swarms
 
-[![Tests](https://img.shields.io/badge/pytest-v0.3.0%20verified-success)](tests/)
-[![Simulator](https://img.shields.io/badge/SUMO-libsumo%20%2F%20traci-blue)](swarm/env/sumo_adapter.py)
-[![Schema](https://img.shields.io/badge/Schema-v3%20%7C%20v0.3.0-purple)](swarm/contracts.py)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.x-ee4c2c.svg)](pyproject.toml)
+[![Release](https://img.shields.io/badge/release-v2.2.0-brightgreen.svg)](nextgen/__init__.py)
 
-A research-grade framework for **multi-city, multi-regime autonomous vehicle (AV) swarm coordination under partial observability** in [Eclipse SUMO](https://eclipse.dev/sumo/)—spanning **regulated traffic signals** and **100% signal-free (`unregulated`) continuous 2D intersection weaving**. At every $0.5\text{ s}$ decision tick (`2 Hz`), a **Heterogeneous Spatio-Temporal Graph Transformer (`STGraphTransformerDBN`, `SCHEMA_VERSION = 3`)** amortizes directed causal structure updates, Generalized Causal Noisy-OR conditional probability distributions (CPDs), and continuous 2D conflict-cell weaving offsets over filtered kinematic, turn-intent, and pedestrian crosswalk beliefs—generalizing zero-shot across **four real-world OpenStreetMap urban districts** (**Downtown Palo Alto**, **SF Financial District / Market St**, **Cambridge Harvard Square**, and **Manhattan Greenwich Village**) across **three empirically grounded traffic regimes** (`pure_av_no_peds`, `pure_av_with_peds`, `mixed_human_av_peds`) without simulator ground-truth leakage.
+A research framework for **pure emergent, signal-free autonomous vehicle (AV) swarm coordination** across multi-intersection urban networks and crosswalk pedestrians—with **zero traffic lights, zero centralized slot reservations, zero analytical safety shields, and zero runtime belief overrides**.
 
-![Blender 4.5 LTS Apple M5 Max Metal Cycles — SF Financial District Signal-Free Weaving](examples/validation/blender_sf_fidi_chase_weave.png)
+At each `10 Hz` (`0.10 s`) control tick, a compact **Neural Dynamic Bayesian Network Updater (`NeuralDBNUpdater`, `155K` params)** infers directed causal conflict graphs, temporal Markov edge persistence, and factorized conditional probability distributions (CPDs) over discrete agent intent, arrival-time shifts, and Generalized Noisy-OR yield posteriors for both vehicles and crosswalk pedestrians. Exact topological belief propagation feeds a decentralized continuous weaving policy (**`DBNWeavingPolicy`, `109K` params**) trained strictly on small procedural grids via iterative DAgger + MAPPO—generalizing **zero-shot** to unseen 9- and 16-intersection city grids and lightless crosswalks inside a pure-NumPy **50 Hz unshrunk-OBB physics engine**.
 
-*Headless Blender 4.5 LTS Cycles Metal GPU showcase (`1920×1080`, `60 fps` $C^2$-continuous trajectory spline export with exact `0.00000000 m` knot error) on Zero-Shot OpenStreetMap **San Francisco Financial District** (`sf_fidi_unregulated_weave`, `seed=3000`): `STGraphTransformerDBN` negotiates 100% signal-free (`0` traffic lights, `0` stop signs) 2D swept-polygon `ConflictCellSpec` weaving across angled downtown intersections.*
+![Split-Screen Adaptive Max-Pressure Signals vs Lightless Neural-DBN Pure Weaving](assets/hero_split_maxpressure_vs_dbn.png)
 
-![Blender 4.5 LTS Apple M5 Max Metal Cycles — Cambridge Harvard Square Wet-Rain Pedestrian Yielding](examples/validation/blender_cambridge_wet_rain_peds.png)
-
-*Wet-rain (`grip_mu = 0.62`) mixed human+AV+jaywalker coordination in **Cambridge Harvard Square** (`cambridge_harvard_mixed_rain`, `seed=3000`), showing active crosswalk pedestrian yielding, specular wet-asphalt reflections, and extruded OpenStreetMap 3D buildings.*
+*Unscripted zero-shot comparison on an unseen 3×3 high-density asymmetric grid (`seed=5010`, `1.20 veh/s`, identical SHA-256 arrival cohort). **Left**: Kinematics-matched Adaptive Max-Pressure signals queue vehicles at red lights (`50.2 s` delay, `2.8%` nonstop, `0` collisions). **Right**: Standalone **`neural_dbn_pure`** weaves continuously across signal-free intersections using live DBN conflict arcs (`9.3 s` delay, `55.7%` nonstop, `0` collisions, `+1.068 m` min unshrunk OBB clearance).*
 
 ---
 
-## Documentation & Release Artifacts
+## Visual Highlights
 
-- **[Mathematical & Algorithmic Specification (`docs/METHODS.md`)](docs/METHODS.md)**: POMDP Boundary Locks A/B/C, Joseph-form OOSM Kalman + $\mathrm{Cat}(K_c)$ turn + crosswalk pedestrian belief filtering, heterogeneous `STGraphTransformerDBN` (`28D/16D/24D/8D`), Generalized Causal Noisy-OR CPDs, continuous weaving offset/clearance heads, division-free prefix-suffix LBP, 2D `ConflictCellSpec` weaving + friction-scaled CBF safety shield, and non-parametric statistical protocol.
-- **[Empirical Grounding & Physical Constants (`docs/EMPIRICAL_GROUNDING.md`)](docs/EMPIRICAL_GROUNDING.md)**: Literature-grounded kinematics, vehicle hulls/wheelbases, NGSIM/HighD/inD human `Krauss` distributions, HCM 7th Ed / MUTCD pedestrian crosswalk speeds & gap acceptance, AASHTO wet/snow `grip_mu` friction scaling, curb delivery durations, and Gilbert-Elliott urban-canyon V2X dropout bursts.
-- **[Complete Empirical Record & Honest Limitations (`docs/RESULTS.md`)](docs/RESULTS.md)**: Full un-cherry-picked tables across **2,400 closed-loop v0.3.0 episode records** on `TEST_SEEDS = 3000..3014` (`1,410` main + `420` cross-mode weaving vs. signals + `450` ablations + `120` XL scaling, **`0` teleports**), **4 held-out multi-city & Zero-Shot OOD predictive splits**, CPU latency scaling (`N = 16..256`), and transparent safety–throughput Pareto / failure-mode analysis.
-- **[Deferred Roadmap (`docs/FUTURE_ITERATIONS.md`)](docs/FUTURE_ITERATIONS.md)**: Architectural specification for deferred Continual Learning, Online Self-Play, and steep-grade `10 Hz` `CBF-QP` longitudinal tracking.
-
----
-
-## Three Complementary 3D Engines (`swarm/viz/`)
-
-1. **Live Interactive 3D "God-Mode" Web Sandbox (`python -m swarm live`, [`swarm/viz/live_server.py`](swarm/viz/live_server.py))**:
-   - Pure-stdlib `asyncio` HTTP + RFC-6455 WebSocket server streaming live $0.5\text{ s}$ SUMO + Neural DBN steps to a `60–120 Hz` cubic-Hermite interpolated WebGL2 city engine (`0` external CDN requests).
-   - Mutate the live city on the fly: toggle **Regulated Signals vs. Signal-Free Pure Weaving**, switch **Traffic Regimes** (`pure_av_no_peds`, `pure_av_with_peds`, `mixed_human_av_peds`) & live AV/Pedestrian/Jaywalk sliders, click any 3D street lane to place/clear **Roadblocks**, park **Curb Delivery Vans**, or dispatch **Emergency Vehicles**, toggle **Wet Rain (`grip_mu`)** & **V2X Dropout**, trigger **Rush Waves**, and hot-swap across **12 policies** and **6 urban networks**.
-2. **Photorealistic Headless Blender Cycles Metal Renderer (`python -m swarm render-blender`, [`swarm/viz/blender_render.py`](swarm/viz/blender_render.py))**:
-   - Resamples recorded SUMO trajectories to `60 fps` $C^2$-continuous splines (`max_pos_err = 0.00000000 m`) with 1:1 collider dimensions (`length_m`, `width_m`, `wheelbase_m`), Ackermann front-wheel steering, wheel spin, damped suspension pitch/roll, walking pedestrian stride animation, Nishita physical sky, procedural PBR asphalt/wet-rain puddles/zebra crosswalks/extruded OSM buildings, and renders 1080p MP4s + hero stills on Apple Silicon Metal GPU.
-3. **Self-Contained Offline WebGL2 Split-Screen HTML Replays (`python -m swarm demo` / `render-3d`, [`swarm/viz/viewer_3d.py`](swarm/viz/viewer_3d.py))**:
-   - Compiles single or synchronized dual-policy trajectories into standalone Gzip+Base64 `soa_v2` HTML files (`5.5–7.3 MB`, `0` external URLs, `1,080` frames each):
-     - `outputs/replays/palo_alto_unregulated_weave_neural_vs_fcfs_seed3000.html` (`6.70 MB`)
-     - `outputs/replays/sf_fidi_unregulated_weave_neural_vs_unsignalized_seed3000.html` (`5.52 MB`)
-     - `outputs/replays/sf_fidi_mixed_canyon_events_neural_vs_maxpressure_seed3000.html` (`7.22 MB`)
-     - `outputs/replays/cambridge_harvard_mixed_rain_neural_vs_maxpressure_seed3000.html` (`7.28 MB`)
+| Multi-Intersection Corridor Weaving (Unseen 3×3 High-Density) | Lightless Crosswalk Pedestrians (Unseen 3×3, Learned Ped Roots) |
+| :---: | :---: |
+| ![Multi-Intersection Corridor Weaving](assets/hero_corridor_weave.png) | ![Lightless Crosswalk Pedestrians](assets/hero_pedestrian_crosswalk.png) |
+| *Cyan arcs visualize live directed DBN conflict dependencies ($\omega_{j\to i}^t$) across adjacent intersections (`0` collisions, `0.00000000 m` spline knot error).* | *Orange arcs visualize learned pedestrian-to-vehicle DBN root edges (`EDGE_TYPE_PEDESTRIAN`) yielding seamlessly to crossing pedestrians with zero traffic lights.* |
 
 ---
 
-## System Architecture
+## Architecture Overview
 
-The runtime pipeline enforces three test-locked invariants: **Boundary Lock A** (degree-agnostic corridors & turn simplices), **Boundary Lock B** (`model.eval()` hard-DAG validation + 4-head L-BFGS-B temperature calibration on disjoint `VAL_SEEDS`), and **Boundary Lock C** (static AST POMDP observation firewall + zero `setSpeed`/reroute/V2X overrides on human vehicles).
+Full mathematical specifications, CPD factorizations, and training objectives are detailed in **[`docs/METHODS.md`](docs/METHODS.md)**.
 
 ```mermaid
 flowchart LR
-    subgraph SIM["Eclipse SUMO Multi-Regime Physics (Δt = 0.5 s)"]
-        SUMO["6 AV IDM + 3 Human Krauss + Pedestrians + Grip μ_t"]
-        OBS["ObservationChannel: Noisy Radar + Crosswalk Sensors + Lossy V2X"]
-        SUMO --> OBS
+    subgraph ENV["50 Hz 2D Physics Engine (nextgen/env/)"]
+        PHYS["Curvilinear-Bicycle Kinematics<br/>dt_phys = 0.02 s · Zero Hidden Overrides"]
+        COLL["Zero-Shrinkage SAT OBB &<br/>Continuous Substep Collision Audit"]
+        V2X["Causal V2V / Crosswalk V2X<br/>R_comm = 90 m Horizon"]
+        PHYS --> COLL
+        PHYS --> V2X
     end
 
-    subgraph BEL["POMDP Belief Filtering (Boundary Lock C)"]
-        KF["CityBeliefTracker: Joseph-Form OOSM Kalman + Cat(K_c) Turn + CrosswalkBelief"]
-        OBS -->|"ObservationBatch"| KF
+    subgraph DBN["Explicit Intersection DBN (nextgen/dbn/)"]
+        GRAPH["Unified Candidate Graph<br/>CONFLICT · FOLLOW · PEDESTRIAN"]
+        UPD["NeuralDBNUpdater (155K params)<br/>Ego GRU + 2-Layer Edge-Aware GAT"]
+        DAG["Priority-Oriented DAG G_t<br/>Markov Edge Persistence ω_t"]
+        BP["Exact Topological Belief Propagation<br/>b(A_i^t), b(T_i^t), Noisy-OR P(Y_i^t)"]
+        V2X --> GRAPH --> UPD --> DAG --> BP
     end
 
-    subgraph DBN["Heterogeneous Spatio-Temporal Graph Transformer DBN (v3)"]
-        CAND["O(N_t) CandidateGraph (K_cand = 20, 2D ConflictCell Features)"]
-        GT["STGraphTransformerDBN: 28D/16D/24D/8D + Decay-GRU + Weaving/Clearance Heads"]
-        PGM["Markov Edge Prior + Causal Noisy-OR CPDs + Precedence DAG (K_max = 6)"]
-        LBP["3-Sweep Division-Free Multiplicative LBP + 4-Head L-BFGS-B T_cal"]
-        KF -->|"SwarmBeliefState"| CAND --> GT --> PGM --> LBP
+    subgraph POL["Decentralized Weaving Control (nextgen/policy/)"]
+        PURE["DBNWeavingPolicy (109K params)<br/>Edge-Type-Separated Pooling<br/>Primary: neural_dbn_pure"]
+        MEU["Optional Pure-DBN MEU<br/>Secondary: neural_dbn_meu"]
+        BP --> PURE
+        PURE -.->|"Optional"| MEU
     end
 
-    subgraph CTRL["Factored Regulated & Signal-Free Swarm Coordinator"]
-        MS["5-Iter Damped Max-Sum + Continuous Weaving Offset Negotiation"]
-        DAG["PriorityDAGScheduler: Conflict-Free TLS or 2D ConflictCell Reservations"]
-        ACT["Eco-Glide + Emergency Preemption + Public Route Costs + VoI V2X + 2D CBF"]
-        LBP -->|"DBNStateSnapshot"| MS --> DAG --> ACT
-    end
-
-    ACT -->|"SwarmControlAction (AV-only Speeds, TLS, Public Costs, V2X)"| SUMO
+    PURE -->|"Continuous a_i ∈ [a_min, a_max]"| PHYS
+    MEU -.->|"Refined a_i*"| PHYS
 ```
 
+### Key Design Principles
+
+- **Explicit, Inspectable Dynamic Bayesian Network (`nextgen/dbn/`)**: Every intersection maintains a guaranteed-acyclic priority DAG (`CONFLICT`, `FOLLOW`, and `PEDESTRIAN` root edges) with row-normalized stochastic CPDs over 4 intent modes, 7 arrival-time-shift bins (`[-1.2..+4.5] s`), and Generalized Noisy-OR yield posteriors—running in **`0.47–0.75 ms`/junction-step on CPU**.
+- **Pure Emergent Control (`nextgen/policy/`)**: Standalone **`neural_dbn_pure`** consumes only ego kinematics, static route-curvature lookahead, and DBN parent posteriors via edge-type-separated pooling—with **zero analytical safety shields, zero heuristic stop rules, and zero runtime pedestrian belief overwrites**. Optional **`neural_dbn_meu`** (`lambda_coll=2.0`, `gamma_dev=0.60`) evaluates expected utility strictly over learned DBN posteriors.
+- **Unforgiving 50 Hz Physics & Zero-Leakage Splits (`nextgen/env/`, `nextgen/data/`)**: Exact zero-shrinkage SAT OBB and OBB-circle collision checks with continuous substep refinement (`dt_phys = 0.02 s`), FIFO entry-queue delay accounting, and programmatically enforced topology/geometry/seed disjointness between `train`, `val`, and `zero_shot_test`.
+
 ---
 
-## Headline Empirical Summary (`v0.3.0`, `TEST_SEEDS = 3000..3014`, `0` Teleports)
+## Headline Empirical Results
 
-Trained strictly on In-Distribution (`grid3x3_*`, `cambridge_harvard_*`, `manhattan_village_*`) non-neural rollouts (`TRAIN_SEEDS = 1000..1039`, calibrated on `VAL_SEEDS = 2000..2009`), with `grid4x4_incident`, Downtown `palo_alto_*`, and angled `sf_fidi_*` evaluated **100% Zero-Shot OOD** on `TEST_SEEDS = 3000..3014` (`10,000` paired bootstrap resamples + two-sided Wilcoxon + step-down Holm-Bonferroni; full tables in [`docs/RESULTS.md`](docs/RESULTS.md)):
+All metrics below are verified directly against the frozen v2.2 benchmark (`max_time_s = 420.0 s`, 100% SHA-256 arrival-cohort parity, zero dropped seeds, exact two-sided Wilcoxon + Holm-Bonferroni + 5,000-resample paired bootstrap 95% CIs). Complete per-scenario, per-city, and calibration tables appear in **[`docs/RESULTS.md`](docs/RESULTS.md)**.
 
-### 1. Pure-AV Regulated & Signal-Free Weaving Highlights (`sota_local`, `3.60M` Params)
+### 1. Zero-Shot Unseen Multi-Intersection City Grids (`n = 30` Episodes, `2,715` Vehicles)
 
-| Scenario *(Mode & Distribution)* | `neural_dbn` *(Ours)* | `online_bic_dbn` | `fcfs_reservation` | `actuated_signal` / `unsignalized` | `max_pressure_signal` | Key Paired Outcome (`n = 15` Seeds) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`grid3x3_nominal`** *(Regulated, ID)* | **`42.43 s`** (`13.6 cs`) | `66.30 s` | `53.17 s` | `65.86 s` (`543.5 cs`) | `41.23 s` (`ns`) | **`-36.0%` vs BIC, `-35.6%` vs Actuated (`-97.5%` spillback), `-20.2%` vs FCFS (`***`, `15/0/0`)**; ties Max-Pressure (`ns`). |
-| **`grid3x3_noisy_dropout`** *(Regulated, ID Stress)* | **`91.47 s`** (`67.2 cs`) | `228.15 s` | `123.31 s` | `114.01 s` (`1,348.3 cs`) | **`78.01 s`** | **`-59.9%` vs BIC, `-25.8%` vs FCFS, `-19.8%` vs Actuated (`-95.0%` spillback, `***`, `15/0/0`)**; trails passive Max-Pressure (`+13.5 s`). |
-| **`grid4x4_incident`** *(Regulated, Zero-Shot OOD)* | **`95.25 s`** (`89.1 cs`) | `230.38 s` | `121.39 s` | `126.53 s` (`2,153.2 cs`) | **`83.56 s`** | **`-58.7%` vs BIC, `-24.7%` vs Actuated (`-95.9%` spillback), `-21.5%` vs FCFS (`***`, `15/0/0`)**; trails passive Max-Pressure (`+11.7 s`). |
-| **`sf_fidi_unregulated_weave`** *(Signal-Free, Zero-Shot OOD)* | **`130.91 s`** (`47.0` coll) | `139.24 s` | `129.24 s` (`ns`, `67.5` coll) | `18.13 s` (**`314.1` coll**) | — | **`-6.0%` vs BIC (`*`), `-8.2%` vs Indep (`***`, `15/0/0`), `-27.6%` spillback & `-30.3%` collisions vs FCFS, `-85.0%` collisions vs Unsignalized**. |
-| **`cambridge_harvard_unregulated_peds`** *(Signal-Free + Jaywalk)* | **`221.83 s`** (**`69.8` coll**) | `228.07 s` (`216.1` coll) | `218.14 s` (`257.3` coll) | `11.97 s` (`217.5` coll) | — | **`-2.7%` to `-4.2%` delay vs DBNs (`***`)** while slashing collisions **`-67.7%` vs BIC** and **`-72.9%` vs FCFS**. |
+Models trained **exclusively** on synthetic 1–2 lane `1×1`, `2×2`, and `2×3` grids evaluated strictly zero-shot on unseen 9-intersection (`3×3`) and 16-intersection (`4×4`) cities:
 
-![Multi-City & 3-Regime Swarm Coordination Overview](examples/validation/fig1_scenario_delay_spillback.png)
+| Scenario (`n = 10` Seeds Each) | Method | Coll Pairs (0-Col Eps) | Min OBB Clr (m) | Mean Delay (s) | P95 Delay (s) | Nonstop | Throughput (veh/h) | Delay vs Arm |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`unseen_grid3x3_asym`** *(9 junctions, `0.80 veh/s`)* | **`neural_dbn_pure`** *(Primary)* | **0 (10/10)** | **+0.483** | **5.45** | **12.42** | **81.4%** | **1,673.2** | Reference |
+| | `neural_dbn_meu` *(Secondary)* | **0 (10/10)** | +0.118 | **3.47** | **9.36** | **85.3%** | **1,722.2** | `-36.3%` vs pure |
+| | `signal_matched_maxpressure` | 0 (10/10) | +1.077 | 33.68 | 68.99 | 16.2% | 1,279.4 | **`-83.8%`** (`p=0.0176`) |
+| | `unsignalized_yield` | 0 (10/10) | +1.363 | 51.74 | 89.15 | 0.0% | 1,117.5 | **`-89.5%`** (`p=0.0176`) |
+| | `signal_matched_fixed` | 0 (10/10) | +0.692 | 86.33 | 162.25 | 4.0% | 841.3 | **`-93.7%`** (`p=0.0176`) |
+| | `signal_human_realistic` | 0 (10/10) | +0.479 | 115.24 | 208.48 | 2.1% | 698.8 | **`-95.3%`** (`p=0.0176`) |
+| **`unseen_grid3x3_asym_high_density`** *(Stress, `1.20 veh/s`)* | **`neural_dbn_pure`** *(Primary)* | **1 (9/10)** | -1.850 | **11.02** | **25.73** | **52.3%** | **2,481.2** | Reference |
+| | `neural_dbn_meu` *(Secondary)* | 3 (8/10) | -0.078 | **6.66** | **16.26** | **66.8%** | **2,609.5** | `-39.5%` vs pure |
+| | `signal_matched_maxpressure` | 0 (10/10) | +0.575 | 47.09 | 91.09 | 8.8% | 1,728.4 | **`-76.6%`** (`p=0.0176`) |
+| | `signal_human_realistic` | 0 (10/10) | +0.431 | 145.80 | 263.56 | 1.5% | 939.1 | **`-92.4%`** (`p=0.0176`) |
+| **`unseen_grid4x4_city`** *(16 junctions, `1.00 veh/s`)* | **`neural_dbn_pure`** *(Primary)* | **0 (10/10)** | **+0.947** | **6.79** | **14.78** | **76.9%** | **1,836.8** | Reference |
+| | `neural_dbn_meu` *(Secondary)* | **0 (10/10)** | +0.334 | **4.10** | **9.85** | **85.8%** | **1,895.5** | `-39.7%` vs pure |
+| | `signal_matched_maxpressure` | 0 (10/10) | +1.043 | 37.24 | 73.20 | 12.0% | 1,447.8 | **`-81.8%`** (`p=0.0176`) |
+| | `signal_human_realistic` | 0 (10/10) | +0.467 | 140.26 | 251.04 | 1.9% | 755.4 | **`-95.2%`** (`p=0.0176`) |
 
-### 2. Matched-City-Seed Cross-Mode Weaving vs. Signals (`420` Episodes, `cohort_parity_verified = True`)
+- **Pooled across all 30 zero-shot grid episodes**: Standalone `neural_dbn_pure` achieves **29/30 zero-collision episodes** (`20/20` on nominal `3×3` and `4×4` cities, `100.0%` completion) while cutting mean delay by **`-80.3%`** vs Max-Pressure, **`-88.0%`** vs Unsignalized Yield, **`-92.1%`** vs Fixed Signals, and **`-94.2%`** vs NGSIM-calibrated Human Signals (all `p_Holm = 1.68e-08`, Cliff's $\delta = -1.000$).
 
-- **Irregular Historic Cambridge (`crossmode_cambridge_harvard`)**: 100% signal-free `neural_dbn_unregulated` (`237.99 s`) **significantly beats** `neural_dbn_regulated` (`249.93 s`) by **`-11.94 s` (`-4.78%`, $p_{\text{Holm}} = 0.00171$ `**`, `13/0/2`)** and cuts spillback by **`-18.5%`**.
-- **Zero-Shot OOD Palo Alto (`crossmode_palo_alto`) & SF FiDi (`crossmode_sf_fidi`)**: Signal-free weaving boosts non-stop junction traversal (`63.5% → 68.0%` on Palo Alto, statistical delay tie `-0.82 s ns`, `-99.3%` collisions vs unsignalized `2.53` vs `347.0`; `65.4% → 73.4%` on SF FiDi, `-82.5%` collisions vs regulated DBN `11.60` vs `66.20`), whereas on high-volume orthogonal **`crossmode_grid3x3`**, regulated phase-platooning (`69.97 s`) beats single-slot 2D weaving (`220.81 s`).
+![Upstream Weaving Spacetime Comparison](assets/fig1_upstream_weaving_spacetime.png)
 
-![Matched-City-Seed Cross-Mode Weaving vs Signals](examples/validation/fig6_crossmode_weaving_vs_signals.png)
+### 2. Causal DBN Ablations (Pooled `n = 30` Unseen Grid Episodes)
 
-### 3. Predictive Calibration, Compute Scaling (`N = 16..256`), & Honest Safety–Throughput Frontier
+Corrupting the DBN structure or learned CPDs at test time on the exact same frozen policy causes immediate safety collapse, proving the DBN causally governs coordination:
 
-- **GPU Checkpoints & Predictive Generalization**: `sota_local` (`3.60M` params, `NVIDIA L4`, `mean_roc_auc = 0.9697`) and `sota_cloud_xl` (`26.51M` params, `NVIDIA A100-80GB`, `mean_roc_auc = 0.9714`) achieve **`0.920–0.965` causal edge ROC-AUC**, **`0.958–0.991` posterior delay ROC-AUC**, and **`0.36–0.58 s` continuous weaving arrival-offset MAE** across ID and Zero-Shot OOD cities.
-- **Sublinear Real-Time CPU Scaling**: `neural_dbn` (`sota_local`) scales sublinearly at **`~O(N^0.61)`**, executing in **`24.58 ms` median (`26.83 ms` P95) at `N = 256` vehicles** on a single CPU thread (well inside the `50 ms` `2 Hz` real-time budget), whereas `online_bic_dbn` (`81.07 ms`, `~O(N^1.44)`) and `unconstrained_bic` (`174.33 ms`, `~O(N^1.81)`) violate real-time constraints.
+| Variant | Total Colliding Pairs (`30` Eps) | Zero-Collision Episodes | Mean Delay (s) |
+| :--- | :---: | :---: | :---: |
+| **`neural_dbn_pure`** *(Full DBN)* | **1** | **29 / 30** | **7.75** |
+| `ablation_empty_edges` ($E_t = \emptyset$) | **1,131** | 0 / 30 | 2.37 |
+| `ablation_shuffled_parents` *(Permuted Parents)* | **484** | 0 / 30 | 5.43 |
+| `ablation_uniform_cpd` *(Uniform CPDs, Pure)* | **162** | 7 / 30 | 8.37 |
+| `neural_dbn_meu` *(Full DBN + MEU)* | **3** | **28 / 30** | **4.74** |
+| `ablation_uniform_cpd_meu` *(Uniform CPDs + MEU)* | **10** | 22 / 30 | 6.89 (`+45.2%`) |
 
-![CPU Runtime Latency Scaling](examples/validation/fig5_latency_scaling_loglog.png)
+![Explicit DBN Structure and Posteriors](assets/fig2_dbn_structure_and_posteriors.png)
+
+### 3. Zero-Shot Lightless Crosswalk Pedestrians (`unseen_grid3x3_asym`, `n = 10` Seeds)
+
+| Policy | Veh / Ped Coll (0-Col Eps) | Veh Delay (s) | Veh Nonstop | Ped Wait (s) | Ped P95 (s) | Veh / Ped Comp |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`neural_dbn_pure`** *(Primary)* | **2 / 4 (5/10)** | **8.00** | **61.6%** | **0.72** | **1.80** | **100.0% / 100.0%** |
+| `neural_dbn_meu` *(Secondary)* | 16 / **0** (4/10) | 57.56 | 54.3% | 9.29 | 1.04 | 85.2% / 97.7% |
+| `signal_matched_maxpressure_ped` | **0 / 0 (10/10)** | 88.84 | 9.1% | 19.94 | 84.41 | 86.7% / 97.8% |
+| `signal_matched_fixed_ped` | **0 / 0 (10/10)** | 97.75 | 2.8% | 15.20 | 70.21 | 97.6% / 99.2% |
+| `signal_human_realistic_ped` | **0 / 0 (10/10)** | 114.82 | 1.9% | 12.59 | 38.04 | 100.0% / 100.0% |
+| `ablation_empty_edges` *(Pure)* | **174 / 131 (0/10)** | 2.12 | 100.0% | 0.62 | 1.34 | 100.0% / 100.0% |
+| `ablation_uniform_cpd` *(Pure)* | **19 / 27 (0/10)** | 8.54 | 74.8% | 0.63 | 1.15 | 100.0% / 100.0% |
+
+![Zero-Shot Crosswalk Pedestrian Comparison](assets/fig4_phase2_pedestrian_comparison.png)
+
+### 4. Real-World Municipal Domain Transfer & Honest Limitations
 
 > [!IMPORTANT]
-> **Radical Empirical Honesty & The Safety–Throughput Pareto Frontier (Full Details in [`docs/RESULTS.md` §6](docs/RESULTS.md#6-radical-empirical-honesty-the-safetythroughput-pareto-frontier--physical-failure-modes))**
-> - **Pedestrian & Signal-Free Safety vs. Raw Delay**: Passive controllers (`max_pressure_signal`, `actuated_signal`, `fixed_signal`, `unregulated_unsignalized`) issue **zero longitudinal `setSpeed` overrides and zero active crosswalk/conflict-cell CBF holds**, posting lower raw travel delay on pedestrian/mixed/unregulated cities at the expense of **`53.5–162.9` pedestrian collisions/episode** and **`214.8–347.0` signal-free crashes/episode**. By contrast, `neural_dbn` cuts **pedestrian collisions by `-24.4%` to `-94.2%` across every single pedestrian scenario** (e.g., `9.47` vs `162.87` on Manhattan `-94.2%`; `15.67` vs `158.80` on SF FiDi `-90.1%`; `7.13` vs `53.47` on Palo Alto `-86.7%`).
-> - **Baseline Wins & Steep-Grade Limitation**: We report every baseline win unedited—including `max_pressure_signal` on pure-AV `grid3x3_noisy_dropout`/`grid4x4_incident`, `fixed_route` on symmetric `grid4x4_incident` (`85.07 s` vs `95.25 s`), and elevated low-speed SUMO rear-end step contacts (`4,213.9` vs passive TLS `125–174`) induced by $2\text{ Hz}$ `setSpeed` clamping behind human drivers on hilly `sf_fidi_mixed_canyon_events`.
+> **Honest Zero-Shot Domain-Gap Disclosure (Full Breakdown in [`docs/RESULTS.md`](docs/RESULTS.md#4-suite-c--real-world-municipal-corridors--ngsim-human-driver-comparison))**
+> - **Four Municipal Corridors (`20` Disjoint Windows Total)**: Evaluated strictly zero-shot (trained only on 1–2 lane procedural grids, zero safety shields, zero municipal fine-tuning) across **Salt Lake City (`saltlake2_udot`, 5-lane UDOT ATSPM)**, **Berlin-Adlershof (`berlin_doerpfeldstr`, DLR)**, **Cologne (`cologne8`, TAPAS)**, and **Ingolstadt (`ingolstadt7`, InTAS)**. While protected signals achieve `0/20` collisions at `55.34–136.31 s` pooled mean delay, zero-shot `neural_dbn_pure` (`14.67 s` delay) incurs **`299` colliding pairs (`1/20` clean windows)** and `neural_dbn_meu` (`10.59 s` delay) incurs **`151` pairs (`2/20` clean windows)**—concentrated in 5-lane saturated arterials (`saltlake2_udot`) and `<15 m` compound OSM stub clusters (`ingolstadt7`, min stub `0.2 m`). On moderate 2-lane `cologne8`, collisions drop to `9` (`pure`) and `8` (`meu`, `2/5` clean).
+> - **Pedestrian Tail Safety**: On unseen 9-intersection pedestrian grids, standalone `neural_dbn_pure` slashes vehicle delay (`-91%` to `-93%`) and pedestrian wait (`-94%` to `-96%`) vs signals, but still exhibits `2` vehicle and `4` pedestrian collisions across 10 seeds (`5/10` clean); pure-DBN `neural_dbn_meu` reaches `0` pedestrian collisions at the cost of congestion/gridlock on busy seeds (`57.56 s` delay, `16` vehicle collisions).
 
 ---
 
-## Quickstart & Verified CLI Workflows ([`swarm/cli.py`](swarm/cli.py))
+## Installation
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install --upgrade pip && pip install -e ".[dev]"
+pip install --upgrade pip
+pip install -e ".[dev]"
+```
 
-# 1. Run full verification test suite (AST POMDP firewall, Kalman PSD, DAG acyclicity, LBP, Max-Sum, CBF, 3D & Blender)
-pytest -v
+- Core dependencies (`numpy`, `torch`, `scipy`, `matplotlib`, `pillow`, `sumolib`) install via pure Python wheels with **zero Eclipse SUMO binary requirement**.
+- **Optional 3D Blender Cycles rendering**: Requires [Blender 4.x](https://www.blender.org/) on `PATH` (or via `--blender-bin`) and `ffmpeg` for MP4 encoding.
 
-# 2. Launch real-time interactive 3D WebGL2 God-Mode sandbox connected live to SUMO + Neural DBN
-python -m swarm live \
-  --scenario palo_alto_mixed_events \
-  --policy neural_dbn \
-  --checkpoint models/neural_dbn.pt \
-  --port 8765 \
-  --open-browser
+---
 
-# 3. Open any pre-built offline 3D split-screen WebGL2 replay directly in a browser
-open outputs/replays/palo_alto_unregulated_weave_neural_vs_fcfs_seed3000.html
-open outputs/replays/sf_fidi_unregulated_weave_neural_vs_unsignalized_seed3000.html
+## Quickstart
 
-# 4. Reproduce the complete 6-stage v0.3 evaluation suite (main, crossmode, ablations, scaling, plots, replays)
-python scripts/run_v03_evaluation_suite.py \
-  --checkpoint models/neural_dbn.pt \
-  --workers 8
+```bash
+# 1. Run the full verification test suite (physics, pedestrians, DBN, policy, training, eval, viz)
+pytest
 
-# 5. Export 60 fps C^2 trajectories & render photorealistic Cycles urban weaving stills + MP4 on Apple Metal
-python -m swarm render-blender \
-  --scenario sf_fidi_unregulated_weave \
-  --policy neural_dbn \
-  --checkpoint models/neural_dbn.pt \
-  --seed 3000 \
-  --camera street_chase_weave \
-  --output-dir outputs/blender/sf_fidi_neural_dbn
+# 2. Generate procedural TRAIN/VAL datasets and train NeuralDBNUpdater
+python -m nextgen.train.train_dbn \
+  --epochs 16 --tbptt-steps 24 --lr 0.002 --seed 42
+
+# 3. Train DBNWeavingPolicy via iterative DAgger + closed-loop MAPPO
+python -m nextgen.train.train_policy \
+  --dbn-checkpoint outputs/nextgen/models/dbn_updater_v22.pt \
+  --dagger-rounds 4 --mappo-iters 40 --seed 42
+
+# 4. Run zero-shot unseen city grids, calibration, real-world municipal, & pedestrian benchmarks
+python -m nextgen.eval.benchmark \
+  --suites A,B,C,D --workers 4 --n-boot 5000
+
+# 5. Generate 300-DPI diagnostic figures (and optional Blender Cycles 3D renders)
+python -m nextgen.viz.run_stage7_viz --skip-blender
 ```
 
 ---
 
-## Repository Code Map
+## Repository Layout
 
 ```text
+├── assets/                       # Curated publication renders & 300-DPI diagnostic figures
 ├── configs/
-│   ├── networks/                 # 12 compiled SUMO .net.xml (grid3x3, grid4x4, palo_alto, sf_fidi, cambridge, manhattan + *_unregulated) & OSM 3D footprints
-│   └── scenarios/                # 17 multi-city, 3-regime, regulated & signal-free weaving JSON scenario configs + 4 crossmode cohorts
+│   ├── networks/                 # Minimal grid3x3 .net.xml fixtures for sumolib loader tests
+│   └── realworld/                # Municipal corridor manifests & NGSIM-calibrated human IDM JSON
 ├── docs/
-│   ├── EMPIRICAL_GROUNDING.md    # Literature-backed kinematics, human Krauss, pedestrian HCM/MUTCD, weather, & V2X tables
-│   ├── METHODS.md                # Full mathematical & algorithmic specification matching the v0.3.0 codebase
-│   ├── RESULTS.md                # Complete un-cherry-picked record across 2,400 episode records, 4 OOD splits, & limitations
-│   └── FUTURE_ITERATIONS.md      # Deferred Continual Learning, Online Self-Play, & 10 Hz CBF-QP roadmap
-├── examples/validation/          # Version-controlled <100 KB v0.3 JSON summaries, 300-DPI PNGs, & 1080p Metal Cycles stills
-├── notebooks/
-│   └── train_colab_gpu.ipynb     # Turn-key Google Colab GPU training, 4-head L-BFGS-B calibration, & multi-city OOD eval
-├── scripts/
-│   ├── build_networks.py         # Multi-city regulated & unregulated SUMO network compiler wrapper
-│   ├── render_blender_showcase.py# End-to-end 60 fps Cycles Metal signal-free weaving showcase generator
-│   └── run_v03_evaluation_suite.py # 6-stage deterministic v0.3 evaluation, cross-mode, ablation, scaling, plot, & replay orchestrator
-├── swarm/
-│   ├── cli.py                    # 11-subcommand CLI (build-nets, collect, train, eval-predictive, simulate, evaluate, benchmark, render-3d, demo, live, render-blender)
-│   ├── config.py                 # Frozen v0.3 configs, 3-regime fleets, MODEL_PRESETS, & disjoint seed locks
-│   ├── contracts.py              # SCHEMA_VERSION = 3 cross-slice schemas, 28D/16D/24D/8D registries, & POMDP firewall
-│   ├── logging_utils.py          # Typed SwarmError hierarchy, numerical/PSD/simplex/DAG invariant guards
-│   ├── env/                      # SUMO libsumo/traci adapter (+ LiveGodModeAdapterProtocol), 2D ConflictCellSpec/CrosswalkSpec, ObservationChannel, CityBeliefTracker
-│   ├── dbn/                      # CandidateGraph, 28D/16D/24D/8D features, STGraphTransformerDBN, Causal Noisy-OR CPDs, weaving heads, LBP, 4-head L-BFGS-B calibration
-│   ├── control/                  # Damped Max-Sum, PriorityDAGScheduler, MaxPressureController, EcoGlide, Public Routing, VoI V2X, & 2D CBF Safety Shield
-│   ├── pipelines/                # Multi-city rollout collector, offline causal labeler, TBPTT trainer, evaluator, non-parametric stats, & CPU benchmark
-│   └── viz/                      # Live WebGL2 God-Mode server, offline split-screen 3D SoA viewer, 300-DPI journal plots, & 60 fps Blender Cycles Metal pipeline
-└── tests/                        # Comprehensive unit, integration, AST firewall, live server, & Blender showcase test suite
+│   ├── METHODS.md                # Physics engine, explicit DBN, policy, MEU, & training specification
+│   └── RESULTS.md                # Full empirical record, paired statistics, & failure-mode analysis
+├── nextgen/
+│   ├── env/                      # 50 Hz 2D physics, zero-shrinkage SAT OBB, road networks, demand, pedestrians
+│   ├── dbn/                      # Unified candidate graph, strict DAG orientation, CPDs/BP, NeuralDBNUpdater
+│   ├── policy/                   # DBNWeavingPolicy, pure-DBN MEU decision layer, EmergentDBNCoordinator
+│   ├── baselines/                # Kinematics-matched Max-Pressure & Fixed signals, NGSIM human IDM, yield
+│   ├── realworld/                # Verified municipal corridor loaders & NGSIM empirical calibration
+│   ├── data/                     # Disjoint train/val/zero-shot split registry & episode dataset generator
+│   ├── train/                    # TBPTT NeuralDBNUpdater trainer & DAgger + MAPPO policy trainer
+│   ├── eval/                     # Zero-shot benchmark suites (A/B/C/D), causal ablations, & paired statistics
+│   └── viz/                      # 300-DPI diagnostics & Blender Cycles trace-bound 3D cinema pipeline
+└── tests/
+    └── nextgen/                  # Unit, physics, invariance, calibration, policy, benchmark, & viz tests
+```
+
+---
+
+## Citation
+
+If you use this codebase or benchmark in your research, please cite:
+
+```bibtex
+@misc{emergent_dbn_swarm_2026,
+  title  = {Emergent Dynamic Bayesian Network Coordination for Signal-Free Autonomous Vehicle Swarms},
+  author = {Stanford CS 238 Project Contributors},
+  year   = {2026},
+  note   = {Version 2.2.0}
+}
 ```

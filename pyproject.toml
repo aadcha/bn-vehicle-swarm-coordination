@@ -3,22 +3,18 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "bn-vehicle-swarm-coordination"
-version = "0.3.0"
-description = "City-scale autonomous vehicle swarm coordination via neurally updated Dynamic Bayesian Networks in SUMO"
+name = "emergent-dbn-swarm"
+version = "2.2.0"
+description = "Emergent Dynamic Bayesian Network coordination for signal-free autonomous vehicle swarms"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "eclipse-sumo==1.28.0",
-    "sumo-data==1.28.0",
-    "libsumo==1.28.0",
-    "traci==1.28.0",
-    "sumolib==1.28.0",
-    "torch==2.15.0",
-    "scipy==1.18.1",
     "numpy>=2.0,<3",
+    "torch>=2.1",
+    "scipy>=1.11",
     "matplotlib>=3.8,<4",
     "pillow>=10",
+    "sumolib>=1.20",
 ]
 
 [project.optional-dependencies]
@@ -27,17 +23,13 @@ dev = [
 ]
 
 [project.scripts]
-swarm = "swarm.cli:main"
+nextgen-train-dbn = "nextgen.train.train_dbn:main"
+nextgen-train-policy = "nextgen.train.train_policy:main"
+nextgen-benchmark = "nextgen.eval.benchmark:main"
 
 [tool.setuptools.packages.find]
-include = ["swarm*", "nextgen*"]
-
-[tool.setuptools.package-data]
-swarm = [
-    "viz/templates/*",
-    "viz/assets/*",
-]
+include = ["nextgen*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests/nextgen"]
 addopts = "-ra"

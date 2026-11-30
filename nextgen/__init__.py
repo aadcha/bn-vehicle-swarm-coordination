@@ -1,3 +1,3 @@
-"""Next-generation emergent Dynamic Bayesian Network vehicle swarm coordination."""
+"""Emergent Dynamic Bayesian Network coordination for signal-free autonomous vehicle swarms."""
 
-__version__ = "1.0.0-nextgen"
+__version__ = "2.2.0"
