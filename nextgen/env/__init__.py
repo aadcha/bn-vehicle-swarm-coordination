@@ -1,4 +1,6 @@
-"""Pure 2D continuous traffic physics engine, geometry, road networks, and unbiased demand."""
+"""2D continuous traffic physics engine, geometry, road networks, pedestrians, and demand."""
+
+from __future__ import annotations
 
 from nextgen.env.demand import (
     DemandCohort,
@@ -9,13 +11,16 @@ from nextgen.env.demand import (
     verify_cohort_parity,
 )
 from nextgen.env.geometry import (
+    GRAVITY_MPS2,
     ConflictType,
     ConflictZone,
     PolylinePath,
     check_all_pairs_obb,
     compute_movement_conflict_zone,
+    compute_polyline_vcap_profile,
     continuous_substep_obb_min_distance,
     cubic_bezier_polyline,
+    jerk_stopping_distance,
     obb_corners,
     obb_signed_distance,
     wrap_angle,
@@ -23,7 +28,6 @@ from nextgen.env.geometry import (
 from nextgen.env.network import (
     ApproachLane,
     Crosswalk,
-    GRAVITY_MPS2,
     Junction,
     Movement,
     RoadNetwork,
@@ -37,8 +41,6 @@ from nextgen.env.network import (
     validate_signal_plan,
 )
 from nextgen.env.pedestrians import (
-    CrosswalkConflict,
-    CrosswalkConflictTable,
     DEFAULT_CROSSWALK_LAT_BAND_M,
     DEFAULT_PED_CURB_APPROACH_S,
     DEFAULT_PED_CURB_WAIT_S,
@@ -48,15 +50,17 @@ from nextgen.env.pedestrians import (
     DEFAULT_PED_SPEED_MEAN_MPS,
     DEFAULT_PED_SPEED_MIN_MPS,
     DEFAULT_PED_SPEED_STD_MPS,
-    PedMode,
-    PedStateName,
+    VALID_PED_MODES,
+    CrosswalkConflict,
+    CrosswalkConflictTable,
     PedestrianCohort,
     PedestrianCollisionEvent,
     PedestrianManager,
     PedestrianSpec,
     PedestrianTripRecord,
     PedestrianV2XState,
-    VALID_PED_MODES,
+    PedMode,
+    PedStateName,
     build_crosswalk_conflict_table,
     check_all_veh_ped_obb_circle,
     compute_crosswalk_movement_conflict,
@@ -73,6 +77,7 @@ from nextgen.env.simulator import (
     SignalMode,
     StepResult,
     TrafficSimulator,
+    UpcomingJunctionRef,
     VehicleTripRecord,
     VehicleV2VState,
 )
@@ -116,6 +121,7 @@ __all__ = [
     "StepResult",
     "TrafficSimulator",
     "TurnClass",
+    "UpcomingJunctionRef",
     "VALID_PED_MODES",
     "VehicleSpec",
     "VehicleTripRecord",
@@ -128,12 +134,14 @@ __all__ = [
     "compute_crosswalk_movement_conflict",
     "compute_movement_conflict_zone",
     "compute_ped_cohort_sha256",
+    "compute_polyline_vcap_profile",
     "continuous_substep_obb_circle_min_distance",
     "continuous_substep_obb_min_distance",
     "cubic_bezier_polyline",
     "generate_pedestrian_demand",
     "generate_random_demand",
     "get_crosswalk_conflict_table",
+    "jerk_stopping_distance",
     "load_sumo_network",
     "make_custom_demand",
     "make_custom_pedestrian_demand",

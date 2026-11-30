@@ -1,7 +1,4 @@
-"""Unbiased randomized O-D demand generator and SHA-256 cohort parity verification (I-R1).
-
-Pure NumPy + Python stdlib; zero legacy swarm imports.
-"""
+"""Unbiased randomized O-D demand generator and SHA-256 cohort parity verification."""
 
 from __future__ import annotations
 
@@ -49,7 +46,7 @@ class VehicleSpec:
 
 
 def compute_cohort_sha256(vehicles: Sequence[VehicleSpec]) -> str:
-    """Compute canonical deterministic SHA-256 hash over all exogenous route & kinematic fields."""
+    """Compute canonical deterministic SHA-256 hash over all exogenous route and kinematic fields."""
     canonical = [
         [
             v.veh_id,
@@ -88,7 +85,7 @@ class DemandCohort:
 
 
 def verify_cohort_parity(cohort_a: DemandCohort, cohort_b: DemandCohort) -> bool:
-    """Return True iff both cohorts are intact and have identical SHA-256 hashes (100% parity)."""
+    """Return True iff both cohorts are intact and share the exact same SHA-256 digest."""
     return (
         cohort_a.verify_integrity()
         and cohort_b.verify_integrity()
@@ -103,20 +100,24 @@ def make_custom_demand(
     seed: int = 0,
     duration_s: float | None = None,
 ) -> DemandCohort:
-    """Build a verified `DemandCohort` from explicit `VehicleSpec` entries (e.g. unit tests / real flows)."""
+    """Build a verified `DemandCohort` from explicit `VehicleSpec` entries."""
     ordered = tuple(sorted(vehicles, key=lambda v: (v.t_arrive, v.veh_id)))
     for v in ordered:
-        # Validate route continuity in network
         for lid in v.route_lane_ids:
             if lid not in network.lanes:
-                raise ValueError(f"Vehicle {v.veh_id}: unknown lane {lid!r} in network {network.name!r}.")
+                raise ValueError(
+                    f"Vehicle {v.veh_id}: unknown lane {lid!r} in network {network.name!r}."
+                )
         for k in range(len(v.route_lane_ids) - 1):
             if network.movement_between(v.route_lane_ids[k], v.route_lane_ids[k + 1]) is None:
                 raise ValueError(
-                    f"Vehicle {v.veh_id}: disconnected route {v.route_lane_ids[k]!r}->{v.route_lane_ids[k + 1]!r}."
+                    f"Vehicle {v.veh_id}: disconnected route "
+                    f"{v.route_lane_ids[k]!r}->{v.route_lane_ids[k + 1]!r}."
                 )
-    dur = float(duration_s) if duration_s is not None else (
-        max((v.t_arrive for v in ordered), default=0.0) + 1.0
+    dur = (
+        float(duration_s)
+        if duration_s is not None
+        else (max((v.t_arrive for v in ordered), default=0.0) + 1.0)
     )
     rate = len(ordered) / max(dur, 1e-6)
     return DemandCohort(
@@ -146,11 +147,11 @@ def generate_random_demand(
     per_entry_weights: Mapping[str, float] | None = None,
     min_route_lanes: int = 2,
 ) -> DemandCohort:
-    """Generate an unbiased exogenous Poisson O-D arrival cohort across all perimeter entries.
+    """Generate an unbiased exogenous Poisson O-D arrival cohort across perimeter entries.
 
-    Routes are pre-determined at initialization by uniformly sampling valid perimeter
-    `(origin_lane, exit_lane)` pairs and choosing an unbiased shortest simple path (with
-    random tie-breaking across equal-length Manhattan routes).
+    Routes are pre-determined at initialization by sampling valid `(origin_lane, exit_lane)`
+    pairs and picking an unbiased shortest path with random tie-breaking across equal-length
+    Manhattan routes.
     """
     if duration_s <= 0.0:
         raise ValueError(f"duration_s must be > 0, got {duration_s}.")
@@ -160,14 +161,13 @@ def generate_random_demand(
     rng = np.random.default_rng(int(seed))
     eff_v_max = float(v_max_mps) if v_max_mps is not None else float(network.max_speed_limit_mps)
 
-    # Precompute valid reachable exit lanes for every perimeter entry lane
     valid_exits_by_entry: dict[str, list[str]] = {}
     for ent_id in network.entry_lane_ids:
         ent_lane = network.lanes[ent_id]
         exits: list[str] = []
         for ext_id in network.exit_lane_ids:
             ext_lane = network.lanes[ext_id]
-            # Exclude immediate back-out reversal to the exact same fringe node
+            # Skip immediate U-turn reversal back to the same fringe node
             if ext_lane.to_junction == ent_lane.from_junction:
                 continue
             path = network.shortest_lane_path(ent_id, ext_id)
@@ -181,14 +181,16 @@ def generate_random_demand(
         raise ValueError(f"Network {network.name!r} has no valid entry->exit O-D pairs.")
 
     if per_entry_weights is not None:
-        raw_w = np.array([max(0.0, float(per_entry_weights.get(eid, 1.0))) for eid in valid_entries], dtype=np.float64)
+        raw_w = np.array(
+            [max(0.0, float(per_entry_weights.get(eid, 1.0))) for eid in valid_entries],
+            dtype=np.float64,
+        )
         if float(raw_w.sum()) <= 0.0:
             raise ValueError("per_entry_weights must have positive total weight.")
         entry_probs = raw_w / raw_w.sum()
     else:
         entry_probs = np.full(len(valid_entries), 1.0 / len(valid_entries), dtype=np.float64)
 
-    # Sample exogenous homogeneous Poisson arrival timestamps in [0, duration_s)
     arrivals: list[float] = []
     if arrival_rate_veh_per_s > 0.0:
         t_cur = float(rng.exponential(1.0 / arrival_rate_veh_per_s))
@@ -205,7 +207,6 @@ def generate_random_demand(
 
         route_lanes = network.shortest_lane_path(origin_id, dest_id, rng=rng)
         if route_lanes is None:
-            # Fallback deterministic shortest path (guaranteed non-None by precheck)
             route_lanes = network.shortest_lane_path(origin_id, dest_id)
         assert route_lanes is not None
 
