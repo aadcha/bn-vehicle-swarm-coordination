@@ -1,19 +1,14 @@
-"""DBN-Conditioned Continuous Weaving Policy (~109K params, v2.2) & causal feature packing.
+"""DBN-conditioned continuous weaving policy and causal feature packing.
 
-Strict architectural & causal guarantees (Auditor Gate I-D2):
-- Ego features (`EGO_FEAT_DIM = 30`) contain ONLY ego kinematics, actual-route 45 m static
-  curve ceiling (`v_cap_now`, `v_cap_ahead`, `dist_to_sharpest_curve`), absolute kinematics
-  (`v/15`, `v_max/15`, `|a_min|/6`, `d_stop_ego/30`), and ego DBN posteriors `(b_A_i, b_T_i, p_yield_i)`
-  — ZERO raw neighbor state.
+Strict causal & architectural invariants:
+- Ego features (`EGO_FEAT_DIM = 30`) contain only ego kinematics, 45 m actual-route static
+  curve ceiling, and ego DBN posteriors `(b_A_i, b_T_i, p_yield_i)` — no raw neighbor state.
 - Parent belief messages (`PARENT_FEAT_DIM = 34`) come strictly from directed DBN parents
-  `j in Pa_{G_t}(i)` (`CONFLICT`, `FOLLOW`, `PEDESTRIAN`) and carry exact conflict geometry
-  (`d_enter_i`, `d_exit_i`, stopping margin, conflict subtype, `v_j_exit`, `follow_a_j`).
-- Edge-type-separated pooling: separate omega-gated attention + omega-gated max-pool branches
-  for `CONFLICT`, `FOLLOW`, and `PEDESTRIAN` edges.
-- Completely separate Actor and Critic trunks (ZERO shared encoder weights so Critic value
-  spikes can never corrupt Actor features).
-- When `ablation="empty_edges"` sets `omega_{j->i}^t = 0`, ALL cross-agent parent inputs
-  become identically zero bit-for-bit (zero DBN bypass).
+  `j in Pa_{G_t}(i)` (`CONFLICT`, `FOLLOW`, `PEDESTRIAN`).
+- Separate omega-gated attention + max-pool branches per edge type, and completely disjoint
+  Actor and Critic trunks so value-target spikes never corrupt actor representations.
+- When `ablation="empty_edges"` zeroes `omega_{j->i}^t`, all cross-agent parent features
+  vanish bit-for-bit (zero DBN bypass).
 """
 
 from __future__ import annotations
@@ -29,7 +24,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from nextgen.dbn.cpd import N_ACTION
 from nextgen.dbn.graph import (
     CONFLICT_SUBTYPE_DIVERGING,
     CONFLICT_SUBTYPE_MERGING,
@@ -37,7 +31,6 @@ from nextgen.dbn.graph import (
     EDGE_TYPE_CONFLICT,
     EDGE_TYPE_FOLLOW,
     EDGE_TYPE_PEDESTRIAN,
-    N_TIME_BINS,
     R_COMM_DEFAULT_M,
     TIME_BIN_OFFSETS_S,
     compute_route_curve_lookahead,
@@ -57,13 +50,8 @@ _TIME_OFFSETS_NP: np.ndarray = np.asarray(TIME_BIN_OFFSETS_S, dtype=np.float32)
 _CURVE_LOOKAHEAD_M: float = 45.0
 
 
-# =============================================================================
-# Physical Acceleration Mapping (Normalized [-1, 1] <-> [a_min, a_max])
-# =============================================================================
-
-
 def norm_action_to_accel(u: float | np.ndarray, a_min: float, a_max: float) -> float | np.ndarray:
-    """Bijective piecewise-linear map `u in [-1, 1] -> [a_min, a_max]` with `0 -> 0` (cruise)."""
+    """Piecewise-linear bijection `u in [-1, 1] -> [a_min, a_max]` preserving `0 -> 0` (cruise)."""
     if isinstance(u, np.ndarray):
         uc = np.clip(u, -1.0, 1.0)
         return np.where(uc >= 0.0, uc * float(a_max), uc * abs(float(a_min)))
@@ -72,7 +60,7 @@ def norm_action_to_accel(u: float | np.ndarray, a_min: float, a_max: float) -> f
 
 
 def accel_to_norm_action(a: float | np.ndarray, a_min: float, a_max: float) -> float | np.ndarray:
-    """Inverse map `[a_min, a_max] -> [-1, 1]` with `0 -> 0`."""
+    """Inverse map `[a_min, a_max] -> [-1, 1]` preserving `0 -> 0`."""
     pos_scale = max(1e-6, float(a_max))
     neg_scale = max(1e-6, abs(float(a_min)))
     if isinstance(a, np.ndarray):
@@ -82,24 +70,9 @@ def accel_to_norm_action(a: float | np.ndarray, a_min: float, a_max: float) -> f
     return max(-1.0, min(1.0, val))
 
 
-def norm_action_to_accel_torch(
-    u: torch.Tensor,
-    a_min: torch.Tensor | float,
-    a_max: torch.Tensor | float,
-) -> torch.Tensor:
-    """Differentiable torch version of `norm_action_to_accel`."""
-    uc = u.clamp(-1.0, 1.0)
-    return torch.where(uc >= 0.0, uc * a_max, uc * torch.abs(torch.as_tensor(a_min, dtype=u.dtype, device=u.device)))
-
-
-# =============================================================================
-# Strictly Causal DBN Context Dataclasses & Feature Builders
-# =============================================================================
-
-
 @dataclass(frozen=True)
 class ParentBeliefMessage:
-    """One directed DBN parent `j -> i` carrying strictly DBN-inferred posteriors & conflict geometry."""
+    """One directed DBN parent `j -> i` carrying inferred posteriors and conflict/follow geometry."""
 
     parent_id: str
     edge_type: int
@@ -125,7 +98,7 @@ class ParentBeliefMessage:
 
 @dataclass(frozen=True)
 class VehicleDBNContext:
-    """Complete strictly causal DBN + ego kinematic context for vehicle `i` at step `t`."""
+    """Complete causal ego + DBN parent context for vehicle `i` at one control step."""
 
     veh_id: str
     state: VehicleV2VState
@@ -150,10 +123,7 @@ def build_ego_feature_vector(
     network: RoadNetwork | None = None,
     r_comm_m: float = R_COMM_DEFAULT_M,
 ) -> np.ndarray:
-    """Encode strictly ego kinematics + 45 m actual-route curve ceiling + ego DBN posteriors (`[30]`).
-
-    Contains ZERO raw neighbor kinematics (no leader gap/speed, no crossing vehicle pose).
-    """
+    """Encode ego kinematics, 45 m static route curve ceiling, and ego DBN posteriors (`[30]`)."""
     v_max = max(1.0, float(st.v_max))
     a_scale = max(1.0, float(st.a_max), abs(float(st.a_min)))
     v_norm = float(st.v) / v_max
@@ -179,13 +149,22 @@ def build_ego_feature_vector(
             st, network, horizon_m=_CURVE_LOOKAHEAD_M
         )
     else:
-        v_mov_cap = movement_curve_speed_mps(upcoming_mov, st.v_max) if upcoming_mov is not None else v_max
+        # Fallback for unit tests or synthetic contexts without a full RoadNetwork.
+        v_mov_cap = (
+            movement_curve_speed_mps(upcoming_mov, st.v_max) if upcoming_mov is not None else v_max
+        )
         v_lim_cur = min(v_max, float(st.speed_limit))
         v_cap_ahead = min(v_lim_cur, v_mov_cap)
-        if upcoming_mov is not None and math.isfinite(st.dist_to_junction) and st.dist_to_junction > 0.0:
+        if (
+            upcoming_mov is not None
+            and math.isfinite(st.dist_to_junction)
+            and st.dist_to_junction > 0.0
+        ):
             dist_sharp = min(_CURVE_LOOKAHEAD_M, float(st.dist_to_junction))
             a_brk = max(0.5, 0.55 * abs(float(st.a_min)))
-            v_cap_now = min(v_lim_cur, math.sqrt(v_cap_ahead * v_cap_ahead + 2.0 * a_brk * dist_sharp))
+            v_cap_now = min(
+                v_lim_cur, math.sqrt(v_cap_ahead * v_cap_ahead + 2.0 * a_brk * dist_sharp)
+            )
         else:
             dist_sharp = 0.0 if v_cap_ahead < v_lim_cur - 0.1 else _CURVE_LOOKAHEAD_M
             v_cap_now = v_cap_ahead
@@ -209,6 +188,7 @@ def build_ego_feature_vector(
     out[10:14] = np.asarray(b_A_i, dtype=np.float32)
     out[14:21] = np.asarray(b_T_i, dtype=np.float32)
     out[21] = float(max(0.0, min(1.0, p_yield_i)))
+    # Route curve ceiling & absolute kinematics so heterogeneous v_max/a_min stay distinguishable.
     out[22] = v_cap_now / 15.0
     out[23] = v_cap_ahead / 15.0
     out[24] = dist_sharp / _CURVE_LOOKAHEAD_M
@@ -240,7 +220,7 @@ def build_parent_feature_vector(
     follow_rel_v: float = 0.0,
     follow_a_j: float = 0.0,
 ) -> np.ndarray:
-    """Encode one directed DBN parent belief message with exact conflict/follow geometry (`[34]`)."""
+    """Encode one directed DBN parent belief message with conflict/follow geometry (`[34]`)."""
     b_a = np.asarray(b_A_j, dtype=np.float32)
     b_t = np.asarray(b_T_j, dtype=np.float32)
 
@@ -265,6 +245,7 @@ def build_parent_feature_vector(
     is_ped = 1.0 if edge_type == EDGE_TYPE_PEDESTRIAN else 0.0
     d_stp = max(0.0, float(d_stop_ego))
 
+    # FOLLOW and CONFLICT/PEDESTRIAN populate disjoint geometric slots (indices 23..33).
     if edge_type == EDGE_TYPE_FOLLOW:
         gap_clamped = max(0.0, min(90.0, float(follow_gap_m)))
         f_gap_norm = gap_clamped / 30.0
@@ -288,9 +269,19 @@ def build_parent_feature_vector(
         d_ent_inv = 1.0 / (1.0 + max(0.0, de_i) / 5.0)
         d_ex_norm = max(-0.5, min(3.0, dx_i / 30.0))
         stop_margin_norm = max(-2.5, min(4.0, (de_i - d_stp) / 15.0))
-        is_merging = 1.0 if (edge_type == EDGE_TYPE_CONFLICT and conflict_subtype == CONFLICT_SUBTYPE_MERGING) else 0.0
-        is_diverging = 1.0 if (edge_type == EDGE_TYPE_CONFLICT and conflict_subtype == CONFLICT_SUBTYPE_DIVERGING) else 0.0
-        v_j_exit_norm = max(0.0, min(2.0, float(v_j_exit) / 15.0)) if edge_type == EDGE_TYPE_CONFLICT else 0.0
+        is_merging = (
+            1.0
+            if (edge_type == EDGE_TYPE_CONFLICT and conflict_subtype == CONFLICT_SUBTYPE_MERGING)
+            else 0.0
+        )
+        is_diverging = (
+            1.0
+            if (edge_type == EDGE_TYPE_CONFLICT and conflict_subtype == CONFLICT_SUBTYPE_DIVERGING)
+            else 0.0
+        )
+        v_j_exit_norm = (
+            max(0.0, min(2.0, float(v_j_exit) / 15.0)) if edge_type == EDGE_TYPE_CONFLICT else 0.0
+        )
         f_a_j_norm = 0.0
 
     out = np.empty((PARENT_FEAT_DIM,), dtype=np.float32)
@@ -322,11 +313,6 @@ def build_parent_feature_vector(
     return out
 
 
-# =============================================================================
-# Ragged Batch Packing for Fast Multi-Vehicle Inference & MAPPO Updates
-# =============================================================================
-
-
 @dataclass(frozen=True)
 class PolicyBatch:
     """Ragged batch of `B` vehicle ego features and `M` directed DBN parent messages."""
@@ -342,9 +328,8 @@ def pack_contexts_to_batch(
     *,
     device: str | torch.device = "cpu",
 ) -> PolicyBatch:
-    """Pack a sequence of `VehicleDBNContext` objects into contiguous ragged batch tensors."""
-    n = len(contexts)
-    if n == 0:
+    """Pack a sequence of `VehicleDBNContext` objects into contiguous ragged tensors."""
+    if not contexts:
         return PolicyBatch(
             ego_feats=torch.zeros((0, EGO_FEAT_DIM), dtype=torch.float32, device=device),
             parent_feats=torch.zeros((0, PARENT_FEAT_DIM), dtype=torch.float32, device=device),
@@ -381,13 +366,8 @@ def pack_contexts_to_batch(
     )
 
 
-# =============================================================================
-# Edge-Type-Separated Pooling Trunk & Separate Actor-Critic DBNWeavingPolicy
-# =============================================================================
-
-
 class _EdgeTypeBranch(nn.Module):
-    """Single edge-type omega-gated attention + omega-gated max-pool branch."""
+    """Single edge-type omega-gated attention + max-pool branch."""
 
     def __init__(self, parent_dim: int, d_ego: int, d_msg: int, d_max: int) -> None:
         super().__init__()
@@ -414,10 +394,9 @@ class _EdgeTypeBranch(nn.Module):
         omega_branch: torch.Tensor,
         parent_dst: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pool messages strictly weighted by `omega_branch` (bit-for-bit 0 when all `omega_branch == 0`)."""
+        """Pool parent messages gated by `omega_branch` (bit-for-bit 0 when all omegas are 0)."""
         bsz = int(h_ego.shape[0])
-        device = h_ego.device
-        dtype = h_ego.dtype
+        device, dtype = h_ego.device, h_ego.dtype
         ctx_att = torch.zeros((bsz, self.d_msg), dtype=dtype, device=device)
         ctx_max = torch.zeros((bsz, self.d_max), dtype=dtype, device=device)
 
@@ -426,7 +405,7 @@ class _EdgeTypeBranch(nn.Module):
 
         m_parent = self.parent_encoder(parent_feats)
 
-        # Exact Noisy-OR existence gate: 1 - prod_e (1 - omega_e); identically 0 when all omega_branch==0
+        # Noisy-OR existence gate: 1 - prod_e (1 - omega_e), guaranteeing exact zero bypass at omega=0.
         log_surv = torch.log((1.0 - omega_branch.clamp(0.0, 1.0 - 1e-6)).clamp_min(1e-6))
         sum_log_surv = torch.zeros((bsz,), dtype=dtype, device=device)
         sum_log_surv.index_add_(0, parent_dst, log_surv)
@@ -456,7 +435,7 @@ class _EdgeTypeBranch(nn.Module):
 
 
 class _EdgeTypeSeparatedTrunk(nn.Module):
-    """Independent trunk with own ego encoder, 3 edge-type pooling branches, and scalar MLP head."""
+    """Independent trunk with ego encoder, three edge-type pooling branches, and scalar MLP head."""
 
     def __init__(
         self,
@@ -498,18 +477,15 @@ class _EdgeTypeSeparatedTrunk(nn.Module):
         parent_dst: torch.Tensor,
     ) -> torch.Tensor:
         h_ego = self.ego_encoder(ego_feats)
-        m = int(parent_feats.shape[0])
-        if m > 0:
+        if int(parent_feats.shape[0]) > 0:
             omega = parent_omegas.clamp(0.0, 1.0)
-            # Edge-type one-hot columns are at indices [20:23] = (CONFLICT, FOLLOW, PEDESTRIAN)
+            # Edge-type one-hot columns live at [20:23] = (CONFLICT, FOLLOW, PEDESTRIAN).
             etype_idx = torch.argmax(parent_feats[:, 20:23], dim=-1)
             w_conf = omega * (etype_idx == 0).to(dtype=omega.dtype)
             w_foll = omega * (etype_idx == 1).to(dtype=omega.dtype)
             w_ped = omega * (etype_idx == 2).to(dtype=omega.dtype)
         else:
-            w_conf = parent_omegas
-            w_foll = parent_omegas
-            w_ped = parent_omegas
+            w_conf = w_foll = w_ped = parent_omegas
 
         att_c, max_c = self.conflict_branch(h_ego, parent_feats, w_conf, parent_dst)
         att_f, max_f = self.follow_branch(h_ego, parent_feats, w_foll, parent_dst)
@@ -528,13 +504,10 @@ class _EdgeTypeSeparatedTrunk(nn.Module):
 
 
 class DBNWeavingPolicy(nn.Module):
-    """v2.2 DBN-conditioned actor-critic continuous weaving policy (~109K params).
+    """DBN-conditioned actor-critic continuous weaving policy (~109K params).
 
-    Features:
-    - Completely separate Actor and Critic trunks (zero shared encoder weights).
-    - Edge-type-separated pooling (`CONFLICT`, `FOLLOW`, `PEDESTRIAN`) with exact Noisy-OR
-      omega gating (bit-for-bit zero cross-agent bypass under `ablation="empty_edges"`).
-    - Strict versioned checkpoint loading (fails loudly on incompatible v2.0/v2.1 weights).
+    Uses completely disjoint Actor and Critic trunks with edge-type-separated
+    omega-gated pooling and strict schema-checked checkpoint loading.
     """
 
     def __init__(
@@ -560,7 +533,7 @@ class DBNWeavingPolicy(nn.Module):
         self.d_max = int(d_max)
         self.d_hidden = int(d_hidden)
 
-        # Completely separate Actor & Critic encoders + heads (zero shared weights!)
+        # Keep actor and critic trunks disjoint so value-loss gradients never perturb policy features.
         self.actor_branch = _EdgeTypeSeparatedTrunk(
             self.ego_dim, self.parent_dim, self.d_ego, self.d_msg, self.d_max, self.d_hidden
         )
@@ -573,6 +546,7 @@ class DBNWeavingPolicy(nn.Module):
     def _init_weights(self) -> None:
         with torch.no_grad():
             nn.init.normal_(self.actor_branch.head_mlp[-1].weight, mean=0.0, std=0.02)
+            # Slight positive bias encourages forward motion at initialization before training.
             nn.init.constant_(self.actor_branch.head_mlp[-1].bias, 0.15)
             nn.init.normal_(self.critic_branch.head_mlp[-1].weight, mean=0.0, std=0.05)
             nn.init.zeros_(self.critic_branch.head_mlp[-1].bias)
@@ -595,10 +569,14 @@ class DBNWeavingPolicy(nn.Module):
             "num_parameters": self.num_parameters,
         }
 
-    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):  # type: ignore[override]
-        """Fail loudly with structured diagnostics on incompatible v2.0/v2.1 checkpoint dimensions/schema."""
+    def load_state_dict(
+        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
+    ):  # type: ignore[override]
+        """Validate schema dimensions and forbid partial (`strict=False`) checkpoint loads."""
         if not strict:
-            raise ValueError("DBNWeavingPolicy.load_state_dict forbids strict=False (zero silent partial loads).")
+            raise ValueError(
+                "DBNWeavingPolicy.load_state_dict forbids strict=False (no silent partial loads)."
+            )
         w_actor_ego = state_dict.get("actor_branch.ego_encoder.0.weight")
         w_actor_conf = state_dict.get("actor_branch.conflict_branch.parent_encoder.0.weight")
         expected_ego = (self.d_ego, self.ego_dim)
@@ -606,9 +584,8 @@ class DBNWeavingPolicy(nn.Module):
         if w_actor_ego is None or tuple(w_actor_ego.shape) != expected_ego:
             got = None if w_actor_ego is None else tuple(w_actor_ego.shape)
             msg = (
-                f"Incompatible DBNWeavingPolicy checkpoint ({POLICY_SCHEMA_VERSION} separate Actor/Critic required): "
-                f"actor_branch.ego_encoder.0.weight expected shape {expected_ego}, got {got}. "
-                "Legacy v2.0/v2.1 checkpoints cannot be loaded silently; train a v2.2 policy checkpoint."
+                f"Incompatible DBNWeavingPolicy checkpoint ({POLICY_SCHEMA_VERSION} required): "
+                f"actor_branch.ego_encoder.0.weight expected shape {expected_ego}, got {got}."
             )
             logger.error(msg)
             raise ValueError(msg)
@@ -616,21 +593,12 @@ class DBNWeavingPolicy(nn.Module):
             got = None if w_actor_conf is None else tuple(w_actor_conf.shape)
             msg = (
                 f"Incompatible DBNWeavingPolicy checkpoint ({POLICY_SCHEMA_VERSION} required): "
-                f"actor_branch.conflict_branch.parent_encoder.0.weight expected shape {expected_par}, got {got}."
+                f"actor_branch.conflict_branch.parent_encoder.0.weight expected shape "
+                f"{expected_par}, got {got}."
             )
             logger.error(msg)
             raise ValueError(msg)
         return super().load_state_dict(state_dict, strict=True, assign=assign)
-
-    def encode_fused(
-        self,
-        ego_feats: torch.Tensor,
-        parent_feats: torch.Tensor,
-        parent_omegas: torch.Tensor,
-        parent_dst: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return actor trunk fused representation `[B, d_ego + 3*(d_msg + d_max)]`."""
-        return self.actor_branch.encode_fused(ego_feats, parent_feats, parent_omegas, parent_dst)
 
     def forward(
         self,
@@ -639,19 +607,23 @@ class DBNWeavingPolicy(nn.Module):
         parent_omegas: torch.Tensor,
         parent_dst: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Forward separate actor & critic passes returning `(raw_mu [B], std [B], value [B])`."""
+        """Run separate actor and critic passes, returning `(raw_mu [B], std [B], value [B])`."""
         bsz = int(ego_feats.shape[0])
         if bsz == 0:
             z = torch.zeros((0,), dtype=ego_feats.dtype, device=ego_feats.device)
             return z, z, z
 
-        raw_mu = self.actor_branch(ego_feats, parent_feats, parent_omegas, parent_dst).clamp(-4.0, 4.0)
+        raw_mu = self.actor_branch(ego_feats, parent_feats, parent_omegas, parent_dst).clamp(
+            -4.0, 4.0
+        )
         std = torch.exp(self.log_std.clamp(-2.8, -0.1)).expand(bsz)
         value = self.critic_branch(ego_feats, parent_feats, parent_omegas, parent_dst)
         return raw_mu, std, value
 
     def forward_batch(self, batch: PolicyBatch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self.forward(batch.ego_feats, batch.parent_feats, batch.parent_omegas, batch.parent_dst)
+        return self.forward(
+            batch.ego_feats, batch.parent_feats, batch.parent_omegas, batch.parent_dst
+        )
 
     def sample_action(
         self,
@@ -668,6 +640,7 @@ class DBNWeavingPolicy(nn.Module):
         dist = torch.distributions.Normal(raw_mu, std)
         raw_z = raw_mu if deterministic else dist.rsample()
         u_act = torch.tanh(raw_z)
+        # Change-of-variables Jacobian correction for tanh-squashed Normal density.
         log_prob = dist.log_prob(raw_z) - torch.log((1.0 - u_act * u_act).clamp_min(1e-6))
         return u_act, raw_z, log_prob, value
 
@@ -697,6 +670,5 @@ __all__ = [
     "build_ego_feature_vector",
     "build_parent_feature_vector",
     "norm_action_to_accel",
-    "norm_action_to_accel_torch",
     "pack_contexts_to_batch",
 ]

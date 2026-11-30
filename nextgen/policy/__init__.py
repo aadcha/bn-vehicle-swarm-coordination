@@ -1,4 +1,4 @@
-"""Minimal-objective DBN-conditioned emergent weaving policy, exact CS 238 MEU, and coordinator."""
+"""DBN-conditioned emergent weaving policy, pure MEU decision layer, and causal coordinator."""
 
 from nextgen.policy.coordinator import (
     CoordinatorMode,
@@ -11,7 +11,6 @@ from nextgen.policy.meu import (
     MEUConfig,
     MEUResult,
     build_candidate_accelerations,
-    jerk_stopping_distance,
     select_meu_action,
 )
 from nextgen.policy.weaving_policy import (
@@ -26,7 +25,6 @@ from nextgen.policy.weaving_policy import (
     build_ego_feature_vector,
     build_parent_feature_vector,
     norm_action_to_accel,
-    norm_action_to_accel_torch,
     pack_contexts_to_batch,
 )
 
@@ -48,9 +46,7 @@ __all__ = [
     "build_candidate_accelerations",
     "build_ego_feature_vector",
     "build_parent_feature_vector",
-    "jerk_stopping_distance",
     "norm_action_to_accel",
-    "norm_action_to_accel_torch",
     "pack_contexts_to_batch",
     "resolve_artifact_path",
     "select_meu_action",

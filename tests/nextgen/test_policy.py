@@ -1,4 +1,4 @@
-"""Comprehensive verification & honesty-audit tests for v2.2 Policy & Pure MEU (I-D1, I-D2, I-P3, I-R2)."""
+"""Verification and causal-integrity tests for DBN weaving policy, pure MEU, and coordinator."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from nextgen.data import (
 )
 from nextgen.dbn import (
     CONFLICT_SUBTYPE_DIVERGING,
-    CONFLICT_SUBTYPE_MERGING,
     EDGE_TYPE_CONFLICT,
     EDGE_TYPE_FOLLOW,
     EDGE_TYPE_PEDESTRIAN,
@@ -56,10 +55,10 @@ from nextgen.policy import (
     MEUConfig,
     PARENT_FEAT_DIM,
     POLICY_SCHEMA_VERSION,
-    ParentBeliefMessage,
-    VehicleDBNContext,
+    accel_to_norm_action,
     build_ego_feature_vector,
     build_parent_feature_vector,
+    norm_action_to_accel,
     resolve_artifact_path,
     select_meu_action,
 )
@@ -67,15 +66,12 @@ from nextgen.train.train_policy import load_trained_policy, make_split_episode
 
 LEGACY_POL_CKPT_REL = "outputs/nextgen/models/weaving_policy_stage4.pt"
 LEGACY_POL_META_REL = "outputs/nextgen/models/weaving_policy_stage4_meta.json"
-
-
-# =============================================================================
-# Helper: Calibrated Synthetic DBN Stub (for Pure-MEU Ablation Verification)
-# =============================================================================
+V22_POL_CKPT_REL = "outputs/nextgen/models/weaving_policy_v22.pt"
+V22_POL_META_REL = "outputs/nextgen/models/weaving_policy_v22_meta.json"
 
 
 class _CalibratedOracleBeliefDBN:
-    """Minimal deterministic DBN stub emitting peaked true beliefs (`none`) vs destroyed CPDs (`uniform_cpd`)."""
+    """Deterministic DBN stub emitting peaked beliefs (`none`) vs flat CPDs (`uniform_cpd`)."""
 
     def __init__(self, *, omega_active: float = 0.95) -> None:
         self.omega_active = float(omega_active)
@@ -99,7 +95,7 @@ class _CalibratedOracleBeliefDBN:
         eye_a = torch.eye(N_ACTION, dtype=torch.float32).unsqueeze(0).expand(n, -1, -1).clone()
         eye_t = torch.eye(N_TIME_BINS, dtype=torch.float32).unsqueeze(0).expand(n, -1, -1).clone()
 
-        # Peaked belief on CRUISE (action 0) and on-time bin 2 (delta_t = 0.0 s in [-0.25, +0.30])
+        # Peaked belief on CRUISE (action 0) and on-time bin 2 (delta_t = 0.0 s in [-0.25, +0.30]).
         obs_a = torch.full((n, N_ACTION), 0.01, dtype=torch.float32)
         if n > 0:
             obs_a[:, 0] = 0.97
@@ -107,8 +103,6 @@ class _CalibratedOracleBeliefDBN:
         if n > 0:
             obs_t[:, 2] = 0.97
 
-        prev_b_a = obs_a.clone()
-        prev_b_t = obs_t.clone()
         edge_probs = torch.full((e,), self.omega_active, dtype=torch.float32)
         pair_a = torch.full((e, N_ACTION, N_ACTION), 1.0 / N_ACTION, dtype=torch.float32)
         pair_t = torch.full((e, N_TIME_BINS, N_TIME_BINS), 1.0 / N_TIME_BINS, dtype=torch.float32)
@@ -130,18 +124,29 @@ class _CalibratedOracleBeliefDBN:
             pair_T_shift_cpd=pair_t,
             leak_yield=torch.full((n,), 0.02, dtype=torch.float32),
         )
-        post = infer_dbn_posteriors(state, prev_b_a, prev_b_t, ablation=ablation, ablation_seed=ablation_seed)
+        post = infer_dbn_posteriors(
+            state, obs_a.clone(), obs_t.clone(), ablation=ablation, ablation_seed=ablation_seed
+        )
         return state, post
 
 
-# =============================================================================
-# 1. I-D1: Bit-for-Bit Prefix Causality of Full Coordinator (pure & meu)
-# =============================================================================
+def test_norm_accel_bijection_scalar_and_array() -> None:
+    """Verify piecewise-linear normalized action <-> physical acceleration round-trip."""
+    a_min, a_max = -5.5, 2.5
+    assert norm_action_to_accel(0.0, a_min, a_max) == 0.0
+    assert accel_to_norm_action(0.0, a_min, a_max) == 0.0
+    assert norm_action_to_accel(-1.0, a_min, a_max) == pytest.approx(a_min)
+    assert norm_action_to_accel(1.0, a_min, a_max) == pytest.approx(a_max)
+
+    u_grid = np.linspace(-1.0, 1.0, 21, dtype=np.float64)
+    a_grid = norm_action_to_accel(u_grid, a_min, a_max)
+    u_rt = accel_to_norm_action(a_grid, a_min, a_max)
+    assert np.allclose(u_rt, u_grid, atol=1e-7)
 
 
 @pytest.mark.parametrize("mode", ["pure", "meu"])
 def test_coordinator_prefix_causality_bit_for_bit(mode: str) -> None:
-    """I-D1: Wildly mutating all observations at t > 20 must cause 0.0 diff for all t <= 20."""
+    """Mutating all observations at t > 20 must produce 0.0 diff for all t <= 20."""
     torch.set_num_threads(4)
     torch.manual_seed(11)
 
@@ -168,9 +173,11 @@ def test_coordinator_prefix_causality_bit_for_bit(mode: str) -> None:
                     yaw=st.yaw + 1.5,
                     v=max(0.2, 13.0 - st.v),
                     a=-4.5 if k % 2 == 0 else 2.5,
-                    dist_to_junction=max(-4.0, st.dist_to_junction * 0.4 + 6.0)
-                    if math.isfinite(st.dist_to_junction)
-                    else st.dist_to_junction,
+                    dist_to_junction=(
+                        max(-4.0, st.dist_to_junction * 0.4 + 6.0)
+                        if math.isfinite(st.dist_to_junction)
+                        else st.dist_to_junction
+                    ),
                     free_eta=0.5 + 2.5 * (k % 3) if math.isfinite(st.free_eta) else st.free_eta,
                 )
             seq_mut.append((t_val, wild))
@@ -195,7 +202,7 @@ def test_coordinator_prefix_causality_bit_for_bit(mode: str) -> None:
         for vid in ca:
             checked += 1
             diff = abs(ca[vid] - cb[vid])
-            assert diff == 0.0, f"I-D1 prefix causality violation ({mode}) at t={t_idx} {vid}: diff={diff}"
+            assert diff == 0.0, f"Prefix causality violation ({mode}) at t={t_idx} {vid}: diff={diff}"
     assert checked > 0
 
     any_future_diff = any(
@@ -207,13 +214,8 @@ def test_coordinator_prefix_causality_bit_for_bit(mode: str) -> None:
     assert any_future_diff, f"Expected future mutation at t > 20 to alter actions in mode={mode}."
 
 
-# =============================================================================
-# 2. Structural Causal Coupling: Zero Bypass, Disjoint Actor/Critic & Edge Pooling
-# =============================================================================
-
-
 def test_policy_zero_bypass_disjoint_actor_critic_edge_pooling_and_budget() -> None:
-    """Verify v2.2 policy param budget [80K, 130K], 0 shared Actor/Critic weights, edge-type pooling, & 0 bypass."""
+    """Verify param budget, disjoint Actor/Critic gradients, zero bypass at omega=0, and edge pooling."""
     torch.set_num_threads(4)
     torch.manual_seed(3)
 
@@ -222,16 +224,17 @@ def test_policy_zero_bypass_disjoint_actor_critic_edge_pooling_and_budget() -> N
 
     pol = DBNWeavingPolicy()
     pol.eval()
-    assert 80_000 <= pol.num_parameters <= 130_000, f"Policy params {pol.num_parameters} outside [80K, 130K]."
+    assert 80_000 <= pol.num_parameters <= 130_000, (
+        f"Policy params {pol.num_parameters} outside [80K, 130K]."
+    )
 
-    # 1. Zero shared weights AND zero cross-gradient leakage between Actor and Critic trunks
+    # Disjoint weights and zero cross-gradient leakage between Actor and Critic trunks.
     actor_ids = {id(p) for p in pol.actor_branch.parameters()}
     critic_ids = {id(p) for p in pol.critic_branch.parameters()}
     assert len(actor_ids & critic_ids) == 0
 
     ego = torch.randn((3, EGO_FEAT_DIM), dtype=torch.float32)
     p_a = torch.randn((5, PARENT_FEAT_DIM), dtype=torch.float32)
-    # Set valid edge-type one-hots on columns 20:23
     p_a[:, 20:23] = 0.0
     p_a[0, 20] = 1.0  # CONFLICT
     p_a[1, 21] = 1.0  # FOLLOW
@@ -246,16 +249,22 @@ def test_policy_zero_bypass_disjoint_actor_critic_edge_pooling_and_budget() -> N
     (val ** 2).mean().backward()
     for p in pol.actor_branch.parameters():
         assert p.grad is None or float(p.grad.abs().max().item()) == 0.0
-    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in pol.critic_branch.parameters())
+    assert any(
+        p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+        for p in pol.critic_branch.parameters()
+    )
 
     pol.zero_grad()
     mu_g, _, _ = pol(ego, p_a, omegas, dst)
     (mu_g ** 2).mean().backward()
     for p in pol.critic_branch.parameters():
         assert p.grad is None or float(p.grad.abs().max().item()) == 0.0
-    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in pol.actor_branch.parameters())
+    assert any(
+        p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+        for p in pol.actor_branch.parameters()
+    )
 
-    # 2. Exact bit-for-bit invariance to arbitrary parent features when omega == 0 (empty_edges)
+    # Exact bit-for-bit invariance to arbitrary parent features when omega == 0 (empty_edges).
     p_b = torch.randn((5, PARENT_FEAT_DIM), dtype=torch.float32) * 100.0
     zeros_w = torch.zeros((5,), dtype=torch.float32)
     with torch.no_grad():
@@ -273,7 +282,7 @@ def test_policy_zero_bypass_disjoint_actor_critic_edge_pooling_and_budget() -> N
     assert float((mu_0a - mu_empty).abs().max().item()) == 0.0
     assert float((v_0a - v_empty).abs().max().item()) == 0.0
 
-    # 3. Strict permutation invariance across parent ordering
+    # Permutation invariance across parent ordering.
     perm = torch.tensor([4, 1, 3, 0, 2], dtype=torch.long)
     with torch.no_grad():
         mu_1, _, v_1 = pol(ego, p_a, omegas, dst)
@@ -281,7 +290,7 @@ def test_policy_zero_bypass_disjoint_actor_critic_edge_pooling_and_budget() -> N
     assert float((mu_1 - mu_2).abs().max().item()) < 1e-5
     assert float((v_1 - v_2).abs().max().item()) < 1e-5
 
-    # 4. Edge-type-separated pooling produces distinct outputs for CONFLICT vs FOLLOW vs PEDESTRIAN
+    # Distinct outputs for CONFLICT vs FOLLOW vs PEDESTRIAN branches.
     ego1 = ego[:1]
     base_p = torch.randn((1, PARENT_FEAT_DIM), dtype=torch.float32)
     base_p[:, 20:23] = 0.0
@@ -299,19 +308,34 @@ def test_policy_zero_bypass_disjoint_actor_critic_edge_pooling_and_budget() -> N
     assert abs(outs[1] - outs[2]) > 1e-5
 
 
-def test_v22_ego_and_parent_features_route_curve_lookahead_and_geometry() -> None:
-    """Verify enriched ego_feat (45m actual-route curve lookahead + abs kinematics) & parent_feat geometry."""
-    # Construct curved Berlin-style approach lane with tight bend ~25 m ahead + straight exit
+def test_ego_and_parent_features_route_curve_lookahead_and_geometry() -> None:
+    """Verify ego 45 m actual-route curve lookahead + absolute kinematics and parent geometry."""
     pts_curve = (
         [(float(x), 0.0) for x in range(0, 22)]
         + list(cubic_bezier_polyline((22.0, 0.0), (1.0, 0.0), (30.0, 8.0), (0.0, 1.0), n_samples=25))[1:]
         + [(30.0, 16.0)]
     )
     in_lane = ApproachLane(
-        "l_curv", "e_curv", "A", "J", 0, 3.5, 13.89, PolylinePath.from_points(pts_curve, resample_ds=0.25), is_entry=True
+        "l_curv",
+        "e_curv",
+        "A",
+        "J",
+        0,
+        3.5,
+        13.89,
+        PolylinePath.from_points(pts_curve, resample_ds=0.25),
+        is_entry=True,
     )
     out_lane = ApproachLane(
-        "l_out", "e_out", "J", "B", 0, 3.5, 13.89, PolylinePath.from_points([(30.0, 22.0), (30.0, 60.0)], resample_ds=0.5), is_exit=True
+        "l_out",
+        "e_out",
+        "J",
+        "B",
+        0,
+        3.5,
+        13.89,
+        PolylinePath.from_points([(30.0, 22.0), (30.0, 60.0)], resample_ds=0.5),
+        is_exit=True,
     )
     mov = Movement(
         "l_curv->l_out",
@@ -327,7 +351,9 @@ def test_v22_ego_and_parent_features_route_curve_lookahead_and_geometry() -> Non
     net = RoadNetwork(
         name="curved_lane_lookahead",
         junctions={
-            "J": Junction("J", (30.0, 19.0), 3.0, ("l_curv",), ("l_out",), ("l_curv->l_out",), (), is_intersection=True),
+            "J": Junction(
+                "J", (30.0, 19.0), 3.0, ("l_curv",), ("l_out",), ("l_curv->l_out",), (), is_intersection=True
+            ),
             "A": Junction("A", (0.0, 0.0), 0.0, (), ("l_curv",), (), (), is_intersection=False),
             "B": Junction("B", (30.0, 60.0), 0.0, ("l_out",), (), (), (), is_intersection=False),
         },
@@ -345,21 +371,28 @@ def test_v22_ego_and_parent_features_route_curve_lookahead_and_geometry() -> Non
     ef = build_ego_feature_vector(st, mov, b_a, b_t, 0.1, network=net)
     assert ef.shape == (EGO_FEAT_DIM,)
     assert bool(np.isfinite(ef).all())
-    # v_cap_ahead / v_max (index 23) MUST detect the tight curve 25 m ahead on the current lane!
-    assert float(ef[23]) < 0.75, f"Expected curve lookahead to detect sharp curve ahead; got ef[23]={ef[23]:.3f}"
-    # dist_sharp / 45 (index 24) should lie in (0.2, 0.95)
+    # v_cap_ahead / 15 (index 23) must catch the tight bend ~25 m ahead on the current lane.
+    assert float(ef[23]) < 0.75, f"Expected curve lookahead to detect bend ahead; got ef[23]={ef[23]:.3f}"
     assert 0.2 < float(ef[24]) < 0.95
-    # Absolute kinematics (indices 26..29): v/15, v_max/15, |a_min|/6, d_stop/30
     assert abs(float(ef[27]) - st.v_max / 15.0) < 1e-5
     assert abs(float(ef[28]) - abs(st.a_min) / 6.0) < 1e-5
     assert float(ef[29]) > 0.3
 
-    # Enriched parent_feat geometry on CONFLICT (merging/diverging) & FOLLOW
     pf_conf = build_parent_feature_vector(
-        omega=0.9, b_A_j=b_a, b_T_j=b_t, p_overlap=0.8,
-        tau_in_j=1.2, tau_out_j=2.2, tau_in_i=1.4, tau_out_i=2.3,
-        edge_type=EDGE_TYPE_CONFLICT, conflict_subtype=CONFLICT_SUBTYPE_DIVERGING,
-        d_enter_i=15.0, d_exit_i=24.0, d_stop_ego=10.0, v_j_exit=9.0,
+        omega=0.9,
+        b_A_j=b_a,
+        b_T_j=b_t,
+        p_overlap=0.8,
+        tau_in_j=1.2,
+        tau_out_j=2.2,
+        tau_in_i=1.4,
+        tau_out_i=2.3,
+        edge_type=EDGE_TYPE_CONFLICT,
+        conflict_subtype=CONFLICT_SUBTYPE_DIVERGING,
+        d_enter_i=15.0,
+        d_exit_i=24.0,
+        d_stop_ego=10.0,
+        v_j_exit=9.0,
     )
     assert pf_conf.shape == (PARENT_FEAT_DIM,)
     assert abs(float(pf_conf[26]) - 15.0 / 30.0) < 1e-5
@@ -370,17 +403,26 @@ def test_v22_ego_and_parent_features_route_curve_lookahead_and_geometry() -> Non
     assert abs(float(pf_conf[32]) - 9.0 / 15.0) < 1e-5
 
     pf_foll = build_parent_feature_vector(
-        omega=0.85, b_A_j=b_a, b_T_j=b_t, p_overlap=0.5,
-        tau_in_j=1.0, tau_out_j=2.0, tau_in_i=1.5, tau_out_i=2.5,
+        omega=0.85,
+        b_A_j=b_a,
+        b_T_j=b_t,
+        p_overlap=0.5,
+        tau_in_j=1.0,
+        tau_out_j=2.0,
+        tau_in_i=1.5,
+        tau_out_i=2.5,
         edge_type=EDGE_TYPE_FOLLOW,
-        d_stop_ego=12.0, follow_gap_m=18.0, follow_rel_v=-3.0, follow_a_j=-2.5,
+        d_stop_ego=12.0,
+        follow_gap_m=18.0,
+        follow_rel_v=-3.0,
+        follow_a_j=-2.5,
     )
     assert abs(float(pf_foll[29]) - (18.0 - 12.0) / 15.0) < 1e-5
     assert abs(float(pf_foll[33]) - (-2.5 / 5.0)) < 1e-5
 
 
 def test_meu_zero_risk_under_empty_edges() -> None:
-    """Under ablation='empty_edges', MEU P_DBN(coll | a) must collapse identically to 0.0."""
+    """Under ablation='empty_edges', MEU collision probability must collapse identically to 0.0."""
     torch.set_num_threads(4)
     net = ALL_TOPOLOGIES["val_grid2x2_125"].build_network()
     dem = generate_random_demand(net, seed=2000, duration_s=20.0, arrival_rate_veh_per_s=0.75)
@@ -399,7 +441,7 @@ def test_meu_zero_risk_under_empty_edges() -> None:
         v2v = sim.get_v2v_states()
         bundle = coord_empty.infer_contexts(net, v2v, float(sim.t))
         for ctx in bundle.contexts.values():
-            if len(ctx.parents) > 0:
+            if ctx.parents:
                 checked_with_parents += 1
                 assert float(ctx.parent_omegas.max()) == 0.0
                 res = select_meu_action(ctx, net, 0.5, config=MEUConfig())
@@ -411,28 +453,38 @@ def test_meu_zero_risk_under_empty_edges() -> None:
     assert checked_with_parents >= 10
 
 
-# =============================================================================
-# 3. CRITICAL v2.2 Pure CS 238 MEU Verification: uniform_cpd Genuinely Breaks Safety!
-# =============================================================================
-
-
-def test_v22_pure_meu_calibrated_safety_mu_guidance_and_uniform_cpd_breaks_safety() -> None:
-    """Verify stripped pure MEU: safe under calibrated DBN, mu_theta guides free motion, uniform_cpd breaks safety!"""
+def test_pure_meu_calibrated_safety_mu_guidance_and_uniform_cpd_breaks_safety() -> None:
+    """Pure MEU is safe under calibrated DBN, guided by mu_theta, and breaks under uniform_cpd."""
     torch.set_num_threads(4)
     net = build_grid_network(1, 1, lane_width=3.5, speed_limit=13.89, fringe_length=90.0, name="pure_meu_1x1")
     eb_route = ("W_0_to_J_0_0_0", "J_0_0_to_E_0_0")
     nb_route = ("S_0_to_J_0_0_0", "J_0_0_to_N_0_0")
     v_cruise = 13.89
-    # Exact simultaneous dead-center crossing timing: EB crosses x=91.75, NB crosses y=88.25
-    # Delay NB by 0.25s + 0.08s so EB strictly has higher priority anchor and NB must yield!
+    # Simultaneous center-crossing timing, with slight NB delay so EB gets higher priority anchor.
     dt_dead = (91.75 - 88.25) / v_cruise
     specs = [
-        VehicleSpec("v_eb", 0.0, eb_route[0], eb_route[1], eb_route, tuple(net.lanes[l].edge_id for l in eb_route), v_max_mps=v_cruise),
-        VehicleSpec("v_nb", round(dt_dead + 0.08, 6), nb_route[0], nb_route[1], nb_route, tuple(net.lanes[l].edge_id for l in nb_route), v_max_mps=v_cruise),
+        VehicleSpec(
+            "v_eb",
+            0.0,
+            eb_route[0],
+            eb_route[1],
+            eb_route,
+            tuple(net.lanes[l].edge_id for l in eb_route),
+            v_max_mps=v_cruise,
+        ),
+        VehicleSpec(
+            "v_nb",
+            round(dt_dead + 0.08, 6),
+            nb_route[0],
+            nb_route[1],
+            nb_route,
+            tuple(net.lanes[l].edge_id for l in nb_route),
+            v_max_mps=v_cruise,
+        ),
     ]
     dem = make_custom_demand(net, specs, duration_s=10.0)
 
-    # Constant-cruise dummy policy (outputs u=+0.5 -> positive cruise throttle) so MEU relies purely on DBN beliefs
+    # Constant-cruise policy so MEU safety depends strictly on DBN posteriors.
     class _CruisePolicy(DBNWeavingPolicy):
         def sample_action(self, batch, *, deterministic: bool = True):
             b = int(batch.ego_feats.shape[0])
@@ -442,9 +494,9 @@ def test_v22_pure_meu_calibrated_safety_mu_guidance_and_uniform_cpd_breaks_safet
 
     oracle_dbn = _CalibratedOracleBeliefDBN(omega_active=0.95)
     cruise_pol = _CruisePolicy()
-    cfg = MEUConfig()  # Default balanced v2.2 weights: lambda_coll=2.0, gamma_dev=0.60
+    cfg = MEUConfig()
 
-    # A. Under calibrated DBN beliefs (ablation="none"), pure MEU yields smoothly with 0 collisions!
+    # Calibrated DBN beliefs -> yields cleanly with 0 collisions.
     sim_cal = TrafficSimulator(net, dem, signal_mode="none")
     coord_cal = EmergentDBNCoordinator(oracle_dbn, cruise_pol, mode="meu", ablation="none", meu_config=cfg)  # type: ignore[arg-type]
     coord_cal.reset(net)
@@ -453,27 +505,26 @@ def test_v22_pure_meu_calibrated_safety_mu_guidance_and_uniform_cpd_breaks_safet
     assert m_cal["min_obb_clearance_m"] > 0.0
     assert m_cal["completion_rate"] == 1.0
 
-    # B. Under destroyed CPDs (ablation="uniform_cpd"), pure MEU MUST genuinely break safety (no 7s blanket shield!)
+    # Destroyed CPDs (uniform_cpd) -> genuinely breaks safety (proving no blanket safety shield).
     sim_unif = TrafficSimulator(net, dem, signal_mode="none")
     coord_unif = EmergentDBNCoordinator(oracle_dbn, cruise_pol, mode="meu", ablation="uniform_cpd", meu_config=cfg)  # type: ignore[arg-type]
     coord_unif.reset(net)
     m_unif = sim_unif.run(coord_unif, max_time_s=25.0)
     assert m_unif["collision_pairs"] > 0, (
-        "v2.2 honesty violation: ablation='uniform_cpd' still achieved 0 collisions! "
-        "MEU must rely on learned DBN CPDs, not a blanket exclusion shield."
+        "ablation='uniform_cpd' still achieved 0 collisions; MEU must rely on learned DBN CPDs."
     )
 
-    # C. Under empty_edges, MEU ignores neighbor completely and collides
+    # Severed edges (empty_edges) -> ignores neighbor and collides.
     sim_empty = TrafficSimulator(net, dem, signal_mode="none")
     coord_empty = EmergentDBNCoordinator(oracle_dbn, cruise_pol, mode="meu", ablation="empty_edges", meu_config=cfg)  # type: ignore[arg-type]
     coord_empty.reset(net)
     m_empty = sim_empty.run(coord_empty, max_time_s=25.0)
     assert m_empty["collision_pairs"] > 0
 
-    # D. mu_theta genuinely guides a_star in non-conflicting states (not overridden by a heuristic)
+    # In conflict-free motion, mu_theta genuinely guides a_star.
     sim_solo = TrafficSimulator(net, make_custom_demand(net, [specs[0]]), signal_mode="none")
     for _ in range(10):
-        sim_solo.step({"v_eb": -1.5})  # slow down slightly so both positive and negative mu are feasible
+        sim_solo.step({"v_eb": -1.5})
     v2v_solo = sim_solo.get_v2v_states()
     coord_solo = EmergentDBNCoordinator(oracle_dbn, cruise_pol, mode="meu", ablation="none", meu_config=cfg)  # type: ignore[arg-type]
     coord_solo.reset(net)
@@ -487,13 +538,8 @@ def test_v22_pure_meu_calibrated_safety_mu_guidance_and_uniform_cpd_breaks_safet
     assert abs(r_pos.a_star - 2.0) < 1.0
 
 
-# =============================================================================
-# 4. I-R2: Strict Split Isolation in train_policy.py
-# =============================================================================
-
-
 def test_train_policy_strictly_rejects_zero_shot_test_splits() -> None:
-    """I-R2: make_split_episode must reject every ZERO_SHOT_TEST topology/seed & split mismatch."""
+    """make_split_episode must reject every ZERO_SHOT_TEST topology/seed and split mismatch."""
     for test_topo in sorted(ZERO_SHOT_TEST_NAMES):
         spec = ALL_TOPOLOGIES[test_topo]
         with pytest.raises(ValueError, match="I-R2"):
@@ -505,20 +551,14 @@ def test_train_policy_strictly_rejects_zero_shot_test_splits() -> None:
         make_split_episode("train_grid1x1", 5000, "train", duration_s=5.0)
     with pytest.raises(ValueError, match="I-R2"):
         make_split_episode("val_grid2x2_125", 6005, "val", duration_s=5.0)
-
     with pytest.raises(ValueError, match="I-R2"):
         make_split_episode("val_grid2x2_125", 2000, "train", duration_s=5.0)
     with pytest.raises(ValueError, match="I-R2"):
         make_split_episode("train_grid2x2", 1000, "val", duration_s=5.0)
 
 
-# =============================================================================
-# 5. v2.2 Policy Checkpoint Fail-Loud Versioning, Round-Trip & Ablations
-# =============================================================================
-
-
-def test_v22_policy_checkpoint_fail_loud_on_legacy_and_roundtrip_sha256(tmp_path: Path) -> None:
-    """Verify v2.2 policy fails loudly on legacy v2.0/v2.1 checkpoints & strict=False, round-trips + JSON snapshots."""
+def test_policy_checkpoint_versioning_roundtrip_and_coordinator_modes(tmp_path: Path) -> None:
+    """Verify strict checkpoint validation, SHA-256 round-trip, JSON snapshots, and ablations."""
     torch.set_num_threads(4)
     torch.manual_seed(7)
 
@@ -528,24 +568,32 @@ def test_v22_policy_checkpoint_fail_loud_on_legacy_and_roundtrip_sha256(tmp_path
     assert cfg["separate_actor_critic"] is True
     assert cfg["edge_type_separated_pooling"] is True
 
-    # 1. Fail loudly on strict=False
+    # Forbid partial loads and incompatible legacy state dicts.
     with pytest.raises(ValueError, match="strict=False"):
         pol.load_state_dict(pol.state_dict(), strict=False)
-
-    # 2. Fail loudly on legacy single-trunk / wrong-dim state_dict
     with pytest.raises(ValueError, match="Incompatible DBNWeavingPolicy checkpoint"):
         pol.load_state_dict({"ego_encoder.0.weight": torch.zeros((64, 22))}, strict=True)
 
-    # 3. Legacy Stage 4 checkpoint on disk MUST fail loudly (both with and without meta!)
     leg_ckpt = resolve_artifact_path(LEGACY_POL_CKPT_REL)
     leg_meta = resolve_artifact_path(LEGACY_POL_META_REL)
     if leg_ckpt.exists():
         with pytest.raises(ValueError):
-            load_trained_policy(leg_ckpt, leg_meta if leg_meta.exists() else None, verify_sha256=False, device="cpu")
+            load_trained_policy(
+                leg_ckpt, leg_meta if leg_meta.exists() else None, verify_sha256=False, device="cpu"
+            )
         with pytest.raises(ValueError):
             load_trained_policy(leg_ckpt, None, verify_sha256=False, device="cpu")
 
-    # 4. Valid v2.2 save + SHA-256 reload + tamper rejection
+    # Verify trained v2.2 policy checkpoint loads cleanly when present on disk.
+    v22_ckpt = resolve_artifact_path(V22_POL_CKPT_REL)
+    v22_meta = resolve_artifact_path(V22_POL_META_REL)
+    if v22_ckpt.exists() and v22_meta.exists():
+        trained_pol, trained_meta = load_trained_policy(
+            v22_ckpt, v22_meta, verify_sha256=True, device="cpu"
+        )
+        assert trained_pol.num_parameters == trained_meta["policy_config"]["num_parameters"]
+
+    # Round-trip save + SHA-256 reload + tamper rejection.
     ckpt_p = tmp_path / "policy_v22.pt"
     meta_p = tmp_path / "policy_v22_meta.json"
     torch.save({k: v.detach().cpu().clone() for k, v in pol.state_dict().items()}, ckpt_p)
@@ -565,7 +613,7 @@ def test_v22_policy_checkpoint_fail_loud_on_legacy_and_roundtrip_sha256(tmp_path
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         load_trained_policy(tampered, meta_p, verify_sha256=True)
 
-    # 5. Strict RFC 8259 JSON snapshots + I-P3 kinematic feasibility across all modes & ablations (incl. pedestrians!)
+    # Strict RFC 8259 JSON snapshots and kinematic feasibility across all modes & ablations.
     net = build_grid_network(1, 1, fringe_length=90.0, name="coord_smoke_1x1")
     dem = generate_random_demand(net, seed=2000, duration_s=12.0, arrival_rate_veh_per_s=0.65)
     ped = generate_pedestrian_demand(net, seed=2000, duration_s=12.0, arrival_rate_per_junction_s=0.25)
@@ -598,13 +646,8 @@ def test_v22_policy_checkpoint_fail_loud_on_legacy_and_roundtrip_sha256(tmp_path
                 assert len(raw_json) > 100
 
 
-# =============================================================================
-# 6. Phase-2-Ready Pedestrian Root Integration (Zero Runtime Calibration!)
-# =============================================================================
-
-
 def test_pedestrian_root_integration_in_coordinator() -> None:
-    """Verify crosswalk pedestrian root node yields cleanly via pure DBN MEU & vanishes under empty_edges."""
+    """Crosswalk pedestrian root node induces braking via pure DBN MEU and vanishes under empty_edges."""
     torch.set_num_threads(4)
     net = build_grid_network(1, 1, fringe_length=110.0, name="ped_test_1x1")
     eb_route = ("W_0_to_J_0_0_0", "J_0_0_to_E_0_0")
@@ -630,7 +673,6 @@ def test_pedestrian_root_integration_in_coordinator() -> None:
 
     st_v = target_v2v["v_eb"]
     cw = next(c for c in net.junctions["J_0_0"].crosswalks if c.crosswalk_id == "J_0_0_cw_W")
-    # Pedestrian stepping off curb from South -> North timed to occupy EB lane right when v_eb arrives (~2.6 s)
     ped = PedestrianV2VState(
         id="ped_cross_0",
         x=0.5 * (cw.start_xy[0] + cw.end_xy[0]),
