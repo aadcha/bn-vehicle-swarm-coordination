@@ -180,14 +180,13 @@ UNSEEN_GRID3X3_ASYM = TopologySpec(
     fringe_length=100.0,
     speed_limit=13.89,
     seed_min=5000,
-    seed_max=5019,
+    seed_max=5029,
 )
 
 UNSEEN_GRID3X3_SHORT_BLOCK = replace(
     UNSEEN_GRID3X3_ASYM,
     name="unseen_grid3x3_short_block",
     block_lengths_x=(40.0, *UNSEEN_GRID3X3_ASYM.block_lengths_x[1:]),
-    seed_max=5009,
 )
 
 ZERO_SHOT_TEST_TOPOLOGIES: tuple[TopologySpec, ...] = (

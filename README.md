@@ -185,6 +185,10 @@ grid. The standalone DBN policy runs on seeds 5000–5009 by default. Results go
 `outputs/nextgen/short_block/results.json` and include per-seed collision, minimum
 clearance, and mean delay differences (short-block minus control). To run just one
 pair and save it separately, append `--seeds 5000 --output outputs/nextgen/short_block/seed5000.json`.
+For heavier traffic, append `--arrival-rate 1.20 --output outputs/nextgen/short_block/heavy_traffic.json`.
+Use seeds 5020–5029 for a replication, `--arm signal_matched_maxpressure` to run
+the signal baseline on the same routes, and `--trace-dir` to save replay traces
+and DBN snapshots for selected seeds.
 
 ---
 

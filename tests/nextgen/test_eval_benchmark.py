@@ -501,7 +501,7 @@ def test_zero_shot_split_guard_rejects_train_and_val() -> None:
 def test_short_block_comparison_replays_control_cohort(monkeypatch: pytest.MonkeyPatch) -> None:
     control = short_block.CONTROL.build_network()
     variant = short_block.SHORT_BLOCK.build_network()
-    assert validate_zero_shot_test_spec(variant.name, 5000) is short_block.SHORT_BLOCK
+    assert validate_zero_shot_test_spec(variant.name, 5020) is short_block.SHORT_BLOCK
     assert variant.name not in {spec.topology_name for spec in V22_SUITE_A_SCENARIOS}
     assert control.lanes.keys() == variant.lanes.keys()
     shortened_lanes = set()
@@ -518,11 +518,14 @@ def test_short_block_comparison_replays_control_cohort(monkeypatch: pytest.Monke
     }
 
     def capture_cohort(task, *, demand):
+        assert task["arrival_rate_veh_per_s"] == demand.arrival_rate_veh_per_s == 1.20
         return demand, None
 
     monkeypatch.setattr(short_block, "_get_worker_grid_network", {control.name: control}.__getitem__)
     monkeypatch.setattr(short_block, "run_suite_a_task", capture_cohort)
-    first, second = short_block._run_paired_seed(5000, duration_s=90, max_time_s=420)
+    first, second = short_block._run_paired_seed(
+        5020, arrival_rate_veh_per_s=1.20, duration_s=90, max_time_s=420
+    )
     assert first.network_name == control.name
     assert second.network_name == variant.name
     assert first.vehicles and first.vehicles == second.vehicles
