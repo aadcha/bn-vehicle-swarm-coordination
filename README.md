@@ -168,6 +168,24 @@ python -m nextgen.eval.benchmark \
 python -m nextgen.viz.pipeline --skip-blender
 ```
 
+### Short-block comparison
+
+Run the supplemental comparison with the frozen v2.2 checkpoints on `experimental`:
+
+```bash
+python -m nextgen.eval.short_block \
+  --dbn-checkpoint checkpoints/v2.2/dbn_updater_v22.pt \
+  --policy-checkpoint checkpoints/v2.2/weaving_policy_v22.pt
+```
+
+The experiment compares the asymmetric 3×3 control to a grid with 40 m between
+the first two columns of junctions instead of 110 m. The gap changes across all
+three rows. Both layouts replay the arrivals and routes generated on the control
+grid. The standalone DBN policy runs on seeds 5000–5009 by default. Results go to
+`outputs/nextgen/short_block/results.json` and include per-seed collision, minimum
+clearance, and mean delay differences (short-block minus control). To run just one
+pair and save it separately, append `--seeds 5000 --output outputs/nextgen/short_block/seed5000.json`.
+
 ---
 
 ## Repository Layout

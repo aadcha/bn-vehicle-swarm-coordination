@@ -441,7 +441,7 @@ def test_split_disjointness_and_dataset_guards() -> None:
         "train_grid2x2_short",
     }
     assert val_names == {"val_grid2x2_125", "val_grid2x3_115", "val_arterial_2lane_50"}
-    assert test_names == {"unseen_grid3x3_asym", "unseen_grid4x4_city"}
+    assert test_names == {"unseen_grid3x3_asym", "unseen_grid4x4_city", "unseen_grid3x3_short_block"}
     assert not (train_names & val_names)
     assert not (train_names & test_names)
     assert not (val_names & test_names)

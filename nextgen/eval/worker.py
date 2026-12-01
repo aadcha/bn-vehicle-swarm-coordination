@@ -276,8 +276,10 @@ def _execute_episode(
     return ep_record, trace_meta
 
 
-def run_suite_a_task(task: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Worker entrypoint for one `(scenario, seed, arm)` episode in Suite A."""
+def run_suite_a_task(
+    task: dict[str, Any], *, demand: DemandCohort | None = None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Run a grid episode, optionally with a fixed cohort shared across layouts."""
     scenario_id = str(task["scenario_id"])
     topology_name = str(task["topology_name"])
     seed = int(task["seed"])
@@ -292,9 +294,10 @@ def run_suite_a_task(task: dict[str, Any]) -> tuple[dict[str, Any], dict[str, An
 
     validate_zero_shot_test_spec(topology_name, seed)
     network = _get_worker_grid_network(topology_name)
-    demand = generate_random_demand(
-        network, seed=seed, duration_s=duration_s, arrival_rate_veh_per_s=rate
-    )
+    if demand is None:
+        demand = generate_random_demand(
+            network, seed=seed, duration_s=duration_s, arrival_rate_veh_per_s=rate
+        )
     record_snaps = snaps_out_str is not None and arm in V22_DBN_SNAPSHOT_ARMS
     sig_mode, ctrl = build_arm_controller(
         arm,

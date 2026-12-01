@@ -6,7 +6,7 @@ enforced both at import time and on every dataset/training episode request.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 from typing import Literal
 
@@ -169,20 +169,29 @@ VAL_TOPOLOGIES: tuple[TopologySpec, ...] = (
     ),
 )
 
-# Larger unseen grids reserved exclusively for final zero-shot evaluation
+# Larger unseen grids reserved exclusively for zero-shot evaluation
+UNSEEN_GRID3X3_ASYM = TopologySpec(
+    name="unseen_grid3x3_asym",
+    split="zero_shot_test",
+    rows=3,
+    cols=3,
+    block_lengths_x=(110.0, 155.0),
+    block_lengths_y=(120.0, 145.0),
+    fringe_length=100.0,
+    speed_limit=13.89,
+    seed_min=5000,
+    seed_max=5019,
+)
+
+UNSEEN_GRID3X3_SHORT_BLOCK = replace(
+    UNSEEN_GRID3X3_ASYM,
+    name="unseen_grid3x3_short_block",
+    block_lengths_x=(40.0, *UNSEEN_GRID3X3_ASYM.block_lengths_x[1:]),
+    seed_max=5009,
+)
+
 ZERO_SHOT_TEST_TOPOLOGIES: tuple[TopologySpec, ...] = (
-    TopologySpec(
-        name="unseen_grid3x3_asym",
-        split="zero_shot_test",
-        rows=3,
-        cols=3,
-        block_lengths_x=(110.0, 155.0),
-        block_lengths_y=(120.0, 145.0),
-        fringe_length=100.0,
-        speed_limit=13.89,
-        seed_min=5000,
-        seed_max=5019,
-    ),
+    UNSEEN_GRID3X3_ASYM,
     TopologySpec(
         name="unseen_grid4x4_city",
         split="zero_shot_test",
@@ -195,6 +204,7 @@ ZERO_SHOT_TEST_TOPOLOGIES: tuple[TopologySpec, ...] = (
         seed_min=6000,
         seed_max=6009,
     ),
+    UNSEEN_GRID3X3_SHORT_BLOCK,
 )
 
 SPLIT_TOPOLOGIES: dict[SplitName, tuple[TopologySpec, ...]] = {
